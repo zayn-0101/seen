@@ -445,6 +445,8 @@ node scripts/strip-cover.mjs                          # 清掉旧笔记里的封
 
 抖音只处理**精选页**（`/jingxuan`，含从精选页打开的 `modal_id` 弹层）；普通抖音视频的 `/video/<id>` 链接不会自动检测，手动粘贴也会被拒绝。
 
+B 站支持普通视频和番剧/影视单集（`/bangumi/play/ep...`、`b23.tv/ep...`）；季页面（`/bangumi/play/ss...`）包含多集，不猜第一集。
+
 转写耗时参考：large-v3-turbo 模型约 3 倍速，45 分钟视频约 15 分钟。有字幕的视频通常几秒到几十秒完成。
 
 ---

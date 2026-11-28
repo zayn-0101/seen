@@ -2,7 +2,7 @@
  * 视频来源识别。
  *
  * 当前支持：
- *  - bilibili：BV 号 / bilibili.com / b23.tv
+ *  - bilibili：BV 号 / bilibili.com（含番剧 bangumi/play/ep 单集）/ b23.tv
  *  - douyin：抖音精选 /jingxuan[/...]；detectSource 只识别平台，是否允许处理由 isDouyinJingxuanUrl 判断
  *  - youtube：watch?v= / youtu.be / shorts / embed / live，以及标题后缀「 - YouTube」
  */

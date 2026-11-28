@@ -62,8 +62,10 @@ function pickUrl(input) {
   const text = String(input ?? '')
   const direct = text.match(/https?:\/\/[^\s<>"'）)】。，；！？]+/i)
   if (direct) return direct[0]
-  const bili = text.match(/(?:www\.)?bilibili\.com\/video\/[^\s<>"'）)】。，；！？]+/i)
+  const bili = text.match(/(?:www\.|m\.)?bilibili\.com\/video\/[^\s<>"'）)】。，；！？]+/i)
   if (bili) return 'https://' + bili[0]
+  const bangumi = text.match(/(?:www\.|m\.)?bilibili\.com\/bangumi\/play\/ep\d+[^\s<>"'）)】。，；！？]*/i)
+  if (bangumi) return 'https://' + bangumi[0]
   const short = text.match(/(?:www\.)?b23\.tv\/[^\s<>"'）)】。，；！？]+/i)
   if (short) return 'https://' + short[0]
   return ''
@@ -76,6 +78,109 @@ function isShortUrl(url) {
 function canonicalVideoUrl(bvid, p = 1) {
   const page = Number.isInteger(Number(p)) && Number(p) > 1 ? Number(p) : 1
   return 'https://www.bilibili.com/video/' + bvid + (page > 1 ? '?p=' + page : '')
+}
+
+/** 番剧/影视单集的规范播放页（去掉 trackid 等追踪参数）。 */
+export function canonicalBangumiUrl(epId) {
+  const id = String(epId ?? '').replace(/\D/g, '')
+  return id ? 'https://www.bilibili.com/bangumi/play/ep' + id : ''
+}
+
+/**
+ * 从链接/文本中解析 B 站番剧/影视的 ep 号。
+ * 支持 /bangumi/play/ep737919、b23.tv/ep737919、?ep_id=737919、裸 ep737919。
+ * 季页面（/bangumi/play/ss...）不是单集，返回 null。
+ */
+export function extractBangumiEpId(input) {
+  const text = String(input ?? '').trim()
+  if (!text) return null
+  const patterns = [
+    /\/bangumi\/play\/ep(\d{1,12})(?![0-9])/i,
+    /b23\.tv\/ep(\d{1,12})(?![0-9])/i,
+    /[?&]ep_id=(\d{1,12})(?![0-9])/i,
+    /^ep(\d{1,12})$/i,
+  ]
+  for (const pattern of patterns) {
+    const match = text.match(pattern)
+    if (match) return match[1]
+  }
+  return null
+}
+
+/**
+ * 从 PGC season 响应里找到指定 ep（主集或 section 里的短片/预告）。
+ * 纯函数，便于测试。
+ */
+export function findBangumiEpisode(payload, epId) {
+  const target = String(epId ?? '').trim()
+  if (!target) return null
+  const result = payload?.result && typeof payload.result === 'object'
+    ? payload.result
+    : payload?.data?.result && typeof payload.data.result === 'object'
+      ? payload.data.result
+      : null
+  if (!result) return null
+
+  const groups = []
+  if (Array.isArray(result.episodes)) groups.push(result.episodes)
+  for (const key of ['section', 'sections']) {
+    if (!Array.isArray(result[key])) continue
+    for (const section of result[key]) {
+      if (Array.isArray(section?.episodes)) groups.push(section.episodes)
+    }
+  }
+  for (const group of groups) {
+    for (const ep of group) {
+      if (!ep) continue
+      const id = String(ep.ep_id ?? ep.id ?? '')
+      if (id === target) return ep
+    }
+  }
+  return null
+}
+
+function normalizeBangumiEpisode(payload, epId) {
+  const ep = findBangumiEpisode(payload, epId)
+  if (!ep) return null
+  const id = String(ep.ep_id ?? ep.id ?? epId).replace(/\D/g, '')
+  const bvid = extractBvid(ep.bvid) || String(ep.bvid ?? '').trim()
+  const rawDuration = toNumber(ep.duration)
+  const stat = ep.stat && typeof ep.stat === 'object' ? ep.stat : {}
+  const showTitle = stripHtml(ep.show_title || ep.long_title || ep.title || '')
+  return {
+    epId: id,
+    bvid,
+    aid: toNumber(ep.aid),
+    cid: toNumber(ep.cid),
+    title: showTitle,
+    showTitle,
+    seasonTitle: stripHtml(payload?.result?.title || payload?.data?.result?.title || ''),
+    // PGC 的 duration 是毫秒；正常视频的 duration 是秒，调用方优先用 fetchView。
+    duration: rawDuration && rawDuration > 0 ? Math.round(rawDuration / 1000) : 0,
+    publishedAt: normalizePublishedAt(ep.pub_time),
+    stat: {
+      ...stat,
+      danmaku: toNumber(stat.danmakus) ?? toNumber(stat.danmaku),
+      reply: toNumber(stat.reply),
+      view: toNumber(stat.play) ?? toNumber(stat.view),
+    },
+    url: canonicalBangumiUrl(id),
+  }
+}
+
+/** 用 ep 号查 PGC season，拿到 bvid/aid/cid 后复用普通视频的抓取链路。失败返回 null。 */
+export async function resolveBangumiEpisode(epId) {
+  const id = String(epId ?? '').trim()
+  if (!id) return null
+  try {
+    const data = await biliFetch(
+      BILI_API + '/pgc/view/web/season?ep_id=' + encodeURIComponent(id)
+    )
+    if (data?.code !== 0) return null
+    return normalizeBangumiEpisode(data, id)
+  } catch {
+    return null
+  }
 }
 
 function toNumber(value) {
@@ -142,8 +247,8 @@ async function expandShortUrl(url) {
       signal: ac.signal,
     })
     const finalUrl = typeof res?.url === 'string' && res.url ? res.url : url
-    // 最终 URL 已含 BV 时无需读取 HTML 正文
-    if (extractBvid(finalUrl)) return { url: finalUrl, text: '' }
+    // 最终 URL 已含 BV 或番剧 ep 时无需读取 HTML 正文
+    if (extractBvid(finalUrl) || extractBangumiEpId(finalUrl)) return { url: finalUrl, text: '' }
     let text = ''
     try { text = await readResponseText(res) } catch { text = '' }
     return { url: finalUrl, text }
@@ -182,11 +287,25 @@ export async function resolveVideoInput(ref) {
     let url = pickUrl(raw)
     if (url && isShortUrl(url)) {
       const expanded = await expandShortUrl(url)
-      if (expanded.url && extractBvid(expanded.url)) url = expanded.url
-      else if (expanded.text && extractBvid(expanded.text)) url = expanded.text
+      if (expanded.url && (extractBvid(expanded.url) || extractBangumiEpId(expanded.url))) url = expanded.url
+      else if (expanded.text && (extractBvid(expanded.text) || extractBangumiEpId(expanded.text))) url = expanded.text
     }
 
     const source = url || raw
+    const bangumiEpId = extractBangumiEpId(source) || extractBangumiEpId(raw)
+    if (bangumiEpId) {
+      const bangumi = await resolveBangumiEpisode(bangumiEpId)
+      if (bangumi?.bvid) {
+        return { bvid: bangumi.bvid, aid: bangumi.aid, cid: bangumi.cid, p: 1, url: bangumi.url, title: bangumi.title || '', bangumi }
+      }
+      return {
+        p: 1,
+        url: bangumi?.url || canonicalBangumiUrl(bangumiEpId),
+        title: bangumi?.title || '',
+        bangumi,
+      }
+    }
+
     let bvid = extractBvid(source) || extractBvid(raw)
     const p = extractPage(url || raw)
 
@@ -758,6 +877,8 @@ export async function fetchContent(input = {}) {
 
     let bvid = resolved.bvid || null
     const p = resolved.p || 1
+    const resolvedUrl = String(resolved.url || '').trim()
+    const bangumi = resolved.bangumi || null
     const searchTitle =
       titleText ||
       (refText && !pickUrl(refText) ? cleanBiliTitle(refText) : '') ||
@@ -774,12 +895,13 @@ export async function fetchContent(input = {}) {
       if (search?.bvid) bvid = search.bvid
     }
 
-    const displayTitle =
-      cleanBiliTitle(search?.title || resolved.title || fallbackTitle || searchTitle)
+    const displayTitle = cleanBiliTitle(
+      search?.title || bangumi?.showTitle || bangumi?.title || resolved.title || fallbackTitle || searchTitle
+    )
 
     if (!bvid) {
       return emptyContent({
-        url: resolved.url || '',
+        url: resolvedUrl,
         page: p,
         title: displayTitle,
         desc: search?.desc || '',
@@ -791,12 +913,16 @@ export async function fetchContent(input = {}) {
       return emptyContent({
         matched: true,
         bvid,
-        aid: search?.aid ?? null,
+        aid: search?.aid ?? bangumi?.aid ?? null,
+        cid: bangumi?.cid ?? null,
         page: p,
-        url: canonicalVideoUrl(bvid, p),
+        url: resolvedUrl || canonicalVideoUrl(bvid, p),
         title: displayTitle,
-        desc: search?.desc || '',
+        desc: search?.desc || bangumi?.desc || '',
         tags: search?.tags || [],
+        duration: bangumi?.duration || 0,
+        publishedAt: bangumi?.publishedAt || '',
+        stat: bangumi?.stat && typeof bangumi.stat === 'object' ? bangumi.stat : {},
       })
     }
 
@@ -807,12 +933,14 @@ export async function fetchContent(input = {}) {
       view = null
     }
 
-    const aid = view?.aid ?? search?.aid ?? null
-    const cid = view?.cid ?? null
-    const desc = String(view?.desc || search?.desc || '').trim()
-    const owner = String(view?.owner || '')
+    const aid = view?.aid ?? bangumi?.aid ?? search?.aid ?? null
+    const cid = view?.cid ?? bangumi?.cid ?? null
+    const desc = String(view?.desc || bangumi?.desc || search?.desc || '').trim()
+    const owner = String(view?.owner || bangumi?.owner || '')
     const part = String(view?.part || '')
-    const stat = view?.stat && typeof view.stat === 'object' ? view.stat : {}
+    const stat = view?.stat && typeof view.stat === 'object'
+      ? view.stat
+      : (bangumi?.stat && typeof bangumi.stat === 'object' ? bangumi.stat : {})
 
     let playerInfo = { needLoginSubtitle: false, subtitles: [], viewPoints: [] }
     try {
@@ -851,10 +979,10 @@ export async function fetchContent(input = {}) {
       cid,
       page: p,
       part,
-      url: canonicalVideoUrl(bvid, p),
-      duration: Number(view?.duration) || 0,
-      publishedAt: view?.publishedAt || '',
-      title: buildBiliDisplayTitle({ seriesTitle: view?.title || displayTitle, part, page: p }),
+      url: resolvedUrl || canonicalVideoUrl(bvid, p),
+      duration: Number(view?.duration) || bangumi?.duration || 0,
+      publishedAt: bangumi?.publishedAt || view?.publishedAt || '',
+      title: buildBiliDisplayTitle({ seriesTitle: view?.title || bangumi?.showTitle || displayTitle, part, page: p }),
       desc,
       tags,
       owner,
@@ -897,6 +1025,10 @@ export default {
   BILI_REFERER,
   extractBvid,
   extractPage,
+  canonicalBangumiUrl,
+  extractBangumiEpId,
+  findBangumiEpisode,
+  resolveBangumiEpisode,
   resolveVideoInput,
   cleanBiliTitle,
   titleSimilarity,

@@ -134,7 +134,13 @@ export async function observeWin32(config = {}): Promise<ForegroundResult>
 export const BILI_UA
 export function extractBvid(input: string): string | null
 export function extractPage(input: string): number
-export async function resolveVideoInput(ref: string): Promise<{ bvid?: string, p?: number, title?: string, url?: string }>
+export function canonicalBangumiUrl(epId: string|number): string
+export function extractBangumiEpId(input: string): string | null
+// 支持 /bangumi/play/ep737919、b23.tv/ep737919、?ep_id=737919、裸 ep737919；季页面 ss 返回 null
+export function findBangumiEpisode(payload: object, epId: string|number): object | null
+export async function resolveBangumiEpisode(epId: string|number): Promise<BangumiEpisode | null>
+export async function resolveVideoInput(ref: string): Promise<{ bvid?: string, aid?: number|null, cid?: number|null, p?: number, title?: string, url?: string, bangumi?: BangumiEpisode }>
+// 番剧/影视单集：解析 ep → PGC season → bvid/aid/cid，返回 bangumi 元数据；url 保留 bangumi 播放页
 export function cleanBiliTitle(raw: string): string
 export function titleSimilarity(a: string, b: string): number
 export function buildBiliDisplayTitle({ seriesTitle, part, page = 1 }): string
@@ -151,7 +157,22 @@ export function pickSubtitleEntry(entries: any[], { aid = null, cid = null } = {
 // AI 字幕 URL 必须包含 String(aid)+String(cid)；优先 ai-zh、zh-Hans、zh-CN、zh、ai-en、en
 export async function fetchSubtitle(view: ViewInfo, options?: { entries?: any[], aid?: number|string|null, cid?: number|string|null, cookieHeader?: string }): Promise<string>
 export async function fetchContent({ ref, title, fetchContent = true, cookieHeader = '', commentLimit = 20 }): Promise<ContentResult>
+// 番剧 ep 链接：先解析 ep → bvid/aid/cid，再复用普通视频抓取；url 保持 bangumi 播放页，不改成 /video/BV...
 export async function fetchTags(bvid: string): Promise<string[]>  // 可选：直接命中 bvid 时补标签，失败返回 []
+
+export interface BangumiEpisode {
+  epId: string
+  bvid: string
+  aid: number | null
+  cid: number | null
+  title: string
+  showTitle: string
+  seasonTitle: string
+  duration: number       // 秒（PGC 原始毫秒已换算）
+  publishedAt: string    // YYYY-MM-DD
+  stat: object
+  url: string
+}
 
 export interface ContentResult {
   matched: boolean
@@ -182,6 +203,7 @@ export interface ContentResult {
 - fetchSubtitle 内部失败返回空字符串；fetchTranscript 会记录 attempts/detail 并继续降级，不再让整条链路静默。
 - `fetchContent` 不得抛错；内部捕获并返回 matched:false 或空字段。
 - 多 P：`fetchContent` 返回 `page`（从 URL 的 `?p=` 或默认 1）与 `part`（分 P 名）；P2 起标题用 `buildBiliDisplayTitle` 拼成「系列名 - Pn 分P名」，P1 保持系列名。
+- 番剧/影视：只支持 `/bangumi/play/ep...` 单集（`ss` 季页面不猜集数）；ep 通过 PGC season 找到 bvid/aid/cid 后复用普通视频抓取，`url` 保留 bangumi 播放页，标题/时长/日期/统计优先 `fetchView`，失败时用 PGC 元数据兜底。
 
 ## lib/transcript.js
 

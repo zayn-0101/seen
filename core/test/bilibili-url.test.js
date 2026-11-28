@@ -10,6 +10,9 @@ import {
   isAiSubtitleEntry,
   subtitleSourceFromEntry,
   pickSubtitleEntry,
+  canonicalBangumiUrl,
+  extractBangumiEpId,
+  findBangumiEpisode,
 } from '../lib/bilibili.js'
 
 test('extractBvid supports URLs and bare BV', () => {
@@ -72,4 +75,46 @@ test('pickSubtitleEntry rejects AI URLs for another video and prefers Chinese', 
   assert.equal(picked.lan, 'zh-CN')
   assert.equal(pickSubtitleEntry([{ lan: 'ai-zh', subtitle_url: '//aisubtitle.hdslb.com/' + aid + cid + 'zh.json' }], { aid, cid }).lan, 'ai-zh')
   assert.equal(pickSubtitleEntry([{ lan: 'ai-zh', subtitle_url: '//aisubtitle.hdslb.com/other.json' }], { aid, cid }), null)
+})
+
+test('extractBangumiEpId supports bangumi episode links and raw ep ids', () => {
+  assert.equal(
+    extractBangumiEpId(
+      'https://www.bilibili.com/bangumi/play/ep737919?trackid=web_related_0.router-related-2589621-qhxck.1795877116048.424'
+    ),
+    '737919'
+  )
+  assert.equal(extractBangumiEpId('https://b23.tv/ep737919'), '737919')
+  assert.equal(extractBangumiEpId('https://api.bilibili.com/pgc/view/web/season?ep_id=737919'), '737919')
+  assert.equal(extractBangumiEpId('ep737919'), '737919')
+  assert.equal(extractBangumiEpId('https://www.bilibili.com/bangumi/play/ss44474'), null)
+  assert.equal(extractBangumiEpId('https://www.bilibili.com/video/BV1Xs4y1j76s'), null)
+})
+
+test('canonicalBangumiUrl normalizes ep links', () => {
+  assert.equal(canonicalBangumiUrl('737919'), 'https://www.bilibili.com/bangumi/play/ep737919')
+  assert.equal(canonicalBangumiUrl('ep737919'), 'https://www.bilibili.com/bangumi/play/ep737919')
+  assert.equal(canonicalBangumiUrl(''), '')
+})
+
+test('findBangumiEpisode searches main episodes and sections', () => {
+  const payload = {
+    result: {
+      title: '这货哪来的',
+      episodes: [
+        { ep_id: 736428, bvid: 'BV1224y1b7xH' },
+        { ep_id: 737150, bvid: 'BV18Y4y1C7dK' },
+      ],
+      section: [
+        {
+          title: 'UP主围观',
+          episodes: [{ ep_id: 737919, bvid: 'BV1Xs4y1j76s' }],
+        },
+      ],
+    },
+  }
+  assert.equal(findBangumiEpisode(payload, '737919').bvid, 'BV1Xs4y1j76s')
+  assert.equal(findBangumiEpisode(payload, 737150).bvid, 'BV18Y4y1C7dK')
+  assert.equal(findBangumiEpisode(payload, '999999'), null)
+  assert.equal(findBangumiEpisode({}, '737919'), null)
 })
