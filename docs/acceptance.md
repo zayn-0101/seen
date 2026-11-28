@@ -704,3 +704,21 @@
 - [x] 已确认安装包内 `analyze.js` 含 `MAX_MATERIAL_TRANSCRIPT_CHARS = 28000`
 - [x] `git push origin main`（`9c8311a..648eac1`）与 tag `v0.5.12` 已推送，tag 指向 `648eac1`
 - [x] GitHub Release 已发布并设为 latest：https://github.com/zayn-0101/seen/releases/tag/v0.5.12 ，资产 `Seen-v0.5.12.dmg` 89,219,418 bytes
+
+## 2026-11-29 v0.5.13 发布：B 站番剧 ep 单集链接
+
+背景：用户反馈 `https://www.bilibili.com/bangumi/play/ep737919?trackid=...` 没有被识别。平台识别本身正常，问题在 `extractBvid` 只认 BV 号，番剧链接没有 BV，最终 `fetchContent` 返回 `matched:false`，标题回退成 URL。
+
+- [x] 修复提交 `2be2880 fix: 支持 B 站番剧 ep 单集链接`，版本提交 `6806b22 chore: release v0.5.13`
+- [x] `core/lib/bilibili.js` 新增 `canonicalBangumiUrl`、`extractBangumiEpId`、`findBangumiEpisode`、`normalizeBangumiEpisode`、`resolveBangumiEpisode`；支持 `/bangumi/play/ep...`、`b23.tv/ep...`、`?ep_id=...` 和裸 `ep...`
+- [x] `pickUrl`、`expandShortUrl`、`resolveVideoInput`、`fetchContent` 接入番剧分支：ep → PGC season → bvid/aid/cid，再复用普通视频的字幕、弹幕、评论与转写链路
+- [x] 笔记的 `content.url` 保留 bangumi 播放页（去掉 tracking 参数），不改写成 `/video/BV...`；标题、时长、日期、统计优先 `fetchView`，失败时用 PGC 元数据兜底
+- [x] 只支持单集 ep；`/bangumi/play/ss...` 季页面包含多集，不猜第一集
+- [x] 测试：`core/test/bilibili-url.test.js` 新增 3 条用例；`cd core && node --test` 415/415；`npm run check` 123 个文件；`npm run self-check` 23 篇（当前格式 23 / 旧格式 0）错误 0 警告 0
+- [x] 真实链接验证：`matched:true`、`bvid:BV1Xs4y1j76s`、`aid:950151841`、`cid:1030766111`、`title:手机壳的灰色帝国，与背后产业链里的那些小生意人`、`url:https://www.bilibili.com/bangumi/play/ep737919`、时长 598 秒；`b23.tv/ep737919` 同样解析
+- [x] `./scripts/make-release.sh` 产出 `dist/Seen-v0.5.13.dmg`（85M，universal，版本 0.5.13，固定证书 `Seen Local Signing`）
+- [x] DMG SHA256：`99f14e725c0b33e12a9eeddae5e24b10e5196d36a8055c3f5a82578a61a9e3d2`
+- [x] 安装到 `/Applications/Seen.app`，旧版本备份在 `~/.seen/install-backups/Seen.app.20261129-003205`；安装后进程 PID 49307、服务 PID 49315，`codesign --verify --deep --strict` 通过，`/api/status` 返回 ok、polling true、vault 正常
+- [x] 安装包内 `fetchContent` 复测 ep737919 返回 `matched:true`、`BV1Xs4y1j76s`、bangumi URL
+- [x] `git push origin main`（`ded0a44..6806b22`）与 tag `v0.5.13` 已推送，tag 指向版本提交 `6806b22`
+- [x] GitHub Release 已发布并设为 latest：https://github.com/zayn-0101/seen/releases/tag/v0.5.13 ，资产 `Seen-v0.5.13.dmg` 89,221,559 bytes
