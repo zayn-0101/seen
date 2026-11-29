@@ -740,3 +740,24 @@
 - [x] 安装包内 `fetchContent` 复测 ep737919：`matched:true`、`BV1Xs4y1j76s`、保留 bangumi 播放页 URL、时长 598 秒
 - [x] `git push origin main`（`1355ced..36d31de`）与 tag `v0.5.14` 已推送，tag 指向版本提交 `36d31de`
 - [x] GitHub Release 已发布并设为 latest：https://github.com/zayn-0101/seen/releases/tag/v0.5.14 ，资产 `Seen-v0.5.14.dmg` 89,266,186 bytes
+## 2026-11-30 v0.5.15 发布：分类判定决策树与置信度
+
+背景：用户反馈笔记「类型」有的不准。原实现由模型在 summarize 时从 8 类里自由选一个，提示词只写「观点评论选 opinion」，没有平台证据、没有置信度、没有回归检查；26 篇里 14 篇被归为观点。手机壳那篇经用户指出后，已按 B 站 PGC 纪录片标记改为纪录。
+
+- [x] 修复提交 `ce88154 fix: 分类按主体判定并记录置信度`，版本提交 `ff3b4ed chore: release v0.5.15`
+- [x] `core/lib/analyze.js`：类型判定改成按视频主体走决策树（纪录→教程→访谈→评测→观点→科普→课程→其他）；补充单人播客、影视/作品评论、商业分析、文化评论、事实性辟谣等边界；输出 `contentTypeConfidence` 与 `contentTypeReason`；低于 0.5 归 other；PGC 纪录片强制 documentary
+- [x] `core/lib/bilibili.js`：PGC `season type=3` 映射 `genre=documentary`、`category=纪录片`；普通视频 `fetchView` 带 `tname` 分区与 `tid`
+- [x] `core/lib/index.js`：类型置信度/依据写入 state 与 v5 seen-meta；存档重整理从笔记元数据或 bangumi URL 补 `genre/category`
+- [x] `core/lib/note-content.js`：移除 `盘点→review`、`podcast/播客→interview` 三个宽松别名；纪录片模板保留 `timeline + doubts`；新增置信度/依据归一
+- [x] `core/lib/render.js`：v5 seen-meta 记 `genre/contentTypeConfidence/contentTypeReason`；时间线表头改为「节点 / 事件」
+- [x] 新增 `scripts/classify-audit.mjs` 与 `docs/audit/type-labels.json`：26 篇固定标签回放字幕存档，支持 `--chars` 采样、`--concurrency` 并发、模型偶发 fallback 重试一次；输出类型、置信度与判定依据
+- [x] 全量审计：`node scripts/classify-audit.mjs --run --strict --chars 6000 --concurrency 3`，26 / 26 通过，失败 0，跳过 0
+- [x] 测试：`cd core && node --test` 430 tests / 430 pass / 0 fail；`npm run check` 124 个文件通过；`npm run self-check` 26 篇（当前格式 26 / 旧格式 0）错误 0 警告 0，索引 446 条双链、手册 8 篇、状态 26 条无缺失
+- [x] `./scripts/make-release.sh` 产出 `dist/Seen-v0.5.15.dmg`（85M，universal，版本 0.5.15，固定证书 `Seen Local Signing`）
+- [x] DMG SHA256：`411b7ef2aa21d44b3973c3b6d8c3c6e8979b418c537f53b28dfb41dd36af52dc`；大小 89,244,113 bytes
+- [x] 安装到 `/Applications/Seen.app`，旧版本备份在 `~/.seen/install-backups/Seen.app.20261130-014008`；安装后进程 PID 11401、服务 PID 11424，`codesign --verify --deep --strict` 通过，`/api/status` 返回 ok、polling true、vault 正常、8 个学科
+- [x] 安装包内 `core/lib/analyze.js` 已确认包含新的决策树、置信度字段与纪录片强制逻辑
+- [x] `git push origin main`（`abf8163..ff3b4ed`）与 tag `v0.5.15` 已推送，tag 指向版本提交 `ff3b4ed`
+- [x] GitHub Release 已发布并设为 latest：https://github.com/zayn-0101/seen/releases/tag/v0.5.15 ，资产 `Seen-v0.5.15.dmg` 89,244,113 bytes
+
+已知边界：本轮没有做面板里的类型手动下拉，也没有批量重刷旧笔记；北京外卖仍是访谈、司机仍是观点，需要时可用存档字幕单独重整理。审计脚本是开发期回归工具，不参与运行时。
