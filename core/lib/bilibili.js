@@ -107,6 +107,11 @@ export function extractBangumiEpId(input) {
   return null
 }
 
+/** B 站视频页：普通 BV 视频或番剧/影视 ep 单集。 */
+export function isBilibiliVideoUrl(input) {
+  return Boolean(extractBvid(input) || extractBangumiEpId(input))
+}
+
 /**
  * 从 PGC season 响应里找到指定 ep（主集或 section 里的短片/预告）。
  * 纯函数，便于测试。
@@ -1027,6 +1032,7 @@ export default {
   extractPage,
   canonicalBangumiUrl,
   extractBangumiEpId,
+  isBilibiliVideoUrl,
   findBangumiEpisode,
   resolveBangumiEpisode,
   resolveVideoInput,

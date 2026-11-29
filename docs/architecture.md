@@ -9,14 +9,15 @@
       → 支持浏览器：osascript 读取 active tab {title, url}
       → 失败：System Events 窗口标题
       → 再失败：返回错误（诊断会提示缺少「自动化」权限）
-  → cleanTitle + extractBvid / extractDouyinId / extractYoutubeId
+  → cleanTitle + extractBvid / extractBangumiEpId / extractDouyinId / extractYoutubeId
+  → B 站番剧 ep：resolveBangumiEpisode(ep) 换成 bvid（成功缓存 10 分钟）
   → 去重（state.seen：bvid 优先，其次 <source>:<videoId>）
   → 稳定计数（stablePolls=2）
   → 推入共享串行队列（process-queue.js，按 bvid/videoId/source/title/page 去重，最多 8 条）
   → processTitle()（自动识别、手动扫描、失败重试、重刷历史、字幕重整共用队列，一次只跑一条）
       → session.getBilibiliCookieHeader()（yt-dlp 将浏览器 Cookie 写入临时文件，读取后清理）
       → fetchContent()：
-          → URL/BV 直取 view（title/desc/tags/pages/cid/subtitle）
+          → URL/BV/番剧 ep 直取 view（title/desc/tags/pages/cid/subtitle）
           → 无 URL 时 searchVideo(title) + 相似度 ≥0.5
           → fetchPlayerInfo()：优先 /x/player/wbi/v2 取 AI 字幕列表 + view_points 章节
           → 并发抓弹幕（≤150）与评论（登录态最多 100，默认 50）
@@ -49,7 +50,7 @@
 
   结果缓存到 `~/.seen/cache/youtube`（`youtubeCacheDays`，默认 30 天，带 version 2，缺 `timedTranscript` 的旧缓存会重建）。
 
-`source.js` 负责识别平台和视频 ID；`state.seenKey()` 用 `bvid:`（多 P 追加 `:p<n>`）、`douyin:<id>` 或 `youtube:<id>` 去重。抖音只取页面评论/弹幕总数、YouTube 不抓评论，两者的笔记都会明确标注「暂未抓取」。
+`source.js` 负责识别平台和视频 ID；`state.seenKey()` 用 `bvid:`（多 P 追加 `:p<n>`）、`douyin:<id>` 或 `youtube:<id>` 去重。B 站番剧 ep 在识别阶段先解析成 bvid，再走同一套 bvid 去重；解析失败时 ep 仍可进入处理，由 `fetchContent` 兜底。抖音只取页面评论/弹幕总数、YouTube 不抓评论，两者的笔记都会明确标注「暂未抓取」。
 
 ## 独立运行模式
 
@@ -138,7 +139,7 @@
 | config.js | 默认配置、vault 自动检测、文件名清洗 |
 | state.js | 状态读写、去重、失败冷却 |
 | foreground*.js | 跨平台前台窗口读取 |
-| bilibili.js | URL/bvid 解析与 B 站内容抓取（含多 P 的 page/part） |
+| bilibili.js | URL/bvid/番剧 ep 解析与 B 站内容抓取（含多 P 的 page/part） |
 | transcript.js | B 站字幕抓取与缓存、无字幕音频下载 + 本地转写兜底 |
 | analyze.js | LLM 提示词、JSON 解析、分类/总结、发布前润色、无章节视频的时间轴切段 |
 | note-content.js | 内容类型（8 类）、类型模板字段与上限、要点时间戳、原话/术语/资源归一、质量分 |

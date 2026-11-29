@@ -137,6 +137,8 @@ export function extractPage(input: string): number
 export function canonicalBangumiUrl(epId: string|number): string
 export function extractBangumiEpId(input: string): string | null
 // 支持 /bangumi/play/ep737919、b23.tv/ep737919、?ep_id=737919、裸 ep737919；季页面 ss 返回 null
+export function isBilibiliVideoUrl(input: string): boolean
+// 普通 BV 视频或番剧/影视 ep 单集返回 true；ss 季页、首页等非视频页返回 false
 export function findBangumiEpisode(payload: object, epId: string|number): object | null
 export async function resolveBangumiEpisode(epId: string|number): Promise<BangumiEpisode | null>
 export async function resolveVideoInput(ref: string): Promise<{ bvid?: string, aid?: number|null, cid?: number|null, p?: number, title?: string, url?: string, bangumi?: BangumiEpisode }>

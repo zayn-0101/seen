@@ -20,7 +20,7 @@ import {
 } from './state.js'
 import { observeForeground, isBrowserName } from './foreground.js'
 import { probeDarwinPermission } from './foreground-darwin.js'
-import { fetchContent, fetchComments, cleanBiliTitle, extractBvid, extractPage } from './bilibili.js'
+import { fetchContent, fetchComments, cleanBiliTitle, extractBvid, extractPage, extractBangumiEpId, isBilibiliVideoUrl, resolveBangumiEpisode } from './bilibili.js'
 import { classify, segmentTranscript, summarize, resolveModel } from './analyze.js'
 import { getBilibiliCookieHeader } from './session.js'
 import { fetchTranscript } from './transcript.js'
@@ -50,6 +50,23 @@ import { acquireInstanceLock, releaseInstanceLock } from './instance-lock.js'
 export { LOCK_EMPTY_STALE_MS, inspectInstanceLock, createInstanceLock, removeStaleInstanceLock, acquireInstanceLock, releaseInstanceLock } from './instance-lock.js'
 
 export const name = 'seen-core'
+
+const BANGUMI_BVID_TTL_MS = 10 * 60 * 1000
+const BANGUMI_BVID_FAIL_TTL_MS = 60 * 1000
+const bangumiBvidCache = new Map()
+
+/** 番剧 ep 没有 BV 号；识别时先换成 bvid，去重键才能和入库后的记录一致。 */
+async function resolveBangumiBvid(epId) {
+  const id = String(epId || '').trim()
+  if (!id) return null
+  const cached = bangumiBvidCache.get(id)
+  const ttl = cached?.bvid ? BANGUMI_BVID_TTL_MS : BANGUMI_BVID_FAIL_TTL_MS
+  if (cached && Date.now() - cached.at < ttl) return cached.bvid || null
+  const episode = await resolveBangumiEpisode(id).catch(() => null)
+  const bvid = episode?.bvid || ''
+  bangumiBvidCache.set(id, { bvid, at: Date.now() })
+  return bvid || null
+}
 
 const TITLE_SUFFIXES = [
   ' - Google Chrome', ' - Microsoft Edge', ' - Mozilla Firefox',
@@ -1083,15 +1100,19 @@ export function apply(ctx, rawConfig = {}) {
       logger.logOnce('douyin-skip|' + rawUrl, 'foreground.skip source=douyin reason=not-jingxuan app=' + JSON.stringify(fg.app) + ' url=' + JSON.stringify(rawUrl))
       return
     }
-    const bvid = source === 'bilibili' ? (extractBvid(rawUrl) || null) : null
+    const bangumiEpId = source === 'bilibili' ? extractBangumiEpId(rawUrl) : ''
+    let bvid = source === 'bilibili' ? (extractBvid(rawUrl) || null) : null
+    if (source === 'bilibili' && !bvid && bangumiEpId) {
+      bvid = await resolveBangumiBvid(bangumiEpId)
+    }
     const videoId = source === 'douyin'
       ? (extractDouyinId(rawUrl) || null)
       : source === 'youtube' ? (extractYoutubeId(rawUrl) || null) : null
     if (source === 'bilibili') {
       const onBilibili = /(^|\.)bilibili\.com\b|(^|\.)b23\.tv\b/i.test(rawUrl)
       const biliTitle = /哔哩哔哩|bilibili/i.test(rawTitle)
-      // B 站首页/搜索页/分类页等非视频页面静默忽略。
-      if (!bvid) {
+      // B 站首页/搜索页/分类页等非视频页面静默忽略；番剧 ep 单集也算视频页。
+      if (!bvid && !isBilibiliVideoUrl(rawUrl)) {
         if (onBilibili) return
         if (!biliTitle) return
       }

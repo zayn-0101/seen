@@ -12,6 +12,7 @@ import {
   pickSubtitleEntry,
   canonicalBangumiUrl,
   extractBangumiEpId,
+  isBilibiliVideoUrl,
   findBangumiEpisode,
 } from '../lib/bilibili.js'
 
@@ -89,6 +90,14 @@ test('extractBangumiEpId supports bangumi episode links and raw ep ids', () => {
   assert.equal(extractBangumiEpId('ep737919'), '737919')
   assert.equal(extractBangumiEpId('https://www.bilibili.com/bangumi/play/ss44474'), null)
   assert.equal(extractBangumiEpId('https://www.bilibili.com/video/BV1Xs4y1j76s'), null)
+})
+
+test('isBilibiliVideoUrl recognizes normal videos and bangumi episodes', () => {
+  assert.equal(isBilibiliVideoUrl('https://www.bilibili.com/video/BV1Xs4y1j76s'), true)
+  assert.equal(isBilibiliVideoUrl('https://www.bilibili.com/bangumi/play/ep737919?trackid=x'), true)
+  assert.equal(isBilibiliVideoUrl('https://b23.tv/ep737919'), true)
+  assert.equal(isBilibiliVideoUrl('https://www.bilibili.com/bangumi/play/ss44474'), false)
+  assert.equal(isBilibiliVideoUrl('https://www.bilibili.com/'), false)
 })
 
 test('canonicalBangumiUrl normalizes ep links', () => {

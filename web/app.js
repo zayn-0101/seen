@@ -57,6 +57,12 @@ function extractBvid(url) {
   return match ? match[1] : ''
 }
 
+function extractBangumiEpId(url) {
+  const match = String(url || '').match(/\/bangumi\/play\/ep(\d{1,12})(?![0-9])/i) ||
+    String(url || '').match(/b23\.tv\/ep(\d{1,12})(?![0-9])/i)
+  return match ? match[1] : ''
+}
+
 function extractDouyinId(url) {
   const match = String(url || '').match(/(?:[?&](?:modal_id|aweme_id)=|\/video\/)(\d{10,})/)
   return match ? match[1] : ''
@@ -185,9 +191,11 @@ function renderForeground(fg) {
 
   const meta = el('div', 'fg-meta')
   const bvid = extractBvid(fg.url)
+  const bangumiEpId = extractBangumiEpId(fg.url)
   const douyinId = extractDouyinId(fg.url)
   const youtubeId = extractYoutubeId(fg.url)
   if (bvid) meta.append(el('span', 'chip accent', bvid))
+  else if (bangumiEpId) meta.append(el('span', 'chip accent', 'ep' + bangumiEpId))
   else if (douyinId && isDouyinJingxuanUrl(fg.url)) meta.append(el('span', 'chip accent', '抖音 ' + douyinId))
   else if (douyinId) meta.append(el('span', 'chip warn', '抖音普通视频（不处理）'))
   else if (youtubeId) meta.append(el('span', 'chip accent', 'YouTube ' + youtubeId))
