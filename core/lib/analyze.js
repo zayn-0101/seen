@@ -13,7 +13,7 @@
 import { randomUUID } from 'node:crypto'
 
 import { conceptKey } from './concept.js'
-import { normalizeContentType, normalizeKeyPointPoints, normalizeQuotes, normalizeResources, normalizeReviewCards, normalizeTemplate, normalizeTerms } from './note-content.js'
+import { normalizeContentType, normalizeKeyPointPoints, normalizeQuotes, normalizeResources, normalizeReviewCards, normalizeTemplate, normalizeTerms, normalizeTypeConfidence, normalizeTypeReason } from './note-content.js'
 import { normalizeTagTypes, normalizeThemes } from './tags.js'
 
 const DEFAULT_MAX_TOKENS = 4096
@@ -820,6 +820,8 @@ export function normalizeSummary(raw, fallbackTitle) {
       discussion: [],
       tags: { themes: [], types: [] },
       contentType: 'other',
+      typeConfidence: null,
+      typeReason: '',
       template: {},
       quotes: [],
       terms: [],
@@ -866,6 +868,8 @@ export function normalizeSummary(raw, fallbackTitle) {
     discussion,
     tags,
     contentType,
+    typeConfidence: normalizeTypeConfidence(raw.typeConfidence ?? raw.contentTypeConfidence ?? raw.content_type_confidence),
+    typeReason: normalizeTypeReason(raw.typeReason ?? raw.contentTypeReason ?? raw.content_type_reason),
     template,
     quotes,
     terms,
@@ -977,6 +981,14 @@ function buildMaterialBlock(content, { transcriptText = null } = {}) {
     : []
   if (tags.length) parts.push('【视频标签】\n' + tags.join('、'))
 
+  const category = cleanText(content.category)
+  if (category) {
+    parts.push('【平台分区】' + category + '（平台分类，只作参考，不能代替内容判断）')
+  }
+  if (cleanText(content.genre) === 'documentary') {
+    parts.push('【内容类型提示】纪录片（平台标注，可能是纪录片系列的单集）')
+  }
+
   const timed = cleanText(content.timedTranscript)
   const transcript = cleanText(transcriptText === null ? content.transcript : transcriptText)
   const transcriptBody = timed || transcript
@@ -1057,7 +1069,7 @@ export function buildSummarizePrompt({ title, subject, keywords, content, transc
     '',
     '【输出要求】',
     '只输出一个严格合法的 JSON 对象，不要输出 Markdown 代码块、解释或多余文字：',
-    '{"summary":"不超过120字的一句话总结","question":"这期试图回答什么","answer":"给出的答案","reviewCards":[{"question":"一个必须以问号结尾的问题？","answer":"不超过60字的答案"}],"contentType":"tutorial","keyPoints":[{"title":"主题","time":123,"points":[{"text":"要点1","time":45}]}],"template":{"prerequisites":["前置条件"],"steps":[{"text":"操作步骤","time":123}]},"concepts":[{"name":"概念名","brief":"一句话解释","aliases":["别称"]}],"tags":{"themes":["主题"],"types":["教程"]},"numbers":[{"value":"260 词","meaning":"道歉信篇幅","time":123}],"quotes":[{"text":"原话","time":123}],"terms":[{"name":"术语","definition":"解释"}],"resources":[{"name":"资源名","note":"说明"}],"discussion":["观众讨论焦点"],"mnemonSummary":"不超过800字的精简总结"}',
+    '{"summary":"不超过120字的一句话总结","question":"这期试图回答什么","answer":"给出的答案","reviewCards":[{"question":"一个必须以问号结尾的问题？","answer":"不超过60字的答案"}],"contentType":"tutorial","contentTypeConfidence":0.85,"contentTypeReason":"判定依据","keyPoints":[{"title":"主题","time":123,"points":[{"text":"要点1","time":45}]}],"template":{"prerequisites":["前置条件"],"steps":[{"text":"操作步骤","time":123}]},"concepts":[{"name":"概念名","brief":"一句话解释","aliases":["别称"]}],"tags":{"themes":["主题"],"types":["教程"]},"numbers":[{"value":"260 词","meaning":"道歉信篇幅","time":123}],"quotes":[{"text":"原话","time":123}],"terms":[{"name":"术语","definition":"解释"}],"resources":[{"name":"资源名","note":"说明"}],"discussion":["观众讨论焦点"],"mnemonSummary":"不超过800字的精简总结"}',
     '',
     '规则：',
     '1. summary：不超过 120 个汉字，概括视频核心内容。',
@@ -1073,12 +1085,13 @@ export function buildSummarizePrompt({ title, subject, keywords, content, transc
     '9. mnemonSummary：不超过 800 字，适合写入长期记忆的精简总结，包含核心知识点与结论。',
     '10. 全部使用中文。',
     '11. time：主题与要点的 time 都写整数秒（例如 2:31 写作 151），只在字幕素材带 [mm:ss] 时间标记时给；拿不准就省略该字段，不要编造。',
-    '12. contentType：从「tutorial、opinion、science、review、interview、documentary、course、other」里选一个：操作教学选 tutorial，观点评论选 opinion，知识科普选 science，产品/作品评测选 review，访谈播客选 interview，纪录片/纪实选 documentary，系列课程选 course，其余 other。',
-    '13. template：只填与 contentType 对应的字段。tutorial 填 prerequisites 与 steps；course 填 prerequisites、steps（课程脉络）与 exercises；opinion 填 arguments（claim/basis）与 doubts；science 填 mechanisms（point/evidence）与 misconceptions；review 填 comparisons（item/verdict/basis）；interview 填 people（name/view）；documentary 填 timeline（label/time/event）；other 输出空对象。opinion 的 doubts 要针对视频论证本身，不要照抄观众评论；观众评论只放 discussion。没有素材支撑的字段给空数组。',
-    '14. quotes：从字幕原文里摘 1~3 句最有代表性的原话，每句不超过 80 字，不改写、不拼接；带时间就写 time。没有字幕就给空数组。',
-    '15. terms：3~8 个本视频真正出现的专业术语或关键词，name 2~12 个字，definition 一句话解释（不超过 80 字）；没有就给空数组。',
-    '16. resources：只列视频里明确提到的书、文章、工具、网站、课程等，name 写名称，note 写一句说明；不要编 URL，没有就给空数组。',
-    '17. reviewCards：给 3~5 组真正可复习的问题与答案，问题必须以问号结尾，答案不超过 60 个汉字；覆盖视频最值得记住的结论，不要用「标题 + 第一条要点」凑数；没有足够内容可少给，但不要编造。',
+    '12. contentType：先判断视频主体，不要先看标签、分区或标题。按顺序判断：①主要跟拍真实人物、事件或行业，作者以记录者身份出现→documentary；②手把手教操作→tutorial；③两人以上有提问回答的访谈→interview（单人播客不算，按内容归 opinion/science/tutorial）；④只评具体产品、服务或工具→review（影视/作品评论归 opinion）；⑤作者对事件、人物、作品、公司或行业趋势的判断、评价或预测是内容主体→opinion（解释背景只是辅助；以「某公司或行业为什么成功或失败、未来会怎样」给出作者判断的商业分析，以及以批判某种社会现象、评论语言或文化现状、呼吁改变为主体的文化评论，也归此类）；⑥解释知识、机制、词源、原理，或逐条拆解、纠正一个事实性流传说法/谣言/误解→science（以「这个说法是否成立」「这个词或现象从哪来」为主体时，即使作者在反驳、有明确立场，也归 science；只是中立解释、没有明确批评或主张时也归 science）；⑦系列课程→course；⑧都不符合→other。平台分区和标签只作证据；【内容类型提示】标明纪录片时必须选 documentary，即使有旁白、解说或作者反思，也不要因此改判 opinion。',
+    '13. contentTypeConfidence：0~1 的小数，表示你对 contentType 的把握；contentTypeReason：不超过 40 字，写触发该类型的依据（例如「全程跟拍摊贩，作者是记录者」）。不确定时 confidence 低于 0.5，并选 other，不要硬选 opinion。',
+    '14. template：只填与 contentType 对应的字段。tutorial 填 prerequisites 与 steps；course 填 prerequisites、steps（课程脉络）与 exercises；opinion 填 arguments（claim/basis）与 doubts；science 填 mechanisms（point/evidence）与 misconceptions；review 填 comparisons（item/verdict/basis）；interview 填 people（name/view）；documentary 填 timeline（label/time/event）与 doubts；other 输出空对象。documentary 的 timeline 只收视频里真实出现的时间顺序事件，没有就空数组，不要拿章节标题硬凑；doubts 写纪录片对事实、归因或立场的可质疑之处，没有就空数组。opinion 的 doubts 要针对视频论证本身，不要照抄观众评论；观众评论只放 discussion。没有素材支撑的字段给空数组。',
+    '15. quotes：从字幕原文里摘 1~3 句最有代表性的原话，每句不超过 80 字，不改写、不拼接；带时间就写 time。没有字幕就给空数组。',
+    '16. terms：3~8 个本视频真正出现的专业术语或关键词，name 2~12 个字，definition 一句话解释（不超过 80 字）；没有就给空数组。',
+    '17. resources：只列视频里明确提到的书、文章、工具、网站、课程等，name 写名称，note 写一句说明；不要编 URL，没有就给空数组。',
+    '18. reviewCards：给 3~5 组真正可复习的问题与答案，问题必须以问号结尾，答案不超过 60 个汉字；覆盖视频最值得记住的结论，不要用「标题 + 第一条要点」凑数；没有足够内容可少给，但不要编造。',
   ].join('\n')
 }
 
@@ -1218,6 +1231,18 @@ export async function summarize(ctx, config, input = {}) {
     )
   }
   const finalResult = result || buildDigestFallback(fallbackTitle, transcriptDigest || materialTranscript)
+  const forcedDocumentary = content?.genre === 'documentary'
+  if (forcedDocumentary && finalResult.contentType !== 'documentary') {
+    finalResult.contentType = 'documentary'
+    finalResult.template = normalizeTemplate(finalResult.template, 'documentary')
+  }
+  if (forcedDocumentary && !finalResult.typeReason) finalResult.typeReason = '平台标注纪录片'
+  // 低置信度不硬塞观点：落 other，避免类型与模板一起跑偏。
+  if (!forcedDocumentary && finalResult.typeConfidence !== null && Number.isFinite(Number(finalResult.typeConfidence)) && Number(finalResult.typeConfidence) < 0.5 && finalResult.contentType !== 'other') {
+    finalResult.contentType = 'other'
+    finalResult.template = {}
+    finalResult.typeReason = finalResult.typeReason || '类型置信度低，归入其他'
+  }
   if (config?.editorPass) {
     const edited = await editSummary(ctx, config, {
       title: fallbackTitle,

@@ -22,6 +22,7 @@ import {
   normalizeReviewCards,
   normalizeTemplate,
   normalizeTerms,
+  normalizeTypeConfidence,
   scoreNoteQuality,
   templateSections,
 } from './note-content.js'
@@ -401,7 +402,7 @@ const TEMPLATE_TABLE_SPECS = {
   mechanisms: { headers: ['机制', '证据'], fields: ['point', 'evidence'] },
   comparisons: { headers: ['对象', '结论', '依据'], fields: ['item', 'verdict', 'basis'] },
   people: { headers: ['人物', '观点'], fields: ['name', 'view'] },
-  timeline: { headers: ['时间', '事件'], fields: [] },
+  timeline: { headers: ['节点', '事件'], fields: [] },
 }
 
 function escapeCell(value) {
@@ -865,11 +866,14 @@ export function renderVideoNoteV5(input = {}) {
   const duration = toCount(source.duration)
   const publishedAt = cleanInline(normalizePublishedAt(source.publishedAt))
   const contentSource = cleanInline(source.contentSource) || 'metadata'
+  const genre = cleanInline(source.genre)
   const transcriptOrigin = cleanInline(source.transcriptOrigin) || contentSource
   const transcriptOriginName = transcriptOriginLabel(transcriptOrigin)
   const concepts = contentQuality === 'full' ? normalizeConcepts(source.concepts) : []
   const numbers = contentQuality === 'full' ? normalizeNumbers(source.numbers) : []
   const contentType = normalizeContentType(source.contentType)
+  const typeConfidence = normalizeTypeConfidence(source.typeConfidence)
+  const typeReason = cleanInline(source.typeReason)
   const template = contentQuality === 'full' ? normalizeTemplate(source.template, contentType) : {}
   const quotes = contentQuality === 'full' ? normalizeQuotes(source.quotes) : []
   const terms = contentQuality === 'full' ? normalizeTerms(source.terms) : []
@@ -1087,6 +1091,9 @@ export function renderVideoNoteV5(input = {}) {
     type: 'video-note',
     format: 5,
   }
+  if (genre) meta.genre = genre
+  if (typeConfidence !== null) meta.contentTypeConfidence = typeConfidence
+  if (typeReason) meta.contentTypeReason = typeReason
   if (duration > 0) meta.duration = duration
   if (publishedAt) meta.publishedAt = publishedAt
   if (review) meta.review = review

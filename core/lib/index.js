@@ -813,6 +813,9 @@ export function apply(ctx, rawConfig = {}) {
         duration: Number(content?.duration) || 0,
         publishedAt: content?.publishedAt || '',
         contentType: noteContentType,
+        typeConfidence: summary.typeConfidence,
+        typeReason: summary.typeReason,
+        genre: content?.genre || '',
         template: noteTemplate,
         quotes: noteQuotes,
         terms: noteTerms,
@@ -935,6 +938,9 @@ export function apply(ctx, rawConfig = {}) {
         tags: allTags,
         noteTags,
         contentType: noteContentType,
+        typeConfidence: summary.typeConfidence ?? null,
+        typeReason: summary.typeReason || '',
+        category: content?.category || '',
         quality: noteQuality,
         review: noteReview,
         createdAt,
@@ -1471,10 +1477,23 @@ export function apply(ctx, rawConfig = {}) {
     const archivePage = Number(found.video.page) || Number(noteMeta?.meta?.page) || (archiveSource === 'bilibili' ? extractPage(noteMeta?.url || '') : 1)
     const archiveTranscript = parsed.text || parsed.timed
     const archiveOrigin = String(noteMeta?.meta?.transcriptOrigin || noteMeta?.meta?.contentSource || '').trim()
+    let archiveGenre = String(noteMeta?.meta?.genre || '').trim()
+    let archiveCategory = String(noteMeta?.meta?.category || '').trim()
+    if (!archiveGenre) {
+      const archiveEpId = extractBangumiEpId(archiveUrl)
+      if (archiveEpId) {
+        const episode = await resolveBangumiEpisode(archiveEpId).catch(() => null)
+        archiveGenre = episode?.genre || ''
+        archiveCategory = archiveCategory || episode?.category || ''
+      }
+    }
+    if (!archiveCategory && archiveGenre === 'documentary') archiveCategory = '纪录片'
     const prefetchedContent = {
       title: archiveTitle,
       url: archiveUrl,
       source: archiveSource,
+      genre: archiveGenre,
+      category: archiveCategory,
       bvid: archiveBvid,
       videoId: archiveVideoId,
       page: archivePage,

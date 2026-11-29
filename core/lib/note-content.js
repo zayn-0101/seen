@@ -50,11 +50,8 @@ const CONTENT_TYPE_ALIASES = new Map([
   ['review', 'review'],
   ['评测', 'review'],
   ['测评', 'review'],
-  ['盘点', 'review'],
   ['interview', 'interview'],
-  ['podcast', 'interview'],
   ['访谈', 'interview'],
-  ['播客', 'interview'],
   ['对话', 'interview'],
   ['documentary', 'documentary'],
   ['纪录', 'documentary'],
@@ -74,7 +71,7 @@ const TEMPLATE_KEYS_BY_TYPE = Object.freeze({
   science: ['mechanisms', 'misconceptions'],
   review: ['comparisons'],
   interview: ['people'],
-  documentary: ['timeline'],
+  documentary: ['timeline', 'doubts'],
   other: []
 });
 
@@ -181,6 +178,20 @@ export function normalizeContentType(value) {
   const lower = raw.toLowerCase();
   if (CONTENT_TYPES.some((item) => item.id === lower)) return lower;
   return CONTENT_TYPE_ALIASES.get(raw) || CONTENT_TYPE_ALIASES.get(lower) || 'other';
+}
+
+/** 模型对内容类型的置信度；无效或缺失返回 null，旧结果不会被误判成低置信。 */
+export function normalizeTypeConfidence(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'string' && value.trim() === '') return null;
+  const number = Number(value);
+  if (!Number.isFinite(number)) return null;
+  return Math.round(Math.min(1, Math.max(0, number)) * 100) / 100;
+}
+
+/** 类型判定依据，只给状态和隐藏元数据用，不进正文。 */
+export function normalizeTypeReason(value, max = 60) {
+  return cleanText(value, max);
 }
 
 export function normalizeKeyPointPoints(value) {

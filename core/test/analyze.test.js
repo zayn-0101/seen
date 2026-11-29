@@ -52,6 +52,145 @@ test('buildSummarizePrompt requires denser key points for long videos', () => {
   assert.doesNotMatch(short, /8~15 个主题/)
 })
 
+test('buildSummarizePrompt separates documentary, interview, review and opinion', () => {
+  const prompt = buildSummarizePrompt({
+    title: '手机壳的灰色帝国',
+    subject: '社会学',
+    content: { transcript: '一段跟拍记录。' },
+  })
+  assert.match(prompt, /单人播客不算/)
+  assert.match(prompt, /影视\/作品评论归 opinion/)
+  assert.match(prompt, /documentary 填 timeline（label\/time\/event）与 doubts/)
+  assert.match(prompt, /这个说法是否成立/)
+  assert.match(prompt, /某公司或行业为什么成功或失败/)
+  assert.match(prompt, /批判某种社会现象/)
+  assert.match(prompt, /事实性流传说法/)
+})
+
+test('buildSummarizePrompt marks platform documentary content', () => {
+  const prompt = buildSummarizePrompt({
+    title: '手机壳的灰色帝国',
+    subject: '社会学',
+    content: { desc: '一部纪录片。', genre: 'documentary', transcript: '一段跟拍记录。' },
+  })
+  assert.match(prompt, /【内容类型提示】纪录片/)
+  assert.match(prompt, /必须选 documentary/)
+})
+
+test('buildSummarizePrompt passes platform category and asks for confidence', () => {
+  const prompt = buildSummarizePrompt({
+    title: '一个科普视频',
+    subject: '测试',
+    content: { category: '科学科普', transcript: '一段讲解。' },
+  })
+  assert.match(prompt, /【平台分区】科学科普（平台分类，只作参考，不能代替内容判断）/)
+  assert.match(prompt, /按顺序判断/)
+  assert.match(prompt, /contentTypeConfidence/)
+  assert.match(prompt, /不确定时 confidence 低于 0.5/)
+})
+
+test('normalizeSummary reads type confidence and reason', () => {
+  const result = normalizeSummary({
+    summary: '摘要',
+    keyPoints: [{ title: '主题', points: ['要点'] }],
+    contentType: 'opinion',
+    contentTypeConfidence: 0.73,
+    contentTypeReason: '作者在论证一个判断',
+  }, '标题')
+  assert.equal(result.typeConfidence, 0.73)
+  assert.equal(result.typeReason, '作者在论证一个判断')
+  assert.equal(normalizeSummary({ summary: '摘要' }, '标题').typeConfidence, null)
+})
+
+test('summarize trusts the platform documentary hint', async () => {
+  const ctx = {
+    llm: {
+      stream: () => JSON.stringify({
+        summary: '一部关于手机壳产业的纪录片。',
+        keyPoints: [{ title: '尾货生意', points: ['工厂清库存'] }],
+        contentType: 'opinion',
+        template: {
+          arguments: [{ claim: '低价来自尾货', basis: '工厂倒贴运费' }],
+          doubts: ['个案不能代表全部从业者。'],
+        },
+      }),
+    },
+  }
+  const result = await summarize(ctx, {}, {
+    title: '手机壳的灰色帝国',
+    content: { genre: 'documentary', transcript: '一段跟拍记录。' },
+  })
+  assert.equal(result.contentType, 'documentary')
+  assert.deepEqual(result.template.timeline, [])
+  assert.deepEqual(result.template.doubts, ['个案不能代表全部从业者。'])
+  assert.equal(result.template.arguments, undefined)
+})
+
+test('summarize sends low-confidence types to other', async () => {
+  const ctx = {
+    llm: {
+      stream: () => JSON.stringify({
+        summary: '一段不太好归类的杂谈。',
+        keyPoints: [{ title: '主题', points: ['要点'] }],
+        contentType: 'opinion',
+        contentTypeConfidence: 0.2,
+        contentTypeReason: '既像评论又像记录',
+        template: { arguments: [{ claim: '一个判断', basis: '一个依据' }] },
+      }),
+    },
+  }
+  const result = await summarize(ctx, {}, {
+    title: '难归类的视频',
+    content: { transcript: '一段杂谈。' },
+  })
+  assert.equal(result.contentType, 'other')
+  assert.deepEqual(result.template, {})
+  assert.equal(result.typeConfidence, 0.2)
+  assert.equal(result.typeReason, '既像评论又像记录')
+})
+
+test('summarize keeps a type when confidence is missing', async () => {
+  const ctx = {
+    llm: {
+      stream: () => JSON.stringify({
+        summary: '作者在解释一个机制。',
+        keyPoints: [{ title: '主题', points: ['要点'] }],
+        contentType: 'opinion',
+        template: { arguments: [{ claim: '一个判断', basis: '一个依据' }] },
+      }),
+    },
+  }
+  const result = await summarize(ctx, {}, {
+    title: '没有置信度的视频',
+    content: { transcript: '一段论证。' },
+  })
+  assert.equal(result.typeConfidence, null)
+  assert.equal(result.contentType, 'opinion')
+  assert.equal(result.template.arguments.length, 1)
+})
+
+test('summarize keeps a confident opinion', async () => {
+  const ctx = {
+    llm: {
+      stream: () => JSON.stringify({
+        summary: '作者在论证一个判断。',
+        keyPoints: [{ title: '主题', points: ['要点'] }],
+        contentType: 'opinion',
+        contentTypeConfidence: 0.8,
+        contentTypeReason: '作者自己的判断是内容主体',
+        template: { arguments: [{ claim: '一个判断', basis: '一个依据' }], doubts: ['反例？'] },
+      }),
+    },
+  }
+  const result = await summarize(ctx, {}, {
+    title: '观点视频',
+    content: { transcript: '一段论证。' },
+  })
+  assert.equal(result.contentType, 'opinion')
+  assert.equal(result.typeConfidence, 0.8)
+  assert.equal(result.template.arguments.length, 1)
+})
+
 test('summarize keeps timed transcript beyond 14k up to the material cap', async () => {
   const seenPrompts = []
   const ctx = {

@@ -152,6 +152,7 @@ function normalizeBangumiEpisode(payload, epId) {
   const rawDuration = toNumber(ep.duration)
   const stat = ep.stat && typeof ep.stat === 'object' ? ep.stat : {}
   const showTitle = stripHtml(ep.show_title || ep.long_title || ep.title || '')
+  const genre = Number(payload?.result?.type ?? payload?.data?.result?.type) === 3 ? 'documentary' : ''
   return {
     epId: id,
     bvid,
@@ -160,6 +161,8 @@ function normalizeBangumiEpisode(payload, epId) {
     title: showTitle,
     showTitle,
     seasonTitle: stripHtml(payload?.result?.title || payload?.data?.result?.title || ''),
+    genre,
+    category: genre === 'documentary' ? '纪录片' : '',
     // PGC 的 duration 是毫秒；正常视频的 duration 是秒，调用方优先用 fetchView。
     duration: rawDuration && rawDuration > 0 ? Math.round(rawDuration / 1000) : 0,
     publishedAt: normalizePublishedAt(ep.pub_time),
@@ -612,6 +615,8 @@ export async function fetchView(bvid, p = 1) {
     duration: toNumber(selected?.duration) ?? toNumber(d.duration) ?? 0,
     publishedAt: normalizePublishedAt(d.pubdate),
     owner: String(d.owner?.name ?? ''),
+    category: String(d.tname ?? ''),
+    categoryId: toNumber(d.tid),
     stat: d.stat && typeof d.stat === 'object' ? d.stat : {},
     pages,
     subtitle: Array.isArray(d?.subtitle?.list)
@@ -841,6 +846,8 @@ function emptyContent(overrides = {}) {
     desc: '',
     tags: [],
     owner: '',
+    genre: '',
+    category: '',
     stat: {},
     transcript: '',
     transcriptSource: '',
@@ -911,6 +918,8 @@ export async function fetchContent(input = {}) {
         title: displayTitle,
         desc: search?.desc || '',
         tags: search?.tags || [],
+        genre: bangumi?.genre || '',
+        category: bangumi?.category || search?.category || '',
       })
     }
 
@@ -925,6 +934,8 @@ export async function fetchContent(input = {}) {
         title: displayTitle,
         desc: search?.desc || bangumi?.desc || '',
         tags: search?.tags || [],
+        genre: bangumi?.genre || '',
+        category: bangumi?.category || search?.category || '',
         duration: bangumi?.duration || 0,
         publishedAt: bangumi?.publishedAt || '',
         stat: bangumi?.stat && typeof bangumi.stat === 'object' ? bangumi.stat : {},
@@ -991,6 +1002,8 @@ export async function fetchContent(input = {}) {
       desc,
       tags,
       owner,
+      genre: bangumi?.genre || '',
+      category: view?.category || bangumi?.category || '',
       stat,
       transcript,
       transcriptSource,

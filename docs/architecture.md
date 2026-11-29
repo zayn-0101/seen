@@ -24,7 +24,7 @@
       → transcript.fetchTranscript()：播放器字幕（校验 AI 字幕 URL 的 aid+cid）→ yt-dlp SRT → 下载音频 + 本地 Whisper 转写
       → classify()：LLM JSON → {isCourse, subject, title, keywords}
       → 非课程：markSeen，静默
-      → summarize()：LLM JSON → {summary, question, answer, keyPoints, reviewCards, concepts, numbers, template, quotes, terms, resources, contentType, tags, discussion, mnemonSummary}
+      → summarize()：LLM JSON → {summary, question, answer, keyPoints, reviewCards, concepts, numbers, template, quotes, terms, resources, contentType, typeConfidence, typeReason, tags, discussion, mnemonSummary}
       → renderVideoNoteV5()（旧 renderVideoNote 仅保留给 format 4）
       → writeVideoNote()（原子写；冲突处理）
       → updateSubjectManual()（只更新 AUTO 区）
@@ -141,8 +141,8 @@
 | foreground*.js | 跨平台前台窗口读取 |
 | bilibili.js | URL/bvid/番剧 ep 解析与 B 站内容抓取（含多 P 的 page/part） |
 | transcript.js | B 站字幕抓取与缓存、无字幕音频下载 + 本地转写兜底 |
-| analyze.js | LLM 提示词、JSON 解析、分类/总结、发布前润色、无章节视频的时间轴切段 |
-| note-content.js | 内容类型（8 类）、类型模板字段与上限、要点时间戳、原话/术语/资源归一、质量分 |
+| analyze.js | LLM 提示词、JSON 解析、分类/总结（主体决策树 + 置信度）、发布前润色、无章节视频的时间轴切段 |
+| note-content.js | 内容类型（8 类，含类型置信度/依据归一）、类型模板字段与上限、要点时间戳、原话/术语/资源归一、质量分 |
 | review-schedule.js | 间隔复习调度：1/3/7/16/35 天阶梯、到期队列与统计 |
 | tags.js | 四层标签归一（学科/主题/类型/概念）、主题词表与包含合并、主题标签合并 |
 | concept.js | 概念归一、跨笔记关联打分、概念索引 |

@@ -179,6 +179,61 @@ test('renderVideoNoteV5 uses Chinese properties, numbered sections and collapsib
   assert.ok(md.includes('"bvid": "BV1test"'))
 })
 
+test('renderVideoNoteV5 documentary keeps doubts without inventing a timeline', () => {
+  const md = renderVideoNoteV5({
+    title: '手机壳的灰色帝国',
+    subject: '社会学',
+    contentType: 'documentary',
+    genre: 'documentary',
+    contentQuality: 'full',
+    summary: '一部跟拍产业链的纪录片。',
+    keyPoints: [{ title: '尾货生意', points: ['工厂清库存'] }],
+    template: { timeline: [], doubts: ['把尾货清仓与仿制侵权混在「割」的框架里。'] },
+    noteRoot: '视频笔记',
+  })
+  assert.ok(md.includes('类型: "纪录"'))
+  assert.ok(md.includes('"genre": "documentary"'))
+  assert.ok(!md.includes('### 事件时间线'))
+  assert.ok(md.includes('## 02 可质疑之处'))
+  assert.ok(md.includes('把尾货清仓与仿制侵权混在「割」的框架里。'))
+  assert.ok(md.includes('## 03 我的补充'))
+})
+
+test('renderVideoNoteV5 uses 节点 as the timeline table header', () => {
+  const md = renderVideoNoteV5({
+    title: '手机壳的灰色帝国',
+    subject: '社会学',
+    contentType: 'documentary',
+    contentQuality: 'full',
+    summary: '一部跟拍产业链的纪录片。',
+    keyPoints: [{ title: '尾货生意', points: ['工厂清库存'] }],
+    template: {
+      timeline: [{ label: '三兄弟出摊', event: '骑三轮车到市区摆摊', time: 17 }],
+      doubts: [],
+    },
+    noteRoot: '视频笔记',
+  })
+  assert.ok(md.includes('| 节点 | 事件 |'))
+  assert.ok(md.includes('| 三兄弟出摊 | 骑三轮车到市区摆摊 |'))
+  assert.ok(md.includes('### 事件时间线'))
+})
+
+test('renderVideoNoteV5 stores type confidence and reason in seen-meta', () => {
+  const md = renderVideoNoteV5({
+    title: '观点视频',
+    subject: '测试',
+    contentType: 'opinion',
+    typeConfidence: 0.62,
+    typeReason: '作者的判断是内容主体',
+    contentQuality: 'full',
+    summary: '摘要',
+    keyPoints: [{ title: '主题', points: ['要点'] }],
+    noteRoot: '视频笔记',
+  })
+  assert.ok(md.includes('"contentTypeConfidence": 0.62'))
+  assert.ok(md.includes('"contentTypeReason": "作者的判断是内容主体"'))
+})
+
 test('renderVideoNoteV5 metadata-only omits knowledge points and cards', () => {
   const md = renderVideoNoteV5({
     title: '仅元数据',

@@ -12,6 +12,8 @@ import {
   normalizeReviewCards,
   normalizeTemplate,
   normalizeTerms,
+  normalizeTypeConfidence,
+  normalizeTypeReason,
   scoreNoteQuality,
   templateSections,
 } from '../lib/note-content.js'
@@ -25,8 +27,24 @@ test('normalizeContentType accepts labels and aliases', () => {
   assert.equal(normalizeContentType('纪录'), 'documentary')
   assert.equal(normalizeContentType('课程'), 'course')
   assert.equal(normalizeContentType('tutorial'), 'tutorial')
+  assert.equal(normalizeContentType('盘点'), 'other')
+  assert.equal(normalizeContentType('播客'), 'other')
+  assert.equal(normalizeContentType('podcast'), 'other')
   assert.equal(normalizeContentType('unknown'), 'other')
   assert.equal(normalizeContentType(''), 'other')
+})
+
+test('normalizeTypeConfidence clamps numbers and ignores junk', () => {
+  assert.equal(normalizeTypeConfidence(0.876), 0.88)
+  assert.equal(normalizeTypeConfidence(1.2), 1)
+  assert.equal(normalizeTypeConfidence(-1), 0)
+  assert.equal(normalizeTypeConfidence('0.4'), 0.4)
+  assert.equal(normalizeTypeConfidence('junk'), null)
+  assert.equal(normalizeTypeConfidence(null), null)
+  assert.equal(normalizeTypeConfidence(''), null)
+  assert.equal(normalizeTypeConfidence('   '), null)
+  assert.equal(normalizeTypeReason('  全程跟拍摊贩，作者是记录者  '), '全程跟拍摊贩，作者是记录者')
+  assert.equal(normalizeTypeReason('x'.repeat(80)).length, 60)
 })
 
 test('normalizeKeyPointPoints turns strings and objects into text/time points', () => {
@@ -125,6 +143,21 @@ test('templateSections maps content types to ordered sections', () => {
   assert.deepEqual(templateSections('opinion').map((item) => item.title), ['论证结构', '可质疑之处'])
   assert.deepEqual(templateSections('science').map((item) => item.title), ['机制与证据', '常见误解'])
   assert.deepEqual(templateSections('other'), [])
+})
+
+test('templateSections includes documentary timeline and doubts', () => {
+  assert.deepEqual(templateSections('documentary').map((item) => item.title), ['事件时间线', '可质疑之处'])
+})
+
+test('normalizeTemplate keeps timeline and doubts for documentary', () => {
+  const template = normalizeTemplate({
+    timeline: [{ label: '2023 年', event: '记者开始调查' }],
+    doubts: ['归因是否成立'],
+    arguments: [{ claim: '不该这样' }],
+  }, 'documentary')
+  assert.deepEqual(Object.keys(template).sort(), ['doubts', 'timeline'])
+  assert.equal(template.timeline[0].event, '记者开始调查')
+  assert.deepEqual(template.doubts, ['归因是否成立'])
 })
 
 test('scoreNoteQuality rewards rich transcripts and penalises thin notes', () => {
