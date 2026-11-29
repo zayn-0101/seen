@@ -722,3 +722,21 @@
 - [x] 安装包内 `fetchContent` 复测 ep737919 返回 `matched:true`、`BV1Xs4y1j76s`、bangumi URL
 - [x] `git push origin main`（`ded0a44..6806b22`）与 tag `v0.5.13` 已推送，tag 指向版本提交 `6806b22`
 - [x] GitHub Release 已发布并设为 latest：https://github.com/zayn-0101/seen/releases/tag/v0.5.13 ，资产 `Seen-v0.5.13.dmg` 89,221,559 bytes
+
+## 2026-11-29 v0.5.14 发布：B 站番剧 ep 自动检测修复
+
+背景：v0.5.13 只修了手动抓取链路；用户在实际使用中反馈番剧 ep 链接「还是有问题」。排查发现自动检测（前台轮询）仍只认 BV 号，`/bangumi/play/ep...` 页面在 `onBilibili` 分支被静默 return，永远不会进入队列。
+
+- [x] 根因：`core/lib/index.js` 自动检测只调用 `extractBvid`；番剧 ep 没有 BV，随后被「B 站非视频页」判断拦截。
+- [x] 修复提交 `7933730 fix: 自动识别 B 站番剧 ep 单集`，版本提交 `36d31de chore: release v0.5.14`
+- [x] `core/lib/bilibili.js` 新增 `isBilibiliVideoUrl`：普通 BV 视频或番剧 ep 单集返回 true，`ss` 季页、首页等非视频页返回 false
+- [x] `core/lib/index.js` 新增 `resolveBangumiBvid`：自动检测先经 PGC 解析 ep→bvid，成功缓存 10 分钟、失败缓存 60 秒；解析失败时 ep 仍可进入队列，由 `fetchContent` 兜底
+- [x] `web/app.js` 前台面板增加 `ep<id>` 标签；README、CLAUDE.md、contracts、architecture、模板方案同步
+- [x] 测试：`core/test/bilibili-url.test.js` 新增 `isBilibiliVideoUrl` 用例；`cd core && node --test` 416/416；`npm run check` 123 个文件；`npm run self-check` 23 篇（当前格式 23 / 旧格式 0）错误 0 警告 0
+- [x] 真实检测：Chrome 打开 ep 页面并前台停留，`~/.seen/state/poll.log` 出现 `foreground.browser ... id=BV1Xs4y1j76s`；关闭标签后未触发处理
+- [x] `./scripts/make-release.sh` 产出 `dist/Seen-v0.5.14.dmg`（85M，universal，版本 0.5.14，固定证书 `Seen Local Signing`）
+- [x] DMG SHA256：`4b16735765193161f2740d08f4f9dd8e82b3e4bc894d1111febcd93f64ab1e3b`；大小 89,266,186 bytes
+- [x] 安装到 `/Applications/Seen.app`，旧版本备份在 `~/.seen/install-backups/Seen.app.20261129-095317`；安装后进程 PID 72335、服务 PID 72352，`codesign --verify --deep --strict` 通过，`/api/status` 返回 ok、polling true、vault 正常
+- [x] 安装包内 `fetchContent` 复测 ep737919：`matched:true`、`BV1Xs4y1j76s`、保留 bangumi 播放页 URL、时长 598 秒
+- [x] `git push origin main`（`1355ced..36d31de`）与 tag `v0.5.14` 已推送，tag 指向版本提交 `36d31de`
+- [x] GitHub Release 已发布并设为 latest：https://github.com/zayn-0101/seen/releases/tag/v0.5.14 ，资产 `Seen-v0.5.14.dmg` 89,266,186 bytes
