@@ -803,3 +803,12 @@
 - [x] `server/index.js` 在 `stable` 且 `queueSize > 1` 时发通知；抖音跳过（前台标题是站点口号，等「开始整理」时才有真实标题）
 - [x] 测试：`cd core && node --test` 449 tests / 449 pass / 0 fail；`npm run check` 126 个文件
 - [x] 文档：README 通知表新增「已加入队列」行并说明抖音例外；CLAUDE.md 通知节点说明同步
+
+## 2026-11-30 v0.5.17 发布：队列等待通知与文档收尾
+
+- 功能提交 `ef6476c`，文档同步提交 `8c68695`，版本提交 `d2e2430`；`main` 推送 `1004690..d2e2430`，tag `v0.5.17` 已推送。
+- 安装包：`dist/Seen-v0.5.17.dmg`（89,274,144 bytes），SHA256 `b72103afcb950226919c325fd6dba28c3f7af16e39122febc9e0912486877860`。
+- 安装：`/Applications/Seen.app` 版本 0.5.17，旧版备份 `~/.seen/install-backups/Seen.app.20261130-234617`；主进程 PID 86352；`codesign --verify --deep --strict` 通过；`/api/status` ok、polling true、vault ok；安装包内确认存在 `buildQueuedNotification` 与 `queueSize`。
+- GitHub Release：<https://github.com/zayn-0101/seen/releases/tag/v0.5.17>，资产 `Seen-v0.5.17.dmg` 已上传（state uploaded，digest 与本地 SHA256 一致），已确认为 Latest。
+- 发布前验证：`cd core && node --test` 449 tests / 449 pass；`npm run check` 126 个文件；`npm run self-check` 37 篇 0 错误 0 警告。
+- 文档收尾：修正 README 类型判定默认方式、面板不显示置信度、补 `SEEN_TYPE_CLASSIFIER` 与类型筛选；CLAUDE.md 决策表仅 evidence 生效；CLAUDE.local.md 安装路径改为 `/Applications/Seen.app`；core/README.md 补 `setNoteType`；contracts 修正 template 归一说明；v5 计划与类型判定计划状态行收敛到已完成；architecture 补队列通知与 `structureEvidence`。
