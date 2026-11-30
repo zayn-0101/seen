@@ -271,7 +271,7 @@ export interface SummaryResult {
   typeReason: string              // ≤60 字，类型判定依据；旧结果为空字符串
   contentTypeSource: 'user'|'platform'|'evidence'|'model'
   structureEvidence: Record<string, { present: boolean, evidence: string }> | null  // 仅 evidence 模式；只进 state
-  template: Record<string, any[]>   // evidence 模式保留全部 10 个结构字段；model 模式按 contentType 保留对应字段
+  template: Record<string, any[]>   // 始终用 normalizeTemplateAll 归一 10 个结构字段；v5 由 templateTraits 派生渲染，format 4 才按类型裁剪
   quotes: Array<{ text: string, time?: number }>
   terms: Array<{ name: string, definition: string }>
   resources: Array<{ name: string, note?: string }>

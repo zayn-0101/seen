@@ -21,7 +21,7 @@ await controller.ready // 等待笔记目录准备完成
 start() / stop() / setPollInterval(ms) / setNoteLayout(layout) / setEditorPass(enabled) / setModel({ provider, model }) / setMnemonEnabled(enabled)
 scan({ url, force }) / scanBatch(inputs) / refreshHistory({ limit, onProgress }) / retryFailure(key)
 rebuildKnowledgePages() / resummarizeNote({ notePath }) / reprobeVault()
-getReviews() / recordReview({ notePath, rating }) / askLibrary({ question })
+getReviews() / recordReview({ notePath, rating }) / askLibrary({ question }) / setNoteType({ notePath, contentType })
 renameTag({ from, to }) / getStatus() / getSnapshot() / getHistory() / getConfig() / getEvents()
 onEvent(fn) / isReadOnly() / isStarted()
 ```

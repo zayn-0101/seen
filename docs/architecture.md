@@ -13,7 +13,7 @@
   → B 站番剧 ep：resolveBangumiEpisode(ep) 换成 bvid（成功缓存 10 分钟）
   → 去重（state.seen：bvid 优先，其次 <source>:<videoId>）
   → 稳定计数（stablePolls=2）
-  → 推入共享串行队列（process-queue.js，按 bvid/videoId/source/title/page 去重，最多 8 条）
+  → 推入共享串行队列（process-queue.js，按 bvid/videoId/source/title/page 去重，最多 8 条；前面有任务时服务端补发「已加入队列」通知，抖音除外）
   → processTitle()（自动识别、手动扫描、失败重试、重刷历史、字幕重整共用队列，一次只跑一条）
       → session.getBilibiliCookieHeader()（yt-dlp 将浏览器 Cookie 写入临时文件，读取后清理）
       → fetchContent()：
@@ -24,7 +24,7 @@
       → transcript.fetchTranscript()：播放器字幕（校验 AI 字幕 URL 的 aid+cid）→ yt-dlp SRT → 下载音频 + 本地 Whisper 转写
       → classify()：LLM JSON → {isCourse, subject, title, keywords}
       → 非课程：markSeen，静默
-      → summarize()：LLM JSON → {summary, question, answer, keyPoints, reviewCards, concepts, numbers, template, quotes, terms, resources, contentType, typeConfidence, typeReason, tags, discussion, mnemonSummary}
+      → summarize()：LLM JSON → {summary, question, answer, keyPoints, reviewCards, concepts, numbers, template, quotes, terms, resources, contentType, typeConfidence, typeReason, contentTypeSource, structureEvidence, tags, discussion, mnemonSummary}
       → renderVideoNoteV5()（旧 renderVideoNote 仅保留给 format 4）
       → writeVideoNote()（原子写；冲突处理）
       → updateSubjectManual()（只更新 AUTO 区）
