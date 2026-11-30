@@ -190,6 +190,11 @@ textarea.url-input { display: block; resize: none; font: inherit; line-height: 1
 .summary-body.empty p, .foreground p { margin: 4px 0 0; color: var(--muted); font-size: 12.5px; }
 .summary-title { margin: 0 0 5px; font-size: clamp(19px, 1.8vw, 25px); line-height: 1.38; letter-spacing: -.025em; font-weight: 700; overflow-wrap: anywhere; }
 .summary-subject { margin-bottom: 18px; color: var(--muted); font-size: 12px; }
+.summary-type { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: -8px 0 16px; color: var(--muted); font-size: 12px; }
+.summary-type-select { min-height: 30px; padding: 0 8px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--surface); color: inherit; font: inherit; font-size: 12px; }
+.summary-type-select:focus { outline: none; border-color: var(--focus); }
+.summary-type-status { color: var(--ink); font-weight: 550; }
+.summary-type-note { opacity: 0.75; }
 .summary-quote { margin: 0 0 18px; padding: 15px 17px; border-left: 3px solid var(--accent); border-radius: 0 9px 9px 0; background: var(--surface-soft); color: var(--ink); font-size: 13px; line-height: 1.8; }
 .summary-warnings {
   margin-top: 18px;

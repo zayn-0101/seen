@@ -1,12 +1,13 @@
 /**
  * seen-core · 标签体系
  *
- * 四层标签：学科（裸标签）/ 主题（裸标签）/ 类型（类型/xxx）/ 概念（概念/xxx）。
- * 主题与类型由 LLM 在总结阶段产出，这里只做形态归一、包含合并与词表约束。
+ * 标签分三类：学科（裸标签）/ 主题（裸标签）/ 概念（概念/xxx）。
+ * 类型不再写标签，统一由 video.contentType 派生；主题由 LLM 在总结阶段产出，这里只做形态归一、包含合并与词表约束。
  * 纯函数，不访问文件系统。
  */
 
 import { conceptKey } from './concept.js'
+import { contentTypeLabel } from './note-content.js'
 
 /** 可选的视频形态，固定枚举，避免模型自造「干货」「合集」这类词。 */
 export const TAG_TYPES = ['教程', '科普', '访谈', '评测', '观点', '纪录', '播客', '课程']
@@ -114,8 +115,8 @@ export function mergeNoteTags({ subject = '', themes = [], extras = [] } = {}) {
   return result
 }
 
-/** 组装完整标签：学科 → 主题 → 类型 → 概念；与学科同 key 的主题让位。 */
-export function mergeTags({ subject = '', themes = [], types = [], concepts = [] } = {}) {
+/** 组装完整标签：学科 → 主题 → 概念；类型只由 contentType 单源生成，不再写类型标签。 */
+export function mergeTags({ subject = '', themes = [], concepts = [] } = {}) {
   const result = []
   const seen = new Set()
   const push = (name) => {
@@ -128,7 +129,6 @@ export function mergeTags({ subject = '', themes = [], types = [], concepts = []
   const subjectName = normalizeTagName(subject)
   if (subjectName) push(subjectName)
   for (const theme of normalizeThemes(themes)) push(theme)
-  for (const type of normalizeTagTypes(types)) push('类型/' + type)
   for (const concept of Array.isArray(concepts) ? concepts : []) {
     const name = typeof concept === 'string' ? concept : concept?.name
     const clean = normalizeTagName(name)
@@ -194,12 +194,28 @@ export function buildTagIndex(videos = []) {
       const name = String(tag ?? '').trim()
       const key = conceptKey(name)
       if (!name || !key) continue
+      // 旧版「类型/」标签只读时丢弃；类型统一由 contentType 派生，避免第二来源。
+      if (name.startsWith('类型/')) continue
       let bucket = map.get(key)
       if (!bucket) {
         bucket = { name, type: subjectName && name === subjectName ? 'subject' : tagKind(name), videos: [] }
         map.set(key, bucket)
       }
       bucket.videos.push({
+        title: String(video?.title ?? ''),
+        notePath: String(video?.notePath ?? ''),
+        subject: String(video?.subject ?? ''),
+      })
+    }
+    const typeId = String(video?.contentType ?? '').trim()
+    if (typeId) {
+      const typeKey = 'type:' + typeId
+      let typeBucket = map.get(typeKey)
+      if (!typeBucket) {
+        typeBucket = { name: contentTypeLabel(typeId), type: 'type', videos: [] }
+        map.set(typeKey, typeBucket)
+      }
+      typeBucket.videos.push({
         title: String(video?.title ?? ''),
         notePath: String(video?.notePath ?? ''),
         subject: String(video?.subject ?? ''),

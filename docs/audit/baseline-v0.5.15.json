@@ -1,0 +1,746 @@
+{
+  "version": "0.5.15",
+  "classifier": "model",
+  "chars": 6000,
+  "concurrency": 2,
+  "runs": 3,
+  "recordedAt": "2026-11-30T03:36:06.722Z",
+  "note": "v0.5.15 当前模型基线；每次 26 条，真实调用模型。",
+  "results": [
+    {
+      "run": 1,
+      "summary": {
+        "pass": 26,
+        "total": 26,
+        "fail": 0,
+        "skipped": 0
+      },
+      "cases": [
+        {
+          "status": "pass",
+          "expected": "tutorial",
+          "actual": "tutorial",
+          "confidence": 0.95,
+          "chars": 6012,
+          "title": "DeepSeek Harness 超详细教程！50 分钟吃透 DSH",
+          "reason": "全程手把手演示下载安装、配置、界面与插件操作。"
+        },
+        {
+          "status": "pass",
+          "expected": "science",
+          "actual": "science",
+          "confidence": 0.88,
+          "chars": 4048,
+          "title": "全世界都怎么称呼中国，系列第三期，今天讲汉字文化圈的日本／朝鲜／越南",
+          "reason": "以解释称谓词源与历史演变为主体，并纠正「支那即蔑称」的流行误解"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.82,
+          "chars": 6012,
+          "title": "英语播客：我为什么不回美国",
+          "reason": "作者以自身经历对比中美生活，表达不回美国的个人判断与评价。"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.82,
+          "chars": 1226,
+          "title": "是什么“毁”掉了中文？",
+          "reason": "以批判汉字污名化这一语言文化现象为主，有明确立场与呼吁。"
+        },
+        {
+          "status": "pass",
+          "expected": "science",
+          "actual": "science",
+          "confidence": 0.9,
+          "chars": 6012,
+          "title": "最强修仙宇宙！炼丹、御剑、渡劫，这些修仙设定到底从哪来的？",
+          "reason": "解释修仙设定、词源与历史演变，纠正“自古如此”的误解。"
+        },
+        {
+          "status": "pass",
+          "expected": "science",
+          "actual": "science",
+          "confidence": 0.88,
+          "chars": 3266,
+          "title": "中国人不知道“司机”是开“车”的吗？欧美人不知道 cheese 是 milk",
+          "reason": "逐条拆解并纠正流传的谣言与误解，重点在词源、构词法和常识机制。"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.85,
+          "chars": 5341,
+          "title": "三观正得发邪，才是短剧爆火的秘诀！这是我狂刷 4 个月短剧发现的真相！",
+          "reason": "作者以个人观看实验为依据，对短剧爆火、长剧衰落给出判断与文化评论。"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.82,
+          "chars": 2863,
+          "title": "我居然这样学好英语的",
+          "reason": "作者以个人经历反思英语学习方法并给出自己的判断。"
+        },
+        {
+          "status": "pass",
+          "expected": "science",
+          "actual": "science",
+          "confidence": 0.82,
+          "chars": 1282,
+          "title": "量子纠缠可能预示着宇宙是虚拟的？",
+          "reason": "逐层解释量子纠缠现象及其可能机制与假说，属于原理解释类内容。"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.86,
+          "chars": 6012,
+          "title": "黄仁勋困在网中央｜中美 AI 的鬼故事讲不下去了",
+          "reason": "以作者对事件的判断与归因为主体，八卦只是引子"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.82,
+          "chars": 4597,
+          "title": "割裂的 30 帧，GTA 6 为何让玩家产生分歧？",
+          "reason": "作者围绕锁30帧事件给出自己的判断与预测，属于观点评论。"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.9,
+          "chars": 6012,
+          "title": "这个草台班子的世界，比你想象的还要荒唐！",
+          "reason": "作者围绕事件给出判断与批评，属观点评论"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.88,
+          "chars": 6012,
+          "title": "字节拿大结果，你拿大红果",
+          "reason": "作者围绕字节系与AI短剧给出个人判断与批判，属行业趋势与文化评论"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.92,
+          "chars": 5847,
+          "title": "【盘点】互联网 10 大恶心设计，从愤怒到麻木……",
+          "reason": "主体是作者对互联网产品设计的批判与评价"
+        },
+        {
+          "status": "pass",
+          "expected": "tutorial",
+          "actual": "tutorial",
+          "confidence": 0.96,
+          "chars": 6012,
+          "title": "Give Me 15 Minutes. I'll Teach You 80%",
+          "reason": "全程演示 Obsidian 的基础操作、链接与同步设置，属于手把手教学。"
+        },
+        {
+          "status": "pass",
+          "expected": "tutorial",
+          "actual": "tutorial",
+          "confidence": 0.88,
+          "chars": 6012,
+          "title": "你为什么立即要用 Obsidian+AI 搭建第二大脑",
+          "reason": "作者逐步演示文件夹结构、插件配置与 AI 调用，属于手把手教操作。"
+        },
+        {
+          "status": "pass",
+          "expected": "tutorial",
+          "actual": "tutorial",
+          "confidence": 0.93,
+          "chars": 6012,
+          "title": "个人知识库怎么搭？最简单 Obsidian 入门教程",
+          "reason": "全程手把手带做下载、建仓库、建链接等操作步骤。"
+        },
+        {
+          "status": "pass",
+          "expected": "tutorial",
+          "actual": "tutorial",
+          "confidence": 0.9,
+          "chars": 5848,
+          "title": "一人公司全攻略：注册、报税、拿钱、架构一期讲完",
+          "reason": "全程手把手讲公司注册、报税、拿钱与架构搭建的操作步骤"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.88,
+          "chars": 6012,
+          "title": "我们熟悉的那个 3A 游戏时代，可能真的结束了",
+          "reason": "作者对 3A 行业趋势给出判断与预测，属行业评论而非操作教学。"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.86,
+          "chars": 5115,
+          "title": "GTA 背后的千亿豪赌",
+          "reason": "主体是分析GTA与Take-Two商业成败并给出判断，属商业观点分析。"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.88,
+          "chars": 4582,
+          "title": "当全国到处都是鹤岗，当初抄底鹤岗的年轻人却开始逃跑？",
+          "reason": "以作者对城市收缩趋势的判断和预测为主体，案例与数据均为论证服务。"
+        },
+        {
+          "status": "pass",
+          "expected": "documentary",
+          "actual": "documentary",
+          "confidence": 0.55,
+          "chars": 5778,
+          "title": "2026 北京外卖行业现状，八年骑手经历分享",
+          "reason": "跟拍北京骑手实地送餐并记录其八年经历，作者以记录和提问者身份出现。"
+        },
+        {
+          "status": "pass",
+          "expected": "science",
+          "actual": "science",
+          "confidence": 0.85,
+          "chars": 1322,
+          "title": "如果外星文明真的存在，为什么到现在都还没联系我们呢？",
+          "reason": "以问答解释费米悖论、光速通信与星际航行等机制，属知识解释。"
+        },
+        {
+          "status": "pass",
+          "expected": "documentary",
+          "actual": "documentary",
+          "confidence": 0.9,
+          "chars": 4098,
+          "title": "手机壳的灰色帝国，与背后产业链里的那些小生意人",
+          "reason": "平台提示纪录片，内容围绕纪录片第一集跟拍小生意人并作记录式解说"
+        },
+        {
+          "status": "pass",
+          "expected": "science",
+          "actual": "science",
+          "confidence": 0.72,
+          "chars": 1014,
+          "title": "山河表里潼关路",
+          "reason": "以潼关史实和两次保卫战为知识主线，解释历史兴亡"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.88,
+          "chars": 6012,
+          "title": "新三国真的一无是处吗？真正的三国应该什么样？",
+          "reason": "全片以评价《新三国》得失、给出作者判断与论证为主体"
+        }
+      ]
+    },
+    {
+      "run": 2,
+      "summary": {
+        "pass": 25,
+        "total": 26,
+        "fail": 1,
+        "skipped": 0
+      },
+      "cases": [
+        {
+          "status": "pass",
+          "expected": "tutorial",
+          "actual": "tutorial",
+          "confidence": 0.95,
+          "chars": 6012,
+          "title": "DeepSeek Harness 超详细教程！50 分钟吃透 DSH",
+          "reason": "全程手把手演示下载安装、配置与界面操作，属于操作教学。"
+        },
+        {
+          "status": "pass",
+          "expected": "science",
+          "actual": "science",
+          "confidence": 0.88,
+          "chars": 4048,
+          "title": "全世界都怎么称呼中国，系列第三期，今天讲汉字文化圈的日本／朝鲜／越南",
+          "reason": "逐条考据「支那」等称谓的词源与历史演变，属知识解释与说法辨析"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.82,
+          "chars": 6012,
+          "title": "英语播客：我为什么不回美国",
+          "reason": "作者以个人经历对中美生活方式做出评价与选择判断，属观点输出。"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.82,
+          "chars": 1226,
+          "title": "是什么“毁”掉了中文？",
+          "reason": "以批判语言污名化现象、呼吁改变为主体的文化评论，非单纯知识解释。"
+        },
+        {
+          "status": "pass",
+          "expected": "science",
+          "actual": "science",
+          "confidence": 0.86,
+          "chars": 6012,
+          "title": "最强修仙宇宙！炼丹、御剑、渡劫，这些修仙设定到底从哪来的？",
+          "reason": "主体解释修仙设定的来源与演变，属知识科普"
+        },
+        {
+          "status": "pass",
+          "expected": "science",
+          "actual": "science",
+          "confidence": 0.88,
+          "chars": 3266,
+          "title": "中国人不知道“司机”是开“车”的吗？欧美人不知道 cheese 是 milk",
+          "reason": "逐条拆解并纠正关于语言与常识的流传谣言，解释词源与构词"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.9,
+          "chars": 5341,
+          "title": "三观正得发邪，才是短剧爆火的秘诀！这是我狂刷 4 个月短剧发现的真相！",
+          "reason": "作者以个人观剧实验为依据，对短剧爆火原因、长剧行业衰落给出明确判断与文化批判。"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.82,
+          "chars": 2863,
+          "title": "我居然这样学好英语的",
+          "reason": "作者以个人经历阐述英语学习方法判断，主体是观点表达"
+        },
+        {
+          "status": "pass",
+          "expected": "science",
+          "actual": "science",
+          "confidence": 0.92,
+          "chars": 1282,
+          "title": "量子纠缠可能预示着宇宙是虚拟的？",
+          "reason": "解释量子纠缠机制并列举三种解释框架，属于知识科普"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.9,
+          "chars": 6012,
+          "title": "黄仁勋困在网中央｜中美 AI 的鬼故事讲不下去了",
+          "reason": "作者以热点事件为由头，主体是对地缘政治与 AI 产业的判断和预测"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.86,
+          "chars": 4597,
+          "title": "割裂的 30 帧，GTA 6 为何让玩家产生分歧？",
+          "reason": "作者以GTA6锁30帧为引，评价玩家割裂与R星设计取舍"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.88,
+          "chars": 6012,
+          "title": "这个草台班子的世界，比你想象的还要荒唐！",
+          "reason": "以作者对美国政商事件的分析、批判与趋势判断为主体，非操作教学或中立科普"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.95,
+          "chars": 6012,
+          "title": "字节拿大结果，你拿大红果",
+          "reason": "围绕红果与AI短剧给出作者判断和商业伦理批评"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.95,
+          "chars": 5847,
+          "title": "【盘点】互联网 10 大恶心设计，从愤怒到麻木……",
+          "reason": "作者盘点并批判互联网产品设计，以评价、批评和呼吁为主。"
+        },
+        {
+          "status": "pass",
+          "expected": "tutorial",
+          "actual": "tutorial",
+          "confidence": 0.93,
+          "chars": 6012,
+          "title": "Give Me 15 Minutes. I'll Teach You 80%",
+          "reason": "全程手把手演示建库、建笔记、加链接、看图谱等具体操作。"
+        },
+        {
+          "status": "pass",
+          "expected": "tutorial",
+          "actual": "tutorial",
+          "confidence": 0.93,
+          "chars": 6012,
+          "title": "你为什么立即要用 Obsidian+AI 搭建第二大脑",
+          "reason": "作者逐步演示文件夹搭建、输入管道、AI接入与Skills配置，属于手把手操作教程。"
+        },
+        {
+          "status": "pass",
+          "expected": "tutorial",
+          "actual": "tutorial",
+          "confidence": 0.93,
+          "chars": 6012,
+          "title": "个人知识库怎么搭？最简单 Obsidian 入门教程",
+          "reason": "全程手把手演示下载、安装、建仓库、建链接等具体操作步骤。"
+        },
+        {
+          "status": "pass",
+          "expected": "tutorial",
+          "actual": "tutorial",
+          "confidence": 0.9,
+          "chars": 5848,
+          "title": "一人公司全攻略：注册、报税、拿钱、架构一期讲完",
+          "reason": "全程手把手讲注册流程、报税、拿钱路径与架构搭建步骤。"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.9,
+          "chars": 6012,
+          "title": "我们熟悉的那个 3A 游戏时代，可能真的结束了",
+          "reason": "作者对3A行业趋势给出明确判断与预测，解释背景仅为辅助论证。"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.85,
+          "chars": 5115,
+          "title": "GTA 背后的千亿豪赌",
+          "reason": "作者以商业分析给出对 Take-Two 策略的判断，属观点输出"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.86,
+          "chars": 4582,
+          "title": "当全国到处都是鹤岗，当初抄底鹤岗的年轻人却开始逃跑？",
+          "reason": "作者判断鹤岗化趋势与城市选择，主体是观点分析。"
+        },
+        {
+          "status": "fail",
+          "expected": "documentary",
+          "actual": "interview",
+          "confidence": 0.55,
+          "chars": 5778,
+          "title": "2026 北京外卖行业现状，八年骑手经历分享",
+          "reason": "主持人与骑手边跑单边问答，围绕收入、单王与经历展开"
+        },
+        {
+          "status": "pass",
+          "expected": "science",
+          "actual": "science",
+          "confidence": 0.9,
+          "chars": 1322,
+          "title": "如果外星文明真的存在，为什么到现在都还没联系我们呢？",
+          "reason": "解释外星文明未联系人类的距离与时间机制"
+        },
+        {
+          "status": "pass",
+          "expected": "documentary",
+          "actual": "documentary",
+          "confidence": 0.9,
+          "chars": 4098,
+          "title": "手机壳的灰色帝国，与背后产业链里的那些小生意人",
+          "reason": "平台提示纪录片，主体转述纪录片中的真实人物与产业故事"
+        },
+        {
+          "status": "pass",
+          "expected": "science",
+          "actual": "science",
+          "confidence": 0.72,
+          "chars": 1014,
+          "title": "山河表里潼关路",
+          "reason": "讲解潼关历史战例并阐释在德不在险的道理"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.94,
+          "chars": 6012,
+          "title": "新三国真的一无是处吗？真正的三国应该什么样？",
+          "reason": "主体是对新三国创作理念与人物塑造的批判性评价"
+        }
+      ]
+    },
+    {
+      "run": 3,
+      "summary": {
+        "pass": 25,
+        "total": 26,
+        "fail": 1,
+        "skipped": 0
+      },
+      "cases": [
+        {
+          "status": "pass",
+          "expected": "tutorial",
+          "actual": "tutorial",
+          "confidence": 0.95,
+          "chars": 6012,
+          "title": "DeepSeek Harness 超详细教程！50 分钟吃透 DSH",
+          "reason": "全程手把手演示安装、配置与操作步骤"
+        },
+        {
+          "status": "fail",
+          "expected": "science",
+          "actual": "other",
+          "confidence": null,
+          "chars": 4048,
+          "title": "全世界都怎么称呼中国，系列第三期，今天讲汉字文化圈的日本／朝鲜／越南",
+          "reason": ""
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.85,
+          "chars": 6012,
+          "title": "英语播客：我为什么不回美国",
+          "reason": "作者以个人经历表达对中美生活方式的判断与偏好，属观点表达。"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.72,
+          "chars": 1226,
+          "title": "是什么“毁”掉了中文？",
+          "reason": "以批判汉字污名化这一语言文化现象、呼吁文字回归本义为主体"
+        },
+        {
+          "status": "pass",
+          "expected": "science",
+          "actual": "science",
+          "confidence": 0.86,
+          "chars": 6012,
+          "title": "最强修仙宇宙！炼丹、御剑、渡劫，这些修仙设定到底从哪来的？",
+          "reason": "梳理设定源流与演变机制，属知识解释型科普"
+        },
+        {
+          "status": "pass",
+          "expected": "science",
+          "actual": "science",
+          "confidence": 0.82,
+          "chars": 3266,
+          "title": "中国人不知道“司机”是开“车”的吗？欧美人不知道 cheese 是 milk",
+          "reason": "逐条拆解并纠正「英语比汉语高级」的流传说法，属于辟谣式知识解释"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.86,
+          "chars": 5341,
+          "title": "三观正得发邪，才是短剧爆火的秘诀！这是我狂刷 4 个月短剧发现的真相！",
+          "reason": "以作者对短剧爆火原因与长短剧之争的判断、文化批评为主体"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.72,
+          "chars": 2863,
+          "title": "我居然这样学好英语的",
+          "reason": "以作者个人经历阐述对英语学习方法的判断和主张"
+        },
+        {
+          "status": "pass",
+          "expected": "science",
+          "actual": "science",
+          "confidence": 0.9,
+          "chars": 1282,
+          "title": "量子纠缠可能预示着宇宙是虚拟的？",
+          "reason": "以解释量子纠缠原理并介绍多种假说为主线"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.88,
+          "chars": 6012,
+          "title": "黄仁勋困在网中央｜中美 AI 的鬼故事讲不下去了",
+          "reason": "作者围绕事件给出政治博弈与AI泡沫的个人判断，属观点评论"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.9,
+          "chars": 4597,
+          "title": "割裂的 30 帧，GTA 6 为何让玩家产生分歧？",
+          "reason": "以作者对GTA6锁30帧及玩家分歧的评价判断为主体"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.88,
+          "chars": 6012,
+          "title": "这个草台班子的世界，比你想象的还要荒唐！",
+          "reason": "作者以两周政商闹剧为素材，输出对制度失灵与AI泡沫的判断和批判。"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.92,
+          "chars": 6012,
+          "title": "字节拿大结果，你拿大红果",
+          "reason": "作者围绕字节时间与AI短剧给出判断和伦理评价"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.92,
+          "chars": 5847,
+          "title": "【盘点】互联网 10 大恶心设计，从愤怒到麻木……",
+          "reason": "作者以盘点批判互联网产品设计为主，表达明确观点"
+        },
+        {
+          "status": "pass",
+          "expected": "tutorial",
+          "actual": "tutorial",
+          "confidence": 0.9,
+          "chars": 6012,
+          "title": "Give Me 15 Minutes. I'll Teach You 80%",
+          "reason": "全程演示 Obsidian 的创建、链接、插件等具体操作步骤，属手把手教学。"
+        },
+        {
+          "status": "pass",
+          "expected": "tutorial",
+          "actual": "tutorial",
+          "confidence": 0.85,
+          "chars": 6012,
+          "title": "你为什么立即要用 Obsidian+AI 搭建第二大脑",
+          "reason": "全程讲解 Obsidian+AI 第二大脑的搭建操作与工作流"
+        },
+        {
+          "status": "pass",
+          "expected": "tutorial",
+          "actual": "tutorial",
+          "confidence": 0.93,
+          "chars": 6012,
+          "title": "个人知识库怎么搭？最简单 Obsidian 入门教程",
+          "reason": "全程手把手演示下载安装、建仓库、建链接等具体操作"
+        },
+        {
+          "status": "pass",
+          "expected": "tutorial",
+          "actual": "tutorial",
+          "confidence": 0.92,
+          "chars": 5848,
+          "title": "一人公司全攻略：注册、报税、拿钱、架构一期讲完",
+          "reason": "手把手讲注册、报税、拿钱与架构操作"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.88,
+          "chars": 6012,
+          "title": "我们熟悉的那个 3A 游戏时代，可能真的结束了",
+          "reason": "作者对3A行业趋势给出明确判断与预测，属行业评论。"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.86,
+          "chars": 5115,
+          "title": "GTA 背后的千亿豪赌",
+          "reason": "以商业分析视角判断 Take-Two 的赌注模式与内购转型"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.86,
+          "chars": 4582,
+          "title": "当全国到处都是鹤岗，当初抄底鹤岗的年轻人却开始逃跑？",
+          "reason": "主体是作者对鹤岗化、地方财政与人口趋势的判断和预测。"
+        },
+        {
+          "status": "pass",
+          "expected": "documentary",
+          "actual": "documentary",
+          "confidence": 0.78,
+          "chars": 5778,
+          "title": "2026 北京外卖行业现状，八年骑手经历分享",
+          "reason": "跟拍骑手讲述八年经历，作者以记录者身份呈现"
+        },
+        {
+          "status": "pass",
+          "expected": "science",
+          "actual": "science",
+          "confidence": 0.93,
+          "chars": 1322,
+          "title": "如果外星文明真的存在，为什么到现在都还没联系我们呢？",
+          "reason": "以对话形式解释费米悖论与星际尺度，属于科普解释。"
+        },
+        {
+          "status": "pass",
+          "expected": "documentary",
+          "actual": "documentary",
+          "confidence": 0.85,
+          "chars": 4098,
+          "title": "手机壳的灰色帝国，与背后产业链里的那些小生意人",
+          "reason": "以纪录片《这货哪来的》为叙述对象，跟拍小生意人并穿插作者反思。"
+        },
+        {
+          "status": "pass",
+          "expected": "science",
+          "actual": "science",
+          "confidence": 0.72,
+          "chars": 1014,
+          "title": "山河表里潼关路",
+          "reason": "以讲解历史事件与战略原理为主体，解释潼关得失原因。"
+        },
+        {
+          "status": "pass",
+          "expected": "opinion",
+          "actual": "opinion",
+          "confidence": 0.92,
+          "chars": 6012,
+          "title": "新三国真的一无是处吗？真正的三国应该什么样？",
+          "reason": "主体是作者对《新三国》剧集及其创作理念的批评与评价。"
+        }
+      ]
+    }
+  ]
+}

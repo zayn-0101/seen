@@ -11,6 +11,7 @@ import {
   normalizeResources,
   normalizeReviewCards,
   normalizeTemplate,
+  normalizeTemplateAll,
   normalizeTerms,
   normalizeTypeConfidence,
   normalizeTypeReason,
@@ -143,6 +144,38 @@ test('templateSections maps content types to ordered sections', () => {
   assert.deepEqual(templateSections('opinion').map((item) => item.title), ['论证结构', '可质疑之处'])
   assert.deepEqual(templateSections('science').map((item) => item.title), ['机制与证据', '常见误解'])
   assert.deepEqual(templateSections('other'), [])
+})
+
+test('normalizeTemplateAll keeps every structural field without type filtering', () => {
+  const template = normalizeTemplateAll({
+    prerequisites: ['先装 Node'],
+    steps: [{ text: '运行命令' }],
+    arguments: [{ claim: '作者判断', basis: '证据' }],
+    doubts: ['样本是否足够'],
+    mechanisms: [{ point: '机制', evidence: '证据' }],
+    misconceptions: ['常见误解'],
+    comparisons: [{ item: 'A', verdict: '更好', basis: '理由' }],
+    people: [{ name: '受访者', view: '观点' }],
+    timeline: [{ label: '第一天', event: '开始' }],
+    exercises: ['练习一'],
+    quotes: ['不该被带进来'],
+    terms: [{ name: '术语', definition: '解释' }],
+  })
+  assert.deepEqual(Object.keys(template).sort(), [
+    'arguments', 'comparisons', 'doubts', 'exercises', 'mechanisms',
+    'misconceptions', 'people', 'prerequisites', 'steps', 'timeline',
+  ])
+  assert.equal(template.quotes, undefined)
+  assert.equal(template.terms, undefined)
+})
+
+test('templateSections follows traits and caps at three', () => {
+  assert.deepEqual(
+    templateSections('opinion', ['steps', 'timeline', 'doubts', 'people', 'comparisons']).map((item) => item.title),
+    ['事件时间线', '人物观点', '对比']
+  )
+  assert.deepEqual(templateSections('course', ['steps']).map((item) => item.title), ['课程脉络'])
+  assert.deepEqual(templateSections('tutorial', []), [])
 })
 
 test('templateSections includes documentary timeline and doubts', () => {

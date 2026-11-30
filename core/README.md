@@ -53,7 +53,8 @@ onEvent(fn) / isReadOnly() / isStarted()
 | `lib/state.js` | 状态持久化与去重记录 |
 | `lib/mnemon.js` | 可选的本地记忆库写入 |
 | `lib/index-note.js` `review.js` `notify.js` | 视频/概念/标签索引、每周回顾、系统通知 |
-| `lib/tags.js` `concept.js` | 四层标签组装、概念归一与跨笔记关联 |
+| `lib/classify-type.js` | 结构证据、固定决策表、模板 traits 与补充 H2（纯函数） |
+| `lib/tags.js` `concept.js` | 标签组装（学科/主题/概念，类型按 contentType 派生）、概念归一与跨笔记关联 |
 | `lib/paths.js` `vault-search.js` | 目录布局与路径映射、vault 全文搜索 |
 | `lib/config.js` | 配置解析与默认值 |
 

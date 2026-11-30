@@ -74,6 +74,51 @@ test('另一个实例持有锁时进入只读状态并说明原因', async () =>
   }
 })
 
+test('setNoteType only rewrites type fields and can unlock', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'seen-note-type-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const vaultPath = join(root, 'vault')
+  const stateDir = join(root, 'state')
+  const ctx = fakeCtx(new Map())
+  ctx.llm.stream = async function* ({ system }) {
+    const reply = system.includes('分类助手')
+      ? { isCourse: true, subject: '示例学科', title: '类型测试视频' }
+      : { summary: '摘要', keyPoints: ['知识点一'] }
+    yield { type: 'text-delta', text: JSON.stringify(reply) }
+  }
+  const api = apply(ctx, { vaultPath, stateDir, autoStart: false, exposeController: true,
+    fetchContent: false, fetchTranscript: false, openInObsidian: false, enableMnemon: false })
+  await api.ready
+  const scan = await api.scan({ title: '类型测试视频', url: 'https://youtu.be/ExampleType01', transcript: '本地字幕。' })
+  assert.equal(scan.ok, true, scan.message)
+  const notePath = scan.notePath
+  const filePath = join(vaultPath, notePath)
+  const before = readFileSync(filePath, 'utf8')
+  const bodyOf = (markdown) => markdown.slice(markdown.indexOf('\n---\n', 4) + 5, markdown.indexOf('\n<!-- seen-meta'))
+  const beforeBody = bodyOf(before)
+
+  const locked = await api.setNoteType({ notePath, contentType: 'science' })
+  assert.equal(locked.ok, true, locked.message)
+  assert.equal(locked.contentType, 'science')
+  assert.equal(locked.contentTypeLocked, true)
+  const afterLocked = readFileSync(filePath, 'utf8')
+  assert.match(afterLocked, /类型: "科普"/)
+  assert.equal(bodyOf(afterLocked), beforeBody)
+  const meta = JSON.parse(afterLocked.match(/<!-- seen-meta\n([\s\S]*?)\n-->/)[1])
+  assert.equal(meta.contentType, 'science')
+  assert.equal(meta.contentTypeLocked, true)
+
+  const auto = await api.setNoteType({ notePath, contentType: 'auto' })
+  assert.equal(auto.ok, true, auto.message)
+  assert.equal(auto.contentType, 'science')
+  assert.equal(auto.contentTypeLocked, false)
+  const afterAuto = readFileSync(filePath, 'utf8')
+  assert.equal(bodyOf(afterAuto), beforeBody)
+  const autoMeta = JSON.parse(afterAuto.match(/<!-- seen-meta\n([\s\S]*?)\n-->/)[1])
+  assert.equal(autoMeta.contentTypeLocked, false)
+  assert.equal(api.getHistory()[0].contentTypeLocked, false)
+})
+
 test('状态保存失败时在写笔记前中止并带警告', async () => {
   const vault = mkdtempSync(join(tmpdir(), 'seen-controller-'))
   const state = mkdtempSync(join(tmpdir(), 'seen-controller-state-'))

@@ -20,6 +20,7 @@ export const DEFAULTS = Object.freeze({
   vaultPath: null,
   noteRoot: '视频笔记',
   noteLayout: 'structured',
+  typeClassifier: 'model',
   stateDir: null,
   provider: null,
   model: null,
@@ -52,6 +53,7 @@ export const DEFAULTS = Object.freeze({
 })
 
 const NOTE_LAYOUTS = ['flat', 'structured']
+const TYPE_CLASSIFIERS = ['model', 'evidence']
 const POSITIVE_NUMBER_KEYS = ['pollIntervalMs', 'stablePolls', 'maxTokens', 'titleMinLen', 'maxSubjects', 'commentLimit', 'transcriptCacheDays', 'douyinCacheDays', 'youtubeCacheDays']
 const BOOLEAN_KEYS = ['enabled', 'autoStart', 'exposeController', 'fetchContent', 'fetchTranscript', 'useBrowserCookies', 'useTranscriptCache', 'enableMnemon', 'openInObsidian', 'editorPass']
 const NULLABLE_NON_EMPTY_STRING_KEYS = ['provider', 'model', 'mnemonBin', 'ytDlpBin', 'chromePath', 'ffmpegBin', 'whisperBin', 'whisperModel']
@@ -192,6 +194,7 @@ export function resolveConfig(raw = {}) {
     throw new Error('seen-core: noteRoot 不能包含 .. 路径段')
   }
   if (!NOTE_LAYOUTS.includes(config.noteLayout)) config.noteLayout = DEFAULTS.noteLayout
+  if (!TYPE_CLASSIFIERS.includes(config.typeClassifier)) config.typeClassifier = DEFAULTS.typeClassifier
 
   if (typeof config.mnemonStore !== 'string' || config.mnemonStore.trim() === '') {
     throw new Error('seen-core: mnemonStore 必须是非空字符串')

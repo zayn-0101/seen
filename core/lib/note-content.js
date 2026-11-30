@@ -12,6 +12,29 @@ export const CONTENT_TYPES = Object.freeze([
   { id: 'other', label: '其他' }
 ]);
 
+export const TEMPLATE_FIELDS = Object.freeze([
+  'prerequisites',
+  'steps',
+  'arguments',
+  'doubts',
+  'mechanisms',
+  'misconceptions',
+  'comparisons',
+  'people',
+  'timeline',
+  'exercises'
+])
+
+// 正文里能直接渲染成结构块、且不依赖内容类型的 key；顺序固定，最多取 3 个。
+export const TEMPLATE_RENDER_ORDER = Object.freeze([
+  'timeline',
+  'people',
+  'comparisons',
+  'prerequisites',
+  'steps',
+  'exercises'
+])
+
 export const TEMPLATE_LIMITS = Object.freeze({
   prerequisites: 4,
   steps: 8,
@@ -194,6 +217,23 @@ export function normalizeTypeReason(value, max = 60) {
   return cleanText(value, max);
 }
 
+/** 严格匹配 8 个类型 id；不把未知值归到 other。 */
+export function isContentType(value) {
+  const raw = String(value ?? '').trim();
+  return CONTENT_TYPES.some((item) => item.id === raw);
+}
+
+export function contentTypeLabel(value) {
+  const type = normalizeContentType(value);
+  return CONTENT_TYPES.find((item) => item.id === type)?.label || '其他';
+}
+
+/** 面板和正文用“纪录片”，标签仍沿用“纪录”。 */
+export function contentTypeDisplayLabel(value) {
+  const type = normalizeContentType(value);
+  return type === 'documentary' ? '纪录片' : contentTypeLabel(type);
+}
+
 export function normalizeKeyPointPoints(value) {
   if (!Array.isArray(value)) return [];
   const out = [];
@@ -216,22 +256,28 @@ export function normalizeKeyPointPoints(value) {
   return out;
 }
 
+/** 归一所有结构字段，不按类型裁剪；用于 evidence 判定后仍能保留模型给的结构。 */
+export function normalizeTemplateAll(value) {
+  const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  return {
+    prerequisites: stringList(source.prerequisites, TEMPLATE_LIMITS.prerequisites),
+    steps: stepList(source.steps),
+    arguments: objectList(source.arguments, TEMPLATE_LIMITS.arguments, [['claim', 80], ['basis', 120]]),
+    doubts: stringList(source.doubts, TEMPLATE_LIMITS.doubts),
+    mechanisms: objectList(source.mechanisms, TEMPLATE_LIMITS.mechanisms, [['point', 80], ['evidence', 120]]),
+    misconceptions: stringList(source.misconceptions, TEMPLATE_LIMITS.misconceptions),
+    comparisons: objectList(source.comparisons, TEMPLATE_LIMITS.comparisons, [['item', 60], ['verdict', 80], ['basis', 120]]),
+    people: objectList(source.people, TEMPLATE_LIMITS.people, [['name', 40], ['view', 160]]),
+    timeline: timelineList(source.timeline),
+    exercises: stringList(source.exercises, TEMPLATE_LIMITS.exercises)
+  };
+}
+
 export function normalizeTemplate(value, contentType) {
   const type = normalizeContentType(contentType);
-  const source = value && typeof value === 'object' ? value : {};
+  const all = normalizeTemplateAll(value);
   const template = {};
-  for (const key of TEMPLATE_KEYS_BY_TYPE[type]) {
-    if (key === 'steps') template.steps = stepList(source.steps);
-    else if (key === 'arguments') template.arguments = objectList(source.arguments, TEMPLATE_LIMITS.arguments, [['claim', 80], ['basis', 120]]);
-    else if (key === 'mechanisms') template.mechanisms = objectList(source.mechanisms, TEMPLATE_LIMITS.mechanisms, [['point', 80], ['evidence', 120]]);
-    else if (key === 'comparisons') template.comparisons = objectList(source.comparisons, TEMPLATE_LIMITS.comparisons, [['item', 60], ['verdict', 80], ['basis', 120]]);
-    else if (key === 'people') template.people = objectList(source.people, TEMPLATE_LIMITS.people, [['name', 40], ['view', 160]]);
-    else if (key === 'timeline') template.timeline = timelineList(source.timeline);
-    else if (key === 'prerequisites') template.prerequisites = stringList(source.prerequisites, TEMPLATE_LIMITS.prerequisites);
-    else if (key === 'doubts') template.doubts = stringList(source.doubts, TEMPLATE_LIMITS.doubts);
-    else if (key === 'misconceptions') template.misconceptions = stringList(source.misconceptions, TEMPLATE_LIMITS.misconceptions);
-    else if (key === 'exercises') template.exercises = stringList(source.exercises, TEMPLATE_LIMITS.exercises);
-  }
+  for (const key of TEMPLATE_KEYS_BY_TYPE[type]) template[key] = all[key];
   return template;
 }
 
@@ -324,9 +370,12 @@ export function normalizeResources(value) {
   return out;
 }
 
-export function templateSections(contentType) {
+export function templateSections(contentType, traits) {
   const type = normalizeContentType(contentType);
-  return TEMPLATE_KEYS_BY_TYPE[type].map((key) => {
+  const keys = Array.isArray(traits)
+    ? TEMPLATE_RENDER_ORDER.filter((key) => traits.includes(key)).slice(0, 3)
+    : TEMPLATE_KEYS_BY_TYPE[type];
+  return keys.map((key) => {
     if (key === 'prerequisites') return { key, title: '前置条件', kind: 'list' };
     if (key === 'steps') return { key, title: type === 'course' ? '课程脉络' : '操作步骤', kind: 'ordered' };
     if (key === 'exercises') return { key, title: '练习', kind: 'list' };

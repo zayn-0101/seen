@@ -22,7 +22,6 @@ import { loadState, saveState } from '../core/lib/state.js'
 import {
   buildTagVocabulary,
   mergeTags,
-  normalizeTagTypes,
   normalizeThemes,
   rememberTags,
 } from '../core/lib/tags.js'
@@ -94,14 +93,13 @@ function buildPrompt({ title, subject, summary, concepts, body, vocabulary, need
     '',
     '【任务】为这篇视频笔记重新给一组标签：',
     '- themes：2~4 个主题词，每个 2~6 个汉字（英文名不超过 12 个字符），写视频主体所属的领域或主题，例如「人工智能」「游戏设计」「语言文化」；只是顺带提到的大领域不算，不要写具体概念名，不要写平台名（B站/抖音/YouTube），不要重复「学科」那一栏的学科名，不要写「视频」「教程」「干货」这类形态词，不要带括号、书名号、引号。',
-    '- types：从「教程、科普、访谈、评测、观点、纪录、播客、课程」里选 0~2 个，必须原样使用。',
     ...(needConcepts ? [
       '- concepts：3~6 个具体概念，每个 2~8 个汉字，写视频里真正讲到的术语、方法、模型或框架（例如「双向链接」「边际效用」）；不要写学科名和主题词，不要写「方法」「技巧」「原理」这类空泛词，不要带括号。',
     ] : []),
     '- 宁可少而准，不要堆砌。',
     needConcepts
-      ? '只输出 JSON：{"concepts":["..."],"themes":["..."],"types":["..."]}'
-      : '只输出 JSON：{"themes":["..."],"types":["..."]}',
+      ? '只输出 JSON：{"concepts":["..."],"themes":["..."]}'
+      : '只输出 JSON：{"themes":["..."]}',
   )
   return parts.join('\n')
 }
@@ -177,9 +175,8 @@ async function retagNotes() {
       })
       parsed = parseJson(raw)
       const themes = parsed?.themes ?? parsed?.tags?.themes ?? parsed?.tagSet?.themes
-      const types = parsed?.types ?? parsed?.tags?.types ?? parsed?.tagSet?.types
-      if (![themes, types].some(value => Array.isArray(value) || typeof value === 'string')) {
-        throw new Error('模型未返回可用的主题词或类型')
+      if (!Array.isArray(themes) && typeof themes !== 'string') {
+        throw new Error('模型未返回可用的主题词')
       }
     } catch (error) {
       console.log(label + ' → 失败：' + String((error && error.message) || error))
@@ -191,8 +188,7 @@ async function retagNotes() {
       concepts = normalizeConcepts(parsed?.concepts ?? []).map((item) => item.name)
     }
     const themes = normalizeThemes(parsed?.themes ?? parsed?.tags?.themes ?? parsed?.tagSet?.themes ?? [])
-    const types = normalizeTagTypes(parsed?.types ?? parsed?.tags?.types ?? parsed?.tagSet?.types ?? [])
-    const tags = mergeTags({ subject, themes, types, concepts })
+    const tags = mergeTags({ subject, themes, concepts })
 
     console.log(label)
     console.log('  旧：' + (oldTags.length ? oldTags.join(' · ') : '（无）'))

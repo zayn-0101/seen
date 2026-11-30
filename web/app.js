@@ -12,6 +12,17 @@ const state = {
   eventSource: null,
 }
 
+const CONTENT_TYPE_OPTIONS = [
+  { id: 'tutorial', label: '教程' },
+  { id: 'opinion', label: '观点' },
+  { id: 'science', label: '科普' },
+  { id: 'review', label: '评测' },
+  { id: 'interview', label: '访谈' },
+  { id: 'documentary', label: '纪录片' },
+  { id: 'course', label: '课程' },
+  { id: 'other', label: '其他' },
+]
+
 const ICONS = {
   foreground: '观察前台',
   stable: '发现新视频',
@@ -230,6 +241,26 @@ function renderSummary(data, stageText) {
   body.append(el('h3', 'summary-title', title))
   const subjectLine = [data.subject, sourceName].filter(Boolean).join(' · ')
   if (subjectLine) body.append(el('div', 'summary-subject', subjectLine))
+  if (data.notePath && data.contentType) {
+    const typeRow = el('div', 'summary-type')
+    typeRow.append(el('span', 'summary-type-label', '类型：'))
+    const select = el('select', 'summary-type-select')
+    select.setAttribute('aria-label', '内容类型')
+    const autoOption = el('option', '', '自动判定')
+    autoOption.value = 'auto'
+    select.append(autoOption)
+    for (const option of CONTENT_TYPE_OPTIONS) {
+      const node = el('option', '', option.label)
+      node.value = option.id
+      select.append(node)
+    }
+    select.value = data.contentTypeLocked ? data.contentType : 'auto'
+    const current = contentTypeDisplay(data)
+    const status = el('span', 'summary-type-status', data.contentTypeLocked ? '已锁定 · ' + current : '自动判定 · ' + current)
+    select.addEventListener('change', () => updateNoteType(data, select, status))
+    typeRow.append(select, status, el('span', 'summary-type-note', '类型只是标签，正文不会因此重写。'))
+    body.append(typeRow)
+  }
 
   if (data.summary) body.append(el('blockquote', 'summary-quote', data.summary))
 
@@ -347,10 +378,12 @@ function obsidianUrl(notePath) {
 function filterHistory(rows) {
   const query = String($('historySearch')?.value || '').trim().toLowerCase()
   const subject = String($('historySubject')?.value || '')
+  const type = String($('historyType')?.value || '')
   return rows.filter((row) => {
     if (subject && row.subject !== subject) return false
+    if (type && row.contentType !== type) return false
     if (!query) return true
-    const haystack = [row.title, row.subject, row.summary, ...(row.keywords || [])]
+    const haystack = [row.title, row.subject, row.summary, row.contentTypeDisplay, ...(row.keywords || [])]
       .filter(Boolean)
       .join(' ')
       .toLowerCase()
@@ -819,7 +852,8 @@ function historyItem(row) {
   const button = el('button', 'history-item')
   button.type = 'button'
   const quality = Number(row.quality) > 0 ? ' · 质量 ' + Number(row.quality) + '/5' : ''
-  button.append(el('div', 'h-subject', [row.subject || '未分类', platformLabel(row.source)].filter(Boolean).join(' · ') + quality))
+  const typeText = row.contentTypeDisplay ? ' · ' + row.contentTypeDisplay : ''
+  button.append(el('div', 'h-subject', [row.subject || '未分类', platformLabel(row.source)].filter(Boolean).join(' · ') + typeText + quality))
   button.append(el('div', 'h-title', row.title || '（未命名视频）'))
   if (row.summary) button.append(el('div', 'h-summary', row.summary))
   button.addEventListener('click', () => {
@@ -834,6 +868,9 @@ function historyItem(row) {
       notePath: row.notePath,
       transcriptPath: row.transcriptPath,
       contentQuality: 'history',
+      contentType: row.contentType,
+      contentTypeDisplay: row.contentTypeDisplay,
+      contentTypeLocked: row.contentTypeLocked === true,
     }, '历史笔记')
   })
   return button
@@ -1373,6 +1410,44 @@ async function reprocessHistory() {
   }
 }
 
+function contentTypeDisplay(data) {
+  if (data?.contentTypeDisplay) return data.contentTypeDisplay
+  const found = CONTENT_TYPE_OPTIONS.find((item) => item.id === data?.contentType)
+  return found ? found.label : '其他'
+}
+
+async function updateNoteType(data, select, status) {
+  const previous = data.contentTypeLocked ? data.contentType : 'auto'
+  select.disabled = true
+  try {
+    const payload = await api('/api/note-type', {
+      method: 'POST',
+      body: JSON.stringify({ notePath: data.notePath, contentType: select.value }),
+    })
+    const result = payload.result || {}
+    if (!result.ok) {
+      select.value = previous
+      showToast('改类型失败：' + String(result.message || '未知原因').slice(0, 120), true)
+      return
+    }
+    const next = {
+      ...data,
+      contentType: result.contentType,
+      contentTypeDisplay: result.contentTypeDisplay,
+      contentTypeLocked: result.contentTypeLocked === true,
+    }
+    if (state.summary?.notePath === data.notePath) renderSummary(next, '类型已更新')
+    if (Array.isArray(payload.history)) renderHistory(payload.history)
+    const warnings = Array.isArray(result.warnings) ? result.warnings.filter(Boolean) : []
+    showToast('类型已改为「' + contentTypeDisplay(next) + '」' + (next.contentTypeLocked ? '（已锁定）' : '（自动）') + (warnings.length ? '；' + warnings.join('；') : ''), warnings.length > 0)
+  } catch (error) {
+    select.value = previous
+    showToast('改类型失败：' + (error?.message || error), true)
+  } finally {
+    select.disabled = false
+  }
+}
+
 async function resummarizeNote(notePath, button) {
   if (!window.confirm('用这篇笔记的字幕存档重新整理？原笔记会先备份，「我的补充」会保留。')) return
   button.disabled = true
@@ -1522,6 +1597,7 @@ $('historySearch').addEventListener('input', () => {
   scheduleVaultSearch()
 })
 $('historySubject').addEventListener('change', () => renderHistory())
+$('historyType')?.addEventListener('change', () => renderHistory())
 $('scanForce').addEventListener('click', () => scan(true))
 $('reprocess').addEventListener('click', reprocessHistory)
 $('manualUrl').addEventListener('input', fitManualUrl)

@@ -43,6 +43,7 @@ import {
   autoBlock,
   mergeManualSection,
   overviewAutoBody,
+  patchNoteTypeMarkdown,
   renderOverview,
   renderSubjectManual,
   subjectManualAutoBody,
@@ -616,6 +617,28 @@ export function updateNoteReview({ vaultPath, notePath, review } = {}) {
     const next = markdown.slice(0, match.index) + '---\n' + nextBlock + '\n---' + markdown.slice(match.index + match[0].length)
     await atomicWrite({ vaultPath, relPath, content: next })
     return { ok: true, relPath }
+  })
+}
+
+/** 只改笔记类型：frontmatter 类型行 + seen-meta，不碰正文、MANUAL 与路径。 */
+export function updateNoteType({ vaultPath, notePath, contentType, locked = true, reason = '', backup } = {}) {
+  const relPath = String(notePath || '').trim().replace(/\\/g, '/')
+  if (!relPath) return Promise.resolve({ ok: false, code: 'note-not-found', error: '缺少 notePath' })
+  return runVault(async () => {
+    let markdown
+    try {
+      markdown = await safeReadFile({ vaultPath, relPath })
+    } catch (error) {
+      if (error?.code === 'ENOENT') return { ok: false, code: 'note-not-found', error: '笔记不存在：' + relPath }
+      throw error
+    }
+    const patched = patchNoteTypeMarkdown(markdown, { contentType, locked, reason })
+    if (!patched.ok) return patched
+    if (backup) {
+      await safeCopyToExternal({ vaultPath, relPath, root: backup.root, destRelPath: backup.destRelPath })
+    }
+    await atomicWrite({ vaultPath, relPath, content: patched.markdown })
+    return { ok: true, relPath, contentType: patched.contentType, contentTypeLocked: patched.contentTypeLocked, label: patched.label }
   })
 }
 

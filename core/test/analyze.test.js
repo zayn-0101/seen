@@ -32,6 +32,20 @@ test('normalizeSummary', () => {
   assert.deepEqual(fallback.keyPoints, [])
 })
 
+test('normalizeSummary keeps template fields when the type is locked', () => {
+  const result = normalizeSummary({
+    summary: '摘要',
+    contentType: 'opinion',
+    template: {
+      arguments: [{ claim: '作者判断', basis: '证据' }],
+      steps: [{ text: '先做这一步' }],
+    },
+  }, '标题', { contentTypeOverride: 'tutorial' })
+  assert.equal(result.contentType, 'tutorial')
+  assert.deepEqual(result.template.steps, [{ text: '先做这一步' }])
+  assert.deepEqual(result.template.arguments, [{ claim: '作者判断', basis: '证据' }])
+})
+
 test('buildSummarizePrompt requires denser key points for long videos', () => {
   const long = buildSummarizePrompt({
     title: '长视频',
@@ -121,9 +135,10 @@ test('summarize trusts the platform documentary hint', async () => {
     content: { genre: 'documentary', transcript: '一段跟拍记录。' },
   })
   assert.equal(result.contentType, 'documentary')
+  assert.equal(result.contentTypeSource, 'platform')
   assert.deepEqual(result.template.timeline, [])
   assert.deepEqual(result.template.doubts, ['个案不能代表全部从业者。'])
-  assert.equal(result.template.arguments, undefined)
+  assert.deepEqual(result.template.arguments, [{ claim: '低价来自尾货', basis: '工厂倒贴运费' }])
 })
 
 test('summarize sends low-confidence types to other', async () => {
@@ -144,9 +159,10 @@ test('summarize sends low-confidence types to other', async () => {
     content: { transcript: '一段杂谈。' },
   })
   assert.equal(result.contentType, 'other')
-  assert.deepEqual(result.template, {})
+  assert.deepEqual(result.template.arguments, [{ claim: '一个判断', basis: '一个依据' }])
   assert.equal(result.typeConfidence, 0.2)
   assert.equal(result.typeReason, '既像评论又像记录')
+  assert.equal(result.contentTypeSource, 'model')
 })
 
 test('summarize keeps a type when confidence is missing', async () => {
@@ -189,6 +205,30 @@ test('summarize keeps a confident opinion', async () => {
   assert.equal(result.contentType, 'opinion')
   assert.equal(result.typeConfidence, 0.8)
   assert.equal(result.template.arguments.length, 1)
+})
+
+test('summarize ignores structure evidence in model mode', async () => {
+  const ctx = {
+    llm: {
+      stream: () => JSON.stringify({
+        summary: '作者在论证一个判断。',
+        keyPoints: [{ title: '主题', points: ['要点'] }],
+        contentType: 'opinion',
+        contentTypeConfidence: 0.8,
+        structureEvidence: {
+          explainsMechanism: { present: true, evidence: '解释了一个机制' },
+          authorArgument: { present: true, evidence: '作者给出了判断' },
+        },
+        template: { arguments: [{ claim: '一个判断', basis: '一个依据' }] },
+      }),
+    },
+  }
+  const result = await summarize(ctx, {}, {
+    title: '模型模式下的观点视频',
+    content: { transcript: '一段论证。' },
+  })
+  assert.equal(result.contentType, 'opinion')
+  assert.equal(result.contentTypeSource, 'model')
 })
 
 test('summarize keeps timed transcript beyond 14k up to the material cap', async () => {

@@ -1,0 +1,162 @@
+{
+  "generatedAt": "2026-11-30T04:13:29.140Z",
+  "classifier": "evidence",
+  "runs": 1,
+  "split": "holdout",
+  "summary": {
+    "total": 8,
+    "pass": 6,
+    "fail": 2,
+    "skipped": 0,
+    "flips": 0,
+    "traps": 2,
+    "trapPass": 2
+  },
+  "cases": [
+    {
+      "title": "全世界都怎么称呼中国，系列第三期，今天讲汉字文化圈的日本／朝鲜／越南",
+      "notePath": "视频笔记/笔记/语言文化/全世界都怎么称呼中国，系列第三期，今天讲汉字文化圈的日本／朝鲜／越南.md",
+      "expected": [
+        "science"
+      ],
+      "actuals": [
+        "course"
+      ],
+      "reasons": [
+        "系列课程或成套教学"
+      ],
+      "confidences": [
+        0.6
+      ],
+      "status": "fail",
+      "flipped": false
+    },
+    {
+      "title": "英语播客：我为什么不回美国",
+      "notePath": "视频笔记/笔记/语言文化/英语播客：我为什么不回美国.md",
+      "expected": [
+        "opinion"
+      ],
+      "actuals": [
+        "opinion"
+      ],
+      "reasons": [
+        "作者判断是内容主体"
+      ],
+      "confidences": [
+        0.6
+      ],
+      "status": "pass",
+      "flipped": false
+    },
+    {
+      "title": "量子纠缠可能预示着宇宙是虚拟的？",
+      "notePath": "视频笔记/笔记/量子物理/量子纠缠可能预示着宇宙是虚拟的？.md",
+      "expected": [
+        "science"
+      ],
+      "actuals": [
+        "science"
+      ],
+      "reasons": [
+        "解释知识、机制或辟谣"
+      ],
+      "confidences": [
+        0.6
+      ],
+      "status": "pass",
+      "flipped": false
+    },
+    {
+      "title": "割裂的 30 帧，GTA 6 为何让玩家产生分歧？",
+      "notePath": "视频笔记/笔记/科技评论/割裂的 30 帧，GTA 6 为何让玩家产生分歧？.md",
+      "expected": [
+        "opinion"
+      ],
+      "actuals": [
+        "opinion"
+      ],
+      "reasons": [
+        "作者判断是内容主体"
+      ],
+      "confidences": [
+        0.6
+      ],
+      "status": "pass",
+      "flipped": false
+    },
+    {
+      "title": "个人知识库怎么搭？最简单 Obsidian 入门教程",
+      "notePath": "视频笔记/笔记/知识管理/个人知识库怎么搭？最简单 Obsidian 入门教程.md",
+      "expected": [
+        "tutorial"
+      ],
+      "actuals": [
+        "tutorial"
+      ],
+      "reasons": [
+        "手把手操作步骤"
+      ],
+      "confidences": [
+        0.6
+      ],
+      "status": "pass",
+      "flipped": false
+    },
+    {
+      "title": "一人公司全攻略：注册、报税、拿钱、架构一期讲完",
+      "notePath": "视频笔记/笔记/知识管理/一人公司全攻略：注册、报税、拿钱、架构一期讲完.md",
+      "expected": [
+        "tutorial"
+      ],
+      "actuals": [
+        "tutorial"
+      ],
+      "reasons": [
+        "手把手操作步骤"
+      ],
+      "confidences": [
+        0.6
+      ],
+      "status": "pass",
+      "flipped": false
+    },
+    {
+      "title": "我们熟悉的那个 3A 游戏时代，可能真的结束了",
+      "notePath": "视频笔记/笔记/游戏产业/我们熟悉的那个 3A 游戏时代，可能真的结束了.md",
+      "expected": [
+        "opinion"
+      ],
+      "actuals": [
+        "science"
+      ],
+      "reasons": [
+        "解释知识、机制或辟谣"
+      ],
+      "confidences": [
+        0.8
+      ],
+      "status": "fail",
+      "flipped": false
+    },
+    {
+      "title": "2026 北京外卖行业现状，八年骑手经历分享",
+      "notePath": "视频笔记/笔记/社会学/2026 北京外卖行业现状，八年骑手经历分享.md",
+      "expected": [
+        "documentary",
+        "interview"
+      ],
+      "actuals": [
+        "documentary"
+      ],
+      "reasons": [
+        "持续跟拍真实人物与事件"
+      ],
+      "confidences": [
+        0.8
+      ],
+      "status": "pass",
+      "flipped": false
+    }
+  ]
+}

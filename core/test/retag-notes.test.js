@@ -28,7 +28,7 @@ require('node:os').homedir = () => process.env.SEEN_TEST_DIR
 require('node:module').syncBuiltinESMExports()
 globalThis.fetch = async () => Response.json({ choices: [{message: {content: process.env.SEEN_TEST_REPLY}}] })
 `)
-  const reply = JSON.stringify({ themes: ['知识管理'], types: ['教程'] })
+  const reply = JSON.stringify({ themes: ['知识管理'] })
   const run = (args, response = reply) => spawnSync(process.execPath, ['--require', preload, entry, ...args], {
     encoding: 'utf8', timeout: 8000,
     env: { ...process.env, SEEN_VAULT: vault, SEEN_NOTE_ROOT: '笔记', SEEN_STATE_DIR: state, SEEN_TEST_DIR: dir,
@@ -47,7 +47,7 @@ globalThis.fetch = async () => Response.json({ choices: [{message: {content: pro
   const incomplete = run(['--apply'])
   assert.equal(incomplete.status, 1)
   assert.doesNotMatch(incomplete.stdout, /索引已重建/)
-  const tags = ['示例', '知识管理', '类型/教程', '概念/双向链接']
+  const tags = ['示例', '知识管理', '概念/双向链接']
   assert.deepEqual(JSON.parse(await readFile(stateFile, 'utf8')).subjects.示例.videos[0].tags, tags)
   assert.equal(await readFile(note, 'utf8'), original.replace('tags:\r\n  - 旧标签\r\n  - 概念/双向链接', 'tags: ' + JSON.stringify(tags)))
   const [backup] = await readdir(join(dir, 'backups'))

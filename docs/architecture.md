@@ -141,13 +141,14 @@
 | foreground*.js | 跨平台前台窗口读取 |
 | bilibili.js | URL/bvid/番剧 ep 解析与 B 站内容抓取（含多 P 的 page/part） |
 | transcript.js | B 站字幕抓取与缓存、无字幕音频下载 + 本地转写兜底 |
-| analyze.js | LLM 提示词、JSON 解析、分类/总结（主体决策树 + 置信度）、发布前润色、无章节视频的时间轴切段 |
-| note-content.js | 内容类型（8 类，含类型置信度/依据归一）、类型模板字段与上限、要点时间戳、原话/术语/资源归一、质量分 |
+| analyze.js | LLM 提示词（model / evidence 双模式）、JSON 解析、总结、发布前润色、无章节视频的时间轴切段 |
+| classify-type.js | 结构证据归一、固定决策表、类型置信度档位、模板 traits 派生、补充 H2 选择（纯函数） |
+| note-content.js | 内容类型（8 类）、结构字段全量归一与按类型裁剪、可渲染字段顺序、要点时间戳、原话/术语/资源归一、质量分 |
 | review-schedule.js | 间隔复习调度：1/3/7/16/35 天阶梯、到期队列与统计 |
-| tags.js | 四层标签归一（学科/主题/类型/概念）、主题词表与包含合并、主题标签合并 |
+| tags.js | 标签归一（学科/主题/概念）、主题词表与包含合并、主题标签合并；类型不写标签，按 contentType 派生索引分区 |
 | concept.js | 概念归一、跨笔记关联打分、概念索引 |
 | paths.js | 两种目录布局、笔记/手册/字幕/概念页/主题页相对路径、状态路径重映射 |
-| render.js | 三类 Markdown 渲染、类型模板区块与时间链接、复习卡片、Mermaid 转义 |
+| render.js | 三类 Markdown 渲染、结构区块与时间链接、复习卡片、类型字段补丁、Mermaid 转义 |
 | vault-access.js | 笔记库权限探针（子进程）、熔断守卫、串行队列、超时保护、drain |
 | vault-path.js | vault 内路径校验：realpath + lstat、写拒绝符号链接、安全读/写/列目录/重命名 |
 | obsidian.js | vault 路径、原子写、AUTO 区、冲突处理；全部 async 并经 runVaultTask 过守卫 |

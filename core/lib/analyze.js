@@ -13,7 +13,8 @@
 import { randomUUID } from 'node:crypto'
 
 import { conceptKey } from './concept.js'
-import { normalizeContentType, normalizeKeyPointPoints, normalizeQuotes, normalizeResources, normalizeReviewCards, normalizeTemplate, normalizeTerms, normalizeTypeConfidence, normalizeTypeReason } from './note-content.js'
+import { normalizeContentType, normalizeKeyPointPoints, normalizeQuotes, normalizeResources, normalizeReviewCards, normalizeTemplateAll, normalizeTerms, normalizeTypeConfidence, normalizeTypeReason } from './note-content.js'
+import { STRUCTURE_EVIDENCE_KEYS, decideContentType, normalizeStructureEvidence } from './classify-type.js'
 import { normalizeTagTypes, normalizeThemes } from './tags.js'
 
 const DEFAULT_MAX_TOKENS = 4096
@@ -806,7 +807,7 @@ export function normalizeNumbers(value) {
   return result
 }
 
-export function normalizeSummary(raw, fallbackTitle) {
+export function normalizeSummary(raw, fallbackTitle, { typeClassifier = 'model', contentTypeOverride = '' } = {}) {
   const title = cleanText(fallbackTitle)
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return {
@@ -822,6 +823,8 @@ export function normalizeSummary(raw, fallbackTitle) {
       contentType: 'other',
       typeConfidence: null,
       typeReason: '',
+      contentTypeSource: 'model',
+      structureEvidence: null,
       template: {},
       quotes: [],
       terms: [],
@@ -852,8 +855,9 @@ export function normalizeSummary(raw, fallbackTitle) {
     800
   )
   const tags = normalizeSummaryTags(raw.tags ?? raw.tagSet ?? raw.tag_set)
-  const contentType = normalizeContentType(raw.contentType ?? raw.content_type ?? raw.videoType ?? raw.video_type)
-  const template = normalizeTemplate(raw.template, contentType)
+  const modelType = normalizeContentType(raw.contentType ?? raw.content_type ?? raw.videoType ?? raw.video_type)
+  const contentType = contentTypeOverride || modelType
+  const template = normalizeTemplateAll(raw.template)
   const quotes = normalizeQuotes(raw.quotes ?? raw.quoteList ?? raw.quote_list)
   const terms = normalizeTerms(raw.terms ?? raw.glossary)
   const resources = normalizeResources(raw.resources ?? raw.mentionedResources ?? raw.mentioned_resources)
@@ -870,6 +874,8 @@ export function normalizeSummary(raw, fallbackTitle) {
     contentType,
     typeConfidence: normalizeTypeConfidence(raw.typeConfidence ?? raw.contentTypeConfidence ?? raw.content_type_confidence),
     typeReason: normalizeTypeReason(raw.typeReason ?? raw.contentTypeReason ?? raw.content_type_reason),
+    contentTypeSource: contentTypeOverride ? 'user' : 'model',
+    structureEvidence: normalizeStructureEvidence(raw.structureEvidence ?? raw.structure_evidence ?? raw.evidence),
     template,
     quotes,
     terms,
@@ -1029,7 +1035,7 @@ function buildMaterialBlock(content, { transcriptText = null } = {}) {
   return parts.join('\n\n')
 }
 
-export function buildSummarizePrompt({ title, subject, keywords, content, transcriptChunked = false, longTranscript = false, vocabulary = [] }) {
+export function buildSummarizePrompt({ title, subject, keywords, content, transcriptChunked = false, longTranscript = false, vocabulary = [], typeClassifier = 'model' }) {
   const keywordList = Array.isArray(keywords)
     ? keywords.map((keyword) => cleanText(keyword)).filter(Boolean)
     : []
@@ -1044,6 +1050,9 @@ export function buildSummarizePrompt({ title, subject, keywords, content, transc
         '',
       ]
     : []
+  const classificationExample = typeClassifier === 'evidence'
+    ? '"structureEvidence":{"' + STRUCTURE_EVIDENCE_KEYS[0] + '":{"present":true,"evidence":"持续跟拍人物与事件"},"interviewQA":{"present":false,"evidence":""}},'
+    : ''
   return [
     '请为以下视频课程生成结构化知识总结。',
     '',
@@ -1069,7 +1078,7 @@ export function buildSummarizePrompt({ title, subject, keywords, content, transc
     '',
     '【输出要求】',
     '只输出一个严格合法的 JSON 对象，不要输出 Markdown 代码块、解释或多余文字：',
-    '{"summary":"不超过120字的一句话总结","question":"这期试图回答什么","answer":"给出的答案","reviewCards":[{"question":"一个必须以问号结尾的问题？","answer":"不超过60字的答案"}],"contentType":"tutorial","contentTypeConfidence":0.85,"contentTypeReason":"判定依据","keyPoints":[{"title":"主题","time":123,"points":[{"text":"要点1","time":45}]}],"template":{"prerequisites":["前置条件"],"steps":[{"text":"操作步骤","time":123}]},"concepts":[{"name":"概念名","brief":"一句话解释","aliases":["别称"]}],"tags":{"themes":["主题"],"types":["教程"]},"numbers":[{"value":"260 词","meaning":"道歉信篇幅","time":123}],"quotes":[{"text":"原话","time":123}],"terms":[{"name":"术语","definition":"解释"}],"resources":[{"name":"资源名","note":"说明"}],"discussion":["观众讨论焦点"],"mnemonSummary":"不超过800字的精简总结"}',
+    '{"summary":"不超过120字的一句话总结","question":"这期试图回答什么","answer":"给出的答案","reviewCards":[{"question":"一个必须以问号结尾的问题？","answer":"不超过60字的答案"}],"contentType":"tutorial","contentTypeConfidence":0.85,"contentTypeReason":"判定依据",' + classificationExample + '"keyPoints":[{"title":"主题","time":123,"points":[{"text":"要点1","time":45}]}],"template":{"prerequisites":["前置条件"],"steps":[{"text":"操作步骤","time":123}]},"concepts":[{"name":"概念名","brief":"一句话解释","aliases":["别称"]}],"tags":{"themes":["主题"]},"numbers":[{"value":"260 词","meaning":"道歉信篇幅","time":123}],"quotes":[{"text":"原话","time":123}],"terms":[{"name":"术语","definition":"解释"}],"resources":[{"name":"资源名","note":"说明"}],"discussion":["观众讨论焦点"],"mnemonSummary":"不超过800字的精简总结"}',
     '',
     '规则：',
     '1. summary：不超过 120 个汉字，概括视频核心内容。',
@@ -1079,7 +1088,7 @@ export function buildSummarizePrompt({ title, subject, keywords, content, transc
       : '3. keyPoints：有字幕时 3~12 个主题，每个主题 1~5 条要点；无字幕时 3~8 个主题；主题和要点都要具体、可复习。要点写成 {"text":"...","time":123} 对象，time 尽量给，拿不准省略。',
     '4. concepts：3~6 个真正的核心概念（术语、方法、框架、事件），每个配一句话解释；不要输出「视频」「内容」「观点」这类泛化词；名称 2~8 个汉字，不要带括号或注释；同一概念如有别称，写进 aliases。',
     '5. tags.themes：2~4 个主题词，每个 2~6 个汉字（英文名不超过 12 个字符），写这个视频所属的领域或主题，例如「人工智能」「游戏设计」「语言文化」；比 concepts 更宽，不要写具体概念名，不要写平台名（B站/抖音/YouTube），不要重复「学科」那一栏的学科名，不要写「视频」「教程」「干货」这类形态词，不要带括号、书名号、引号。',
-    '6. tags.types：从「教程、科普、访谈、评测、观点、纪录、播客、课程」里选 0~2 个，必须原样使用这些词，不要自造或改写。',
+    '6. tags 只输出 themes，不要输出 types；类型由 contentType 单独判断，不要再造类型标签。',
     '7. numbers：3~6 个能支撑结论或可直接行动的量化信息，value 写「260 词」「10 天」这种形式，meaning 写它代表什么，出现位置明确时给 time（整数秒）；不要收视频自身的参数（时长、体积、分辨率、播放/点赞/投币/收藏数、弹幕/评论条数、界面分区数）；没有合适的数字就给空数组，不要编造。',
     '8. discussion：1~3 条观众在弹幕/评论中关注或讨论的焦点；没有弹幕/评论素材时，根据主题给出合理的学习讨论点。',
     '9. mnemonSummary：不超过 800 字，适合写入长期记忆的精简总结，包含核心知识点与结论。',
@@ -1092,6 +1101,10 @@ export function buildSummarizePrompt({ title, subject, keywords, content, transc
     '16. terms：3~8 个本视频真正出现的专业术语或关键词，name 2~12 个字，definition 一句话解释（不超过 80 字）；没有就给空数组。',
     '17. resources：只列视频里明确提到的书、文章、工具、网站、课程等，name 写名称，note 写一句说明；不要编 URL，没有就给空数组。',
     '18. reviewCards：给 3~5 组真正可复习的问题与答案，问题必须以问号结尾，答案不超过 60 个汉字；覆盖视频最值得记住的结论，不要用「标题 + 第一条要点」凑数；没有足够内容可少给，但不要编造。',
+    ...(typeClassifier === 'evidence' ? [
+      '19. structureEvidence：逐项判断下面 8 种结构是否存在，每项写成 {"present":true,"evidence":"不超过40字的依据"}；不存在写 {"present":false,"evidence":""}。8 项：' + STRUCTURE_EVIDENCE_KEYS.join('、') + '。present 必须同时有 evidence，不能只写 true。',
+      '20. 当 structureEvidence 里有任一项 present=true 时，contentType 只作参考，程序会用结构证据重新判定；没有结构证据时才沿用 contentType。'
+    ] : []),
   ].join('\n')
 }
 
@@ -1183,7 +1196,8 @@ export async function editSummary(ctx, config, input = {}) {
  * 调用 LLM 生成知识总结。解析失败重试一次；仍失败返回 fallback。
  */
 export async function summarize(ctx, config, input = {}) {
-  const { title = '', subject = '', keywords = [], content = null, transcript = '', transcriptSource = '', vocabulary = [] } = input || {}
+  const { title = '', subject = '', keywords = [], content = null, transcript = '', transcriptSource = '', vocabulary = [], lockedContentType = '' } = input || {}
+  const typeClassifier = config?.typeClassifier === 'evidence' ? 'evidence' : 'model'
   const fallbackTitle = cleanText(title)
   const plainTranscript = cleanText(transcript || content?.transcript || '')
   const timedTranscript = cleanText(content?.timedTranscript || '')
@@ -1206,7 +1220,7 @@ export async function summarize(ctx, config, input = {}) {
         timedTranscript: transcriptChunked ? '' : content?.timedTranscript,
       }
     : { transcript: transcriptDigest, transcriptSource }
-  const prompt = buildSummarizePrompt({ title, subject, keywords, content: promptContent, transcriptChunked, longTranscript, vocabulary })
+  const prompt = buildSummarizePrompt({ title, subject, keywords, content: promptContent, transcriptChunked, longTranscript, vocabulary, typeClassifier })
 
   const request = async (extra) => {
     let text
@@ -1221,7 +1235,7 @@ export async function summarize(ctx, config, input = {}) {
     }
     const parsed = parseJson(text)
     if (!isValidSummaryRaw(parsed, { fallbackTitle })) return null
-    return normalizeSummary(parsed, fallbackTitle)
+    return normalizeSummary(parsed, fallbackTitle, { typeClassifier, contentTypeOverride: lockedContentType })
   }
 
   let result = await request('')
@@ -1231,16 +1245,23 @@ export async function summarize(ctx, config, input = {}) {
     )
   }
   const finalResult = result || buildDigestFallback(fallbackTitle, transcriptDigest || materialTranscript)
-  const forcedDocumentary = content?.genre === 'documentary'
-  if (forcedDocumentary && finalResult.contentType !== 'documentary') {
-    finalResult.contentType = 'documentary'
-    finalResult.template = normalizeTemplate(finalResult.template, 'documentary')
+  const decision = decideContentType({
+    lockedContentType,
+    genre: content?.genre || '',
+    // model 模式下提示词不要求 structureEvidence，模型偶发自填的字段不能反过来覆盖它自己的类型判定。
+    evidence: typeClassifier === 'evidence' ? finalResult.structureEvidence : null,
+  })
+  if (decision) {
+    finalResult.contentType = decision.contentType
+    finalResult.typeConfidence = decision.typeConfidence
+    finalResult.typeReason = decision.typeReason
+    finalResult.contentTypeSource = decision.contentTypeSource
+  } else {
+    finalResult.contentTypeSource = 'model'
   }
-  if (forcedDocumentary && !finalResult.typeReason) finalResult.typeReason = '平台标注纪录片'
-  // 低置信度不硬塞观点：落 other，避免类型与模板一起跑偏。
-  if (!forcedDocumentary && finalResult.typeConfidence !== null && Number.isFinite(Number(finalResult.typeConfidence)) && Number(finalResult.typeConfidence) < 0.5 && finalResult.contentType !== 'other') {
+  // 低置信度只改类型与理由，不因为类型变化丢掉已经生成的结构。
+  if (finalResult.typeConfidence !== null && Number.isFinite(Number(finalResult.typeConfidence)) && Number(finalResult.typeConfidence) < 0.5 && finalResult.contentType !== 'other') {
     finalResult.contentType = 'other'
-    finalResult.template = {}
     finalResult.typeReason = finalResult.typeReason || '类型置信度低，归入其他'
   }
   if (config?.editorPass) {

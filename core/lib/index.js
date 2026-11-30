@@ -33,13 +33,13 @@ import { renderVideoNoteV5 } from './render.js'
 import { cleanDisplayTitle, pickOriginalTitle } from './text.js'
 import { findRelatedVideos } from './concept.js'
 import { buildTagVocabulary, mergeNoteTags, mergeTags, mergeTagInVideos, rememberTags } from './tags.js'
-import { buildHistoryFromState, findDuplicateVideos, rebuildKnowledgePages as rebuildPages } from './rebuild.js'
+import { buildHistoryFromState, findDuplicateVideos, rebuildKnowledgePages as rebuildPages, writeKnowledgeIndexes } from './rebuild.js'
 import { answerQuestion } from './ask.js'
 import { searchVault, listMarkdownFiles, listMarkdownFilesDetailed } from './vault-search.js'
-import { scoreNoteQuality } from './note-content.js'
+import { contentTypeDisplayLabel, isContentType, normalizeContentType, scoreNoteQuality } from './note-content.js'
 import { parseNoteMarkdown } from './note-check.js'
 import { normalizeNoteLayout, normalizeNoteRoot, normalizeStateAuxPaths, transcriptNoteRelPath, AUX_DIR, BACKUP_DIR, TRANSCRIPT_DIR, VIDEO_DIR } from './paths.js'
-import { resolveVaultPath, ensureVaultDirs, writeVideoNote, writeTranscriptNote, readTranscriptNote, readVaultText, readNoteIdentity, updateNoteReview, updateNoteTags, openInObsidian, setVaultGuard, drainVaultQueue, toPosix } from './obsidian.js'
+import { resolveVaultPath, ensureVaultDirs, writeVideoNote, writeTranscriptNote, readTranscriptNote, readVaultText, readNoteIdentity, updateNoteReview, updateNoteTags, updateNoteType, openInObsidian, setVaultGuard, drainVaultQueue, toPosix } from './obsidian.js'
 import { parseTranscriptNote, renderTranscriptNote, transcriptNoteOwner } from './transcript-note.js'
 import { collectReviews, initialReview, nextReview, normalizeRating } from './review-schedule.js'
 import { VAULT_HINT, createVaultGuard, probeVaultAccess } from './vault-access.js'
@@ -284,6 +284,10 @@ export function apply(ctx, rawConfig = {}) {
       quality: parsed.quality || 0,
       contentType: parsed.contentType || '',
       contentQuality: parsed.contentQuality || '',
+      contentTypeLocked: parsed.meta?.contentTypeLocked === true,
+      contentTypeSource: parsed.meta?.contentTypeLocked === true
+        ? 'user'
+        : (parsed.meta?.contentTypeSource || (parsed.meta?.genre === 'documentary' ? 'platform' : 'model')),
       review: parseFrontmatterReview(text),
     }
   }
@@ -643,6 +647,20 @@ export function apply(ctx, rawConfig = {}) {
       }
       const previousRecord = byPath || matches.find(video => video.notePath) || matches[0]
       const trustedPreviousNotePath = toPosix(previousRecord?.notePath || '')
+      let lockedContentType = ''
+      const prefetchedLock = prefetchedContent?.contentTypeLocked === true ? String(prefetchedContent.contentType || '').trim() : ''
+      if (isContentType(prefetchedLock)) lockedContentType = prefetchedLock
+      else if (previousRecord?.contentTypeLocked === true && isContentType(previousRecord.contentType)) lockedContentType = normalizeContentType(previousRecord.contentType)
+      else if (trustedPreviousNotePath) {
+        try {
+          const previousNote = await readVaultText({ vaultPath, relPath: trustedPreviousNotePath })
+          if (previousNote?.ok) {
+            const parsedPrevious = parseNoteMarkdown(previousNote.text)
+            const noteLocked = parsedPrevious?.meta?.contentTypeLocked === true ? String(parsedPrevious.meta.contentType || '').trim() : ''
+            if (isContentType(noteLocked)) lockedContentType = normalizeContentType(noteLocked)
+          }
+        } catch { /* 旧笔记读不到时按未锁定处理 */ }
+      }
       const matchesVideo = (video) => {
         if (!video) return false
         if (trustedPreviousNotePath) return toPosix(video.notePath || '') === trustedPreviousNotePath
@@ -740,6 +758,7 @@ export function apply(ctx, rawConfig = {}) {
         title: finalTitle, subject, keywords, content: contentForSummary, transcript, transcriptSource,
         // 历史主题词表：让同一主题在不同视频里沿用同一种写法，避免标签漂移
         vocabulary: buildTagVocabulary(state),
+        lockedContentType,
       })
       const contentQuality = transcript ? 'full' : 'metadata-only'
       // 元数据版没有字幕支撑，概念与数字容易被模型编出来，不写进笔记与状态
@@ -781,7 +800,6 @@ export function apply(ctx, rawConfig = {}) {
       const allTags = mergeTags({
         subject,
         themes: summary.tags?.themes,
-        types: summary.tags?.types,
         concepts: noteConcepts,
       })
       const noteTags = mergeNoteTags({
@@ -815,6 +833,7 @@ export function apply(ctx, rawConfig = {}) {
         contentType: noteContentType,
         typeConfidence: summary.typeConfidence,
         typeReason: summary.typeReason,
+        contentTypeLocked: Boolean(lockedContentType),
         genre: content?.genre || '',
         template: noteTemplate,
         quotes: noteQuotes,
@@ -938,6 +957,8 @@ export function apply(ctx, rawConfig = {}) {
         tags: allTags,
         noteTags,
         contentType: noteContentType,
+        contentTypeLocked: Boolean(lockedContentType),
+        contentTypeSource: summary.contentTypeSource || 'model',
         typeConfidence: summary.typeConfidence ?? null,
         typeReason: summary.typeReason || '',
         category: content?.category || '',
@@ -1016,6 +1037,9 @@ export function apply(ctx, rawConfig = {}) {
         discussion: summary.discussion,
         contentSource: transcriptSource || 'metadata',
         contentQuality,
+        contentType: noteContentType,
+        contentTypeDisplay: contentTypeDisplayLabel(noteContentType),
+        contentTypeLocked: Boolean(lockedContentType),
         fetchStats: content?.fetchStats || null,
         chapters: noteChapters,
         warnings: warnings.slice(),
@@ -1206,6 +1230,7 @@ export function apply(ctx, rawConfig = {}) {
       useBrowserCookies: config.useBrowserCookies,
       commentLimit: config.commentLimit,
       editorPass: Boolean(config.editorPass),
+      typeClassifier: config.typeClassifier,
     }
   }
 
@@ -1501,6 +1526,8 @@ export function apply(ctx, rawConfig = {}) {
       owner: noteMeta?.meta?.author || found.video.author || '',
       duration: Number(noteMeta?.duration) || 0,
       chapters: [],
+      contentType: noteMeta?.meta?.contentType || found.video.contentType || '',
+      contentTypeLocked: noteMeta?.meta?.contentTypeLocked === true || found.video.contentTypeLocked === true,
       // 存档里已经有字幕正文，来源统计不应再显示 0 字。
       fetchStats: { transcript: archiveTranscript.length },
     }
@@ -1523,6 +1550,73 @@ export function apply(ctx, rawConfig = {}) {
       previousNotePath: targetPath,
       prefetchedContent,
     })
+  }
+
+  /** 用户手动改类型；只改笔记类型字段与状态，不重写正文。 */
+  async function setNoteType({ notePath, contentType } = {}) {
+    if (readOnly) return { ok: false, code: 'read-only', message: readOnlyMessage }
+    const targetPath = toPosix(String(notePath || '').trim())
+    if (!targetPath) return { ok: false, code: 'missing-note-path', message: '缺少笔记路径' }
+    const requested = String(contentType || '').trim().toLowerCase()
+    const auto = requested === 'auto'
+    if (!auto && !isContentType(requested)) {
+      return { ok: false, code: 'invalid-type', message: '未知的内容类型' }
+    }
+    let found = null
+    for (const [subject, data] of Object.entries(state.subjects || {})) {
+      const video = (Array.isArray(data?.videos) ? data.videos : []).find((item) => toPosix(item?.notePath || '') === targetPath)
+      if (video) { found = { subject, video }; break }
+    }
+    if (!found) return { ok: false, code: 'note-not-found', message: '没有找到这条历史笔记' }
+    const busy = processQueue.busy((item) => {
+      const path = toPosix(item?.previousNotePath || item?.notePath || '')
+      return Boolean(path) && path === targetPath
+    })
+    if (busy) return { ok: false, code: 'busy', message: '这篇笔记正在整理，完成后再改' }
+
+    const nextType = auto ? normalizeContentType(found.video.contentType || 'other') : requested
+    const locked = !auto
+    const reason = locked ? '用户手动指定' : ''
+    const backupRoot = join(config.stateDir, 'backups', 'note-type', String(Date.now()))
+    const result = await updateNoteType({
+      vaultPath,
+      notePath: targetPath,
+      contentType: nextType,
+      locked,
+      reason,
+      backup: { root: backupRoot, destRelPath: basename(targetPath) },
+    })
+    if (!result.ok) {
+      return {
+        ok: false,
+        code: result.code || 'note-type-failed',
+        message: result.error || result.message || '改类型失败',
+      }
+    }
+
+    found.video.contentType = nextType
+    found.video.contentTypeLocked = locked
+    found.video.contentTypeSource = locked ? 'user' : (found.video.contentTypeSource === 'platform' ? 'platform' : 'model')
+    found.video.typeReason = locked ? reason : ''
+    found.video.typeConfidence = null
+    const stateSaved = save()
+    const warnings = []
+    if (!stateSaved) warnings.push('状态保存失败：重启后可能从笔记恢复')
+    try {
+      await writeKnowledgeIndexes({ vaultPath, noteRoot: config.noteRoot, history: buildHistoryFromState(state) })
+    } catch (error) {
+      warnings.push('标签索引刷新失败：' + String(error?.message || error))
+    }
+    logger.log('note-type.note=' + JSON.stringify(targetPath) + ' type=' + nextType + ' locked=' + locked)
+    return {
+      ok: true,
+      notePath: targetPath,
+      contentType: nextType,
+      contentTypeDisplay: contentTypeDisplayLabel(nextType),
+      contentTypeLocked: locked,
+      stateSaved,
+      warnings,
+    }
   }
 
   /** 今日复习队列与学习统计（只读）。 */
@@ -1985,6 +2079,7 @@ export function apply(ctx, rawConfig = {}) {
     retryFailure,
     refreshHistory,
     resummarizeNote,
+    setNoteType,
     rebuildKnowledgePages,
     getReviews,
     recordReview,

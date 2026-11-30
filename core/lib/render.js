@@ -21,11 +21,13 @@ import {
   normalizeResources,
   normalizeReviewCards,
   normalizeTemplate,
+  normalizeTemplateAll,
   normalizeTerms,
   normalizeTypeConfidence,
   scoreNoteQuality,
   templateSections,
 } from './note-content.js'
+import { pickSupplement, templateTraits } from './classify-type.js'
 import { NOTE_FORMAT } from './note-check.js'
 import { manualNoteLinkTarget, normalizeNoteLayout } from './paths.js'
 import { spaceCjkMarkdown } from './text.js'
@@ -840,7 +842,47 @@ function calloutBlock(type, title, bodyLines, collapsed = true) {
   return ['> [!' + type + ']' + (collapsed ? '-' : '') + ' ' + title, '>', ...body.map((line) => '> ' + line)]
 }
 
-/** 视频笔记 v5：中文属性 + 摘要 + 速览 + 核心知识点 + 类型补充 + 概念表 + 附录。 */
+/**
+ * 只改笔记的类型字段：frontmatter 的「类型」行 + seen-meta 的 contentType 等。
+ * 不碰正文、MANUAL 区、复习卡和路径；旧 format 4 / 缺 seen-meta 返回不支持。
+ */
+export function patchNoteTypeMarkdown(markdown, { contentType, locked = false, reason = '' } = {}) {
+  const source = String(markdown ?? '')
+  const type = normalizeContentType(contentType)
+  const label = contentTypeLabel(type)
+  const metaMatch = source.match(/<!--\s*seen-meta\s*\n([\s\S]*?)\n-->/)
+  if (!metaMatch) {
+    return { ok: false, code: 'note-format-unsupported', message: '这篇笔记不是当前版式，暂不支持直接改类型' }
+  }
+  let meta
+  try {
+    meta = JSON.parse(metaMatch[1])
+  } catch {
+    return { ok: false, code: 'note-format-unsupported', message: '笔记的 seen-meta 无法解析，暂不支持直接改类型' }
+  }
+  if (!meta || meta.format !== 5) {
+    return { ok: false, code: 'note-format-unsupported', message: '这篇笔记不是当前版式，暂不支持直接改类型' }
+  }
+
+  meta.contentType = type
+  meta.contentTypeLocked = Boolean(locked)
+  if (reason) meta.contentTypeReason = reason
+  else delete meta.contentTypeReason
+  delete meta.contentTypeConfidence
+  const nextMeta = '<!-- seen-meta\n' + JSON.stringify(meta, null, 2) + '\n-->'
+  let next = source.slice(0, metaMatch.index) + nextMeta + source.slice(metaMatch.index + metaMatch[0].length)
+
+  const frontmatterMatch = next.match(/^---\r?\n([\s\S]*?)\r?\n---/)
+  if (!frontmatterMatch) {
+    return { ok: false, code: 'note-format-unsupported', message: '笔记缺少 frontmatter，暂不支持直接改类型' }
+  }
+  const frontmatterBody = /^类型:/m.test(frontmatterMatch[1])
+    ? frontmatterMatch[1].replace(/^类型:.*$/m, '类型: ' + yamlString(label))
+    : frontmatterMatch[1] + '\n类型: ' + yamlString(label)
+  next = next.slice(0, frontmatterMatch.index) + '---\n' + frontmatterBody + '\n---' + next.slice(frontmatterMatch.index + frontmatterMatch[0].length)
+  return { ok: true, markdown: next, contentType: type, contentTypeLocked: Boolean(locked), label }
+}
+
 export function renderVideoNoteV5(input = {}) {
   const source = isPlainObject(input) ? input : {}
   const originalTitle = cleanInline(source.originalTitle) || cleanInline(source.title) || DEFAULT_TITLE
@@ -874,7 +916,8 @@ export function renderVideoNoteV5(input = {}) {
   const contentType = normalizeContentType(source.contentType)
   const typeConfidence = normalizeTypeConfidence(source.typeConfidence)
   const typeReason = cleanInline(source.typeReason)
-  const template = contentQuality === 'full' ? normalizeTemplate(source.template, contentType) : {}
+  const contentTypeLocked = source.contentTypeLocked === true
+  const template = contentQuality === 'full' ? normalizeTemplateAll(source.template) : {}
   const quotes = contentQuality === 'full' ? normalizeQuotes(source.quotes) : []
   const terms = contentQuality === 'full' ? normalizeTerms(source.terms) : []
   const resources = contentQuality === 'full' ? normalizeResources(source.resources) : []
@@ -943,7 +986,7 @@ export function renderVideoNoteV5(input = {}) {
     }
     speed.push('')
   }
-  for (const section of templateSections(contentType)) {
+  for (const section of templateSections(contentType, templateTraits(template))) {
     speed.push(...renderV5TemplateBlock(section, template[section.key], { url, platform }))
   }
 
@@ -967,16 +1010,13 @@ export function renderVideoNoteV5(input = {}) {
   }
 
   const extra = []
-  const supplementSection = templateSections(contentType).find((item) => item.key === 'doubts' || item.key === 'misconceptions')
-  if (supplementSection) {
-    const items = Array.isArray(template[supplementSection.key]) ? template[supplementSection.key] : []
-    if (items.length > 0) {
-      for (const item of items) {
-        const text = typeof item === 'string' ? item : item?.text ?? item?.content ?? ''
-        if (cleanInline(text)) extra.push('- ' + cleanInline(text))
-      }
-      extra.push('')
+  const supplement = pickSupplement(template, contentType)
+  if (supplement && supplement.items.length > 0) {
+    for (const item of supplement.items) {
+      const text = typeof item === 'string' ? item : item?.text ?? item?.content ?? ''
+      if (cleanInline(text)) extra.push('- ' + cleanInline(text))
     }
+    extra.push('')
   }
 
   const conceptRows = []
@@ -1028,7 +1068,7 @@ export function renderVideoNoteV5(input = {}) {
   const mainSections = []
   if (speed.length > 0) mainSections.push({ title: '速览', body: speed })
   if (keyPoints.length > 0 || contentQuality === 'full') mainSections.push({ title: '核心知识点', body: knowledge })
-  if (extra.length > 0) mainSections.push({ title: supplementSection?.title || '补充', body: extra })
+  if (extra.length > 0) mainSections.push({ title: supplement?.title || '补充', body: extra })
   if (conceptRows.length > 0) {
     mainSections.push({
       title: '核心概念与术语',
@@ -1087,6 +1127,7 @@ export function renderVideoNoteV5(input = {}) {
     contentSource,
     contentQuality,
     contentType,
+    contentTypeLocked,
     quality,
     type: 'video-note',
     format: 5,

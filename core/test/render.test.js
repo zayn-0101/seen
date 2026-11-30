@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  mermaidSafe, renderVideoNote, renderVideoNoteV5, renderSubjectManual, renderOverview, upsertAutoBlock, autoBlock,
+  mermaidSafe, renderVideoNote, renderVideoNoteV5, patchNoteTypeMarkdown, renderSubjectManual, renderOverview, upsertAutoBlock, autoBlock,
 } from '../lib/render.js'
 
 test('mermaidSafe strips syntax characters', () => {
@@ -199,6 +199,22 @@ test('renderVideoNoteV5 documentary keeps doubts without inventing a timeline', 
   assert.ok(md.includes('## 03 我的补充'))
 })
 
+test('renderVideoNoteV5 omits empty template and supplement sections', () => {
+  const md = renderVideoNoteV5({
+    title: '科普视频',
+    subject: '测试',
+    contentType: 'science',
+    contentQuality: 'full',
+    summary: '摘要',
+    keyPoints: [{ title: '主题', points: ['要点'] }],
+    template: { mechanisms: [], misconceptions: [] },
+    noteRoot: '视频笔记',
+  })
+  assert.ok(!md.includes('### 机制与证据'))
+  assert.ok(!md.includes('## 常见误解'))
+  assert.ok(md.includes('### 主题'))
+})
+
 test('renderVideoNoteV5 uses 节点 as the timeline table header', () => {
   const md = renderVideoNoteV5({
     title: '手机壳的灰色帝国',
@@ -267,4 +283,34 @@ test('renderVideoNoteV5 does not invent review cards from key points', () => {
   })
   assert.ok(!md.includes('复习卡片'))
   assert.ok(md.includes('## 02 我的补充'))
+})
+
+
+test('patchNoteTypeMarkdown changes only type fields and keeps body', () => {
+  const note = renderVideoNoteV5({
+    title: '类型补丁测试',
+    subject: '测试学科',
+    summary: '摘要',
+    contentType: 'tutorial',
+    contentQuality: 'full',
+    keyPoints: [{ title: '主题', points: ['正文要点'] }],
+    noteRoot: '视频笔记',
+  })
+  const bodyOf = (markdown) => markdown.slice(markdown.indexOf('\n---\n', 4) + 5, markdown.indexOf('\n<!-- seen-meta'))
+  const beforeBody = bodyOf(note)
+  const patched = patchNoteTypeMarkdown(note, { contentType: 'science', locked: true, reason: '用户手动指定' })
+  assert.equal(patched.ok, true)
+  assert.match(patched.markdown, /类型: "科普"/)
+  assert.doesNotMatch(patched.markdown, /类型: "教程"/)
+  const meta = JSON.parse(patched.markdown.match(/<!-- seen-meta\n([\s\S]*?)\n-->/)[1])
+  assert.equal(meta.contentType, 'science')
+  assert.equal(meta.contentTypeLocked, true)
+  assert.equal(meta.contentTypeReason, '用户手动指定')
+  assert.equal(bodyOf(patched.markdown), beforeBody)
+})
+
+test('patchNoteTypeMarkdown rejects old format notes', () => {
+  const result = patchNoteTypeMarkdown('---\ntitle: 旧笔记\n---\n\n正文\n', { contentType: 'science' })
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'note-format-unsupported')
 })

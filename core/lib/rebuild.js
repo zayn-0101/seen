@@ -18,6 +18,7 @@ import {
 import { buildConceptIndexMarkdown, buildIndexMarkdown, buildTagIndexMarkdown } from './index-note.js'
 import { buildConceptIndex } from './concept.js'
 import { buildTagIndex } from './tags.js'
+import { contentTypeDisplayLabel } from './note-content.js'
 import { detectSource, videoIdentity } from './source.js'
 import { buildConceptPageMarkdown, buildTopicPageMarkdown, collectConceptPages, collectTopicPages } from './topic-pages.js'
 
@@ -47,8 +48,14 @@ export function buildHistoryFromState(state) {
         conceptDetails: Array.isArray(video.conceptDetails) ? video.conceptDetails : [],
         terms: Array.isArray(video.terms) ? video.terms : [],
         template: video.template && typeof video.template === 'object' ? video.template : {},
-        tags: Array.isArray(video.tags) ? video.tags : [],
+        tags: (Array.isArray(video.tags) ? video.tags : []).filter((tag) => !String(tag ?? '').startsWith('类型/')),
         contentType: video.contentType || '',
+        contentTypeDisplay: video.contentType ? contentTypeDisplayLabel(video.contentType) : '',
+        contentTypeLocked: video.contentTypeLocked === true,
+        contentTypeSource: video.contentTypeSource || 'model',
+        typeConfidence: video.typeConfidence ?? null,
+        typeReason: video.typeReason || '',
+        category: video.category || '',
         quality: Number(video.quality) || 0,
         review: video.review && typeof video.review === 'object' ? video.review : null,
         createdAt: video.createdAt || 0,

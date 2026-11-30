@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  ensureVaultDirs, writeVideoNote, writeTranscriptNote, updateSubjectManual, updateOverview, readFrontmatterBvid, readVaultText, updateNoteTags, writeVaultText,
+  ensureVaultDirs, writeVideoNote, writeTranscriptNote, updateSubjectManual, updateOverview, readFrontmatterBvid, readVaultText, updateNoteTags, updateNoteType, writeVaultText,
 } from '../lib/obsidian.js'
 import { renderTranscriptNote } from '../lib/transcript-note.js'
 
@@ -24,6 +24,76 @@ test('writeVaultText replaces a note through the vault layer', async () => {
     await writeVaultText({ vaultPath: vault, relPath, content: '第二版' })
     assert.equal(await readVaultText({ vaultPath: vault, relPath }).then((result) => result.text), '第二版')
     assert.equal((await writeVaultText({ vaultPath: vault, relPath: '', content: 'x' })).ok, false)
+  } finally {
+    rmSync(vault, { recursive: true, force: true })
+  }
+})
+
+test('updateNoteType only patches type fields and keeps body', async () => {
+  const vault = await setup()
+  try {
+    const relPath = '视频笔记/笔记/示例/类型补丁.md'
+    const markdown = [
+      '---',
+      'title: "类型补丁"',
+      '类型: "教程"',
+      '---',
+      '',
+      '正文第一段',
+      '',
+      '## 我的补充',
+      '',
+      '<!-- MANUAL:START -->',
+      '手写内容',
+      '<!-- MANUAL:END -->',
+      '',
+      '<!-- seen-meta',
+      '{',
+      '  "title": "类型补丁",',
+      '  "contentType": "tutorial",',
+      '  "contentTypeLocked": false,',
+      '  "contentTypeConfidence": 0.8,',
+      '  "quality": 3,',
+      '  "type": "video-note",',
+      '  "format": 5',
+      '}',
+      '-->',
+      '',
+    ].join('\n')
+    await writeVaultText({ vaultPath: vault, relPath, content: markdown })
+    const result = await updateNoteType({ vaultPath: vault, notePath: relPath, contentType: 'science', locked: true, reason: '用户手动指定' })
+    assert.equal(result.ok, true)
+    assert.equal(result.contentType, 'science')
+    assert.equal(result.contentTypeLocked, true)
+    const next = readFileSync(join(vault, relPath), 'utf8')
+    assert.match(next, /类型: "科普"/)
+    assert.match(next, /正文第一段/)
+    assert.match(next, /手写内容/)
+    assert.match(next, /"contentType": "science"/)
+    assert.match(next, /"contentTypeLocked": true/)
+    assert.match(next, /"contentTypeReason": "用户手动指定"/)
+    assert.doesNotMatch(next, /contentTypeConfidence/)
+    const unlocked = await updateNoteType({ vaultPath: vault, notePath: relPath, contentType: 'science', locked: false })
+    assert.equal(unlocked.ok, true)
+    assert.equal(unlocked.contentTypeLocked, false)
+    assert.match(readFileSync(join(vault, relPath), 'utf8'), /"contentTypeLocked": false/)
+  } finally {
+    rmSync(vault, { recursive: true, force: true })
+  }
+})
+
+test('updateNoteType rejects old format notes', async () => {
+  const vault = await setup()
+  try {
+    const relPath = '视频笔记/笔记/示例/旧版.md'
+    await writeVaultText({
+      vaultPath: vault,
+      relPath,
+      content: ['---', 'title: "旧版"', '---', '', '旧正文', ''].join('\n'),
+    })
+    const result = await updateNoteType({ vaultPath: vault, notePath: relPath, contentType: 'science' })
+    assert.equal(result.ok, false)
+    assert.equal(result.code, 'note-format-unsupported')
   } finally {
     rmSync(vault, { recursive: true, force: true })
   }

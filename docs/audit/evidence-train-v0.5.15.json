@@ -1,0 +1,341 @@
+{
+  "generatedAt": "2026-11-30T04:09:25.566Z",
+  "classifier": "evidence",
+  "runs": 1,
+  "split": "train",
+  "summary": {
+    "total": 18,
+    "pass": 12,
+    "fail": 6,
+    "skipped": 0,
+    "flips": 0,
+    "traps": 3,
+    "trapPass": 3
+  },
+  "cases": [
+    {
+      "title": "DeepSeek Harness 超详细教程！50 分钟吃透 DSH",
+      "notePath": "视频笔记/笔记/人工智能/DeepSeek Harness 超详细教程！50 分钟吃透 DSH.md",
+      "expected": [
+        "tutorial"
+      ],
+      "actuals": [
+        "tutorial"
+      ],
+      "reasons": [
+        "手把手操作步骤"
+      ],
+      "confidences": [
+        0.6
+      ],
+      "status": "pass",
+      "flipped": false
+    },
+    {
+      "title": "是什么“毁”掉了中文？",
+      "notePath": "视频笔记/笔记/语言文化/是什么“毁”掉了中文？.md",
+      "expected": [
+        "opinion"
+      ],
+      "actuals": [
+        "science"
+      ],
+      "reasons": [
+        "解释知识、机制或辟谣"
+      ],
+      "confidences": [
+        0.8
+      ],
+      "status": "fail",
+      "flipped": false
+    },
+    {
+      "title": "最强修仙宇宙！炼丹、御剑、渡劫，这些修仙设定到底从哪来的？",
+      "notePath": "视频笔记/笔记/语言文化/最强修仙宇宙！炼丹、御剑、渡劫，这些修仙设定到底从哪来的？.md",
+      "expected": [
+        "science"
+      ],
+      "actuals": [
+        "science"
+      ],
+      "reasons": [
+        "解释知识、机制或辟谣"
+      ],
+      "confidences": [
+        0.6
+      ],
+      "status": "pass",
+      "flipped": false
+    },
+    {
+      "title": "中国人不知道“司机”是开“车”的吗？欧美人不知道 cheese 是 milk",
+      "notePath": "视频笔记/笔记/语言文化/中国人不知道“司机”是开“车”的吗？欧美人不知道 cheese 是 milk.md",
+      "expected": [
+        "science"
+      ],
+      "actuals": [
+        "science"
+      ],
+      "reasons": [
+        "解释知识、机制或辟谣"
+      ],
+      "confidences": [
+        0.6
+      ],
+      "status": "pass",
+      "flipped": false
+    },
+    {
+      "title": "三观正得发邪，才是短剧爆火的秘诀！这是我狂刷 4 个月短剧发现的真相！",
+      "notePath": "视频笔记/笔记/语言文化/三观正得发邪，才是短剧爆火的秘诀！这是我狂刷 4 个月短剧发现的真相！.md",
+      "expected": [
+        "opinion"
+      ],
+      "actuals": [
+        "opinion"
+      ],
+      "reasons": [
+        "作者判断是内容主体"
+      ],
+      "confidences": [
+        0.6
+      ],
+      "status": "pass",
+      "flipped": false
+    },
+    {
+      "title": "我居然这样学好英语的",
+      "notePath": "视频笔记/笔记/语言文化/我居然这样学好英语的.md",
+      "expected": [
+        "opinion"
+      ],
+      "actuals": [
+        "science"
+      ],
+      "reasons": [
+        "解释知识、机制或辟谣"
+      ],
+      "confidences": [
+        0.8
+      ],
+      "status": "fail",
+      "flipped": false
+    },
+    {
+      "title": "黄仁勋困在网中央｜中美 AI 的鬼故事讲不下去了",
+      "notePath": "视频笔记/笔记/科技评论/黄仁勋困在网中央｜中美 AI 的鬼故事讲不下去了.md",
+      "expected": [
+        "opinion"
+      ],
+      "actuals": [
+        "opinion"
+      ],
+      "reasons": [
+        "作者判断是内容主体"
+      ],
+      "confidences": [
+        0.6
+      ],
+      "status": "pass",
+      "flipped": false
+    },
+    {
+      "title": "这个草台班子的世界，比你想象的还要荒唐！",
+      "notePath": "视频笔记/笔记/科技评论/这个草台班子的世界，比你想象的还要荒唐！.md",
+      "expected": [
+        "opinion"
+      ],
+      "actuals": [
+        "science"
+      ],
+      "reasons": [
+        "解释知识、机制或辟谣"
+      ],
+      "confidences": [
+        0.8
+      ],
+      "status": "fail",
+      "flipped": false
+    },
+    {
+      "title": "字节拿大结果，你拿大红果",
+      "notePath": "视频笔记/笔记/科技评论/字节拿大结果，你拿大红果.md",
+      "expected": [
+        "opinion"
+      ],
+      "actuals": [
+        "opinion"
+      ],
+      "reasons": [
+        "作者判断是内容主体"
+      ],
+      "confidences": [
+        0.6
+      ],
+      "status": "pass",
+      "flipped": false
+    },
+    {
+      "title": "【盘点】互联网 10 大恶心设计，从愤怒到麻木……",
+      "notePath": "视频笔记/笔记/科技评论/【盘点】互联网 10 大恶心设计，从愤怒到麻木…….md",
+      "expected": [
+        "opinion"
+      ],
+      "actuals": [
+        "science"
+      ],
+      "reasons": [
+        "解释知识、机制或辟谣"
+      ],
+      "confidences": [
+        0.8
+      ],
+      "status": "fail",
+      "flipped": false
+    },
+    {
+      "title": "Give Me 15 Minutes. I'll Teach You 80%",
+      "notePath": "视频笔记/笔记/知识管理/Give Me 15 Minutes. I'll Teach You 80%.md",
+      "expected": [
+        "tutorial"
+      ],
+      "actuals": [
+        "tutorial"
+      ],
+      "reasons": [
+        "手把手操作步骤"
+      ],
+      "confidences": [
+        0.6
+      ],
+      "status": "pass",
+      "flipped": false
+    },
+    {
+      "title": "你为什么立即要用 Obsidian+AI 搭建第二大脑",
+      "notePath": "视频笔记/笔记/知识管理/你为什么立即要用 Obsidian+AI 搭建第二大脑.md",
+      "expected": [
+        "tutorial"
+      ],
+      "actuals": [
+        "tutorial"
+      ],
+      "reasons": [
+        "手把手操作步骤"
+      ],
+      "confidences": [
+        0.6
+      ],
+      "status": "pass",
+      "flipped": false
+    },
+    {
+      "title": "GTA 背后的千亿豪赌",
+      "notePath": "视频笔记/笔记/游戏产业/GTA 背后的千亿豪赌.md",
+      "expected": [
+        "opinion"
+      ],
+      "actuals": [
+        "science"
+      ],
+      "reasons": [
+        "解释知识、机制或辟谣"
+      ],
+      "confidences": [
+        0.8
+      ],
+      "status": "fail",
+      "flipped": false
+    },
+    {
+      "title": "当全国到处都是鹤岗，当初抄底鹤岗的年轻人却开始逃跑？",
+      "notePath": "视频笔记/笔记/社会学/当全国到处都是鹤岗，当初抄底鹤岗的年轻人却开始逃跑？.md",
+      "expected": [
+        "opinion"
+      ],
+      "actuals": [
+        "science"
+      ],
+      "reasons": [
+        "解释知识、机制或辟谣"
+      ],
+      "confidences": [
+        0.8
+      ],
+      "status": "fail",
+      "flipped": false
+    },
+    {
+      "title": "如果外星文明真的存在，为什么到现在都还没联系我们呢？",
+      "notePath": "视频笔记/笔记/社会学/如果外星文明真的存在，为什么到现在都还没联系我们呢？.md",
+      "expected": [
+        "science"
+      ],
+      "actuals": [
+        "science"
+      ],
+      "reasons": [
+        "解释知识、机制或辟谣"
+      ],
+      "confidences": [
+        0.8
+      ],
+      "status": "pass",
+      "flipped": false
+    },
+    {
+      "title": "手机壳的灰色帝国，与背后产业链里的那些小生意人",
+      "notePath": "视频笔记/笔记/社会学/手机壳的灰色帝国，与背后产业链里的那些小生意人.md",
+      "expected": [
+        "documentary"
+      ],
+      "actuals": [
+        "documentary"
+      ],
+      "reasons": [
+        "平台标注纪录片"
+      ],
+      "confidences": [
+        0.95
+      ],
+      "status": "pass",
+      "flipped": false
+    },
+    {
+      "title": "山河表里潼关路",
+      "notePath": "视频笔记/笔记/历史/山河表里潼关路.md",
+      "expected": [
+        "science"
+      ],
+      "actuals": [
+        "science"
+      ],
+      "reasons": [
+        "解释知识、机制或辟谣"
+      ],
+      "confidences": [
+        0.6
+      ],
+      "status": "pass",
+      "flipped": false
+    },
+    {
+      "title": "新三国真的一无是处吗？真正的三国应该什么样？",
+      "notePath": "视频笔记/笔记/历史/新三国真的一无是处吗？真正的三国应该什么样？.md",
+      "expected": [
+        "opinion"
+      ],
+      "actuals": [
+        "opinion"
+      ],
+      "reasons": [
+        "作者判断是内容主体"
+      ],
+      "confidences": [
+        0.6
+      ],
+      "status": "pass",
+      "flipped": false
+    }
+  ]
+}

@@ -137,6 +137,7 @@ const baseConfig = resolveConfig({
   ...(process.env.SEEN_STATE_DIR ? { stateDir: process.env.SEEN_STATE_DIR } : {}),
   ...(process.env.SEEN_NOTE_ROOT ? { noteRoot: process.env.SEEN_NOTE_ROOT } : {}),
   noteLayout: process.env.SEEN_NOTE_LAYOUT || ui.noteLayout || DEFAULTS.noteLayout,
+  typeClassifier: process.env.SEEN_TYPE_CLASSIFIER || DEFAULTS.typeClassifier,
   editorPass: Boolean(ui.editorPass),
 })
 
@@ -583,6 +584,21 @@ const server = createServer(async (req, res) => {
       const data = await snapshot()
       const accepted = result.ok || result.partial
       return json(res, accepted ? 200 : 400, { ...data, result, error: accepted ? undefined : result.message })
+    }
+
+    // 用户手动改内容类型：只改类型字段，不重写正文。
+    if (pathname === '/api/note-type' && req.method === 'POST') {
+      const body = await readBody(req)
+      const result = await engine.setNoteType({ notePath: body.notePath, contentType: body.contentType })
+      const data = await snapshot()
+      if (!result.ok) {
+        const status = ['invalid-type', 'missing-note-path'].includes(result.code) ? 400
+          : result.code === 'note-not-found' ? 404
+            : ['busy', 'read-only', 'note-format-unsupported'].includes(result.code) ? 409
+              : 400
+        return json(res, status, { ...data, result, error: result.message })
+      }
+      return json(res, 200, { ...data, result })
     }
 
     // 用字幕存档重整理一篇历史笔记；只读存档，不重新抓取或转写。

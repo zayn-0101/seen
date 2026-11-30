@@ -38,14 +38,14 @@ test('normalizeTagTypes only accepts the enum, capped at 2', () => {
   assert.deepEqual(normalizeTagTypes('评测,访谈'), ['评测', '访谈'])
 })
 
-test('mergeTags orders subject, themes, types, concepts', () => {
+test('mergeTags orders subject, themes, concepts and never writes type tags', () => {
   const tags = mergeTags({
     subject: '知识管理',
     themes: ['知识管理', 'Obsidian'],
     types: ['教程'],
     concepts: [{ name: '双向链接' }, { name: '仓库（Vault）' }],
   })
-  assert.deepEqual(tags, ['知识管理', 'Obsidian', '类型/教程', '概念/双向链接', '概念/仓库'])
+  assert.deepEqual(tags, ['知识管理', 'Obsidian', '概念/双向链接', '概念/仓库'])
 })
 
 test('mergeNoteTags keeps only subject, themes and extras', () => {
@@ -74,14 +74,14 @@ test('rememberTags counts themes and skips nested tags', () => {
 
 test('buildTagIndex groups tags by kind with counts', () => {
   const index = buildTagIndex([
-    { title: 'A', notePath: 'p/A.md', subject: '知识管理', tags: ['知识管理', '类型/教程', '概念/双向链接'] },
+    { title: 'A', notePath: 'p/A.md', subject: '知识管理', contentType: 'tutorial', tags: ['知识管理', '概念/双向链接'] },
     { title: 'B', notePath: 'p/B.md', subject: '知识管理', tags: ['知识管理'] },
   ])
   assert.equal(index[0].name, '知识管理')
   assert.equal(index[0].videos.length, 2)
   assert.equal(index[0].type, 'subject')
   assert.equal(index.find((item) => item.name === '概念/双向链接').type, 'concept')
-  assert.equal(index.find((item) => item.name === '类型/教程').type, 'type')
+  assert.equal(index.find((item) => item.name === '教程').type, 'type')
 })
 
 
@@ -100,7 +100,7 @@ test('mergeTagInVideos replaces a theme tag and de-duplicates the target', () =>
 test('buildTagIndexMarkdown renders sections and note links', () => {
   const markdown = buildTagIndexMarkdown(
     buildTagIndex([
-      { title: 'A', notePath: 'p/A.md', subject: '知识管理', tags: ['知识管理', '类型/教程', '概念/双向链接'] },
+      { title: 'A', notePath: 'p/A.md', subject: '知识管理', contentType: 'tutorial', tags: ['知识管理', '概念/双向链接'] },
     ]),
     { noteRoot: '视频笔记' }
   )

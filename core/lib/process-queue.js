@@ -93,5 +93,11 @@ export function createProcessQueue({ run, keyOf = () => '', onError = () => {}, 
     return draining ? new Promise(resolve => idleWaiters.push(resolve)) : Promise.resolve()
   }
 
-  return { push, submit, clear, size, whenIdle }
+  /** 是否有正在运行或等待中的任务满足条件；用于「同篇正在整理时不要改类型」。 */
+  function busy(predicate = () => true) {
+    if (active && predicate(active.item)) return true
+    return pending.some((entry) => predicate(entry.item))
+  }
+
+  return { push, submit, clear, size, whenIdle, busy }
 }

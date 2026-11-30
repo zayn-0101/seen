@@ -761,3 +761,26 @@
 - [x] GitHub Release 已发布并设为 latest：https://github.com/zayn-0101/seen/releases/tag/v0.5.15 ，资产 `Seen-v0.5.15.dmg` 89,244,113 bytes
 
 已知边界：本轮没有做面板里的类型手动下拉，也没有批量重刷旧笔记；北京外卖仍是访谈、司机仍是观点，需要时可用存档字幕单独重整理。审计脚本是开发期回归工具，不参与运行时。
+
+## 2026-11-30 类型判定 v2：模板解耦、可改类型、标签单源
+
+背景：v0.5.15 的类型决策树仍由模型自由判断，26 篇里 14 篇归观点；模板字段又按类型裁剪，类型改错会连带正文结构。本轮把类型判定拆成「结构证据 + 固定决策表」，模板只按真实结构字段渲染，并允许用户在面板改类型、锁定类型。
+
+- [x] 新增 `core/lib/classify-type.js`：8 项结构证据归一、固定决策表、置信度档位、`templateTraits`、`pickSupplement`；纯函数、无 IO
+- [x] `core/lib/note-content.js`：新增 `TEMPLATE_FIELDS`（10）、`TEMPLATE_RENDER_ORDER`（6）、`normalizeTemplateAll`、`isContentType`、`contentTypeLabel/DisplayLabel`；`templateSections` 支持 traits，最多 3 个
+- [x] `core/lib/analyze.js`：`config.typeClassifier` 支持 `model` / `evidence` 双模式；evidence 模式提示词输出 `structureEvidence`，代码决策表覆盖模型结果；锁定类型优先；model 模式忽略模型自填的 `structureEvidence`，避免它反过来覆盖模型自己的类型；低置信度只改类型与依据，不再清空 template
+- [x] `core/lib/render.js`：v5 用 `normalizeTemplateAll` + `templateTraits` 渲染速览，补充 H2 由 `pickSupplement` 独立选择；seen-meta 写 `contentTypeLocked`；新增 `patchNoteTypeMarkdown`
+- [x] 类型标签单源：`mergeTags` 不再写 `类型/`，`buildTagIndex` 按 `video.contentType` 建类型分区，`buildHistoryFromState` 读取时丢弃旧类型标签；`retag-notes` 不再请求/写入类型
+- [x] 改类型链路：`obsidian.updateNoteType` 只改 frontmatter 类型行与 seen-meta 类型字段（备份、原子写，不碰正文/MANUAL/路径）；`index.setNoteType` 处理 auto/锁定、同篇忙 409、state 保存失败不回滚；`POST /api/note-type`
+- [x] 面板：摘要顶部类型下拉（自动 + 8 类），显示「已锁定 · X」/「自动判定 · X」，不显示置信度小数；改类型只更新当前摘要与历史列表，不跳篇；历史列表加类型筛选与 chip
+- [x] 锁权威在笔记 seen-meta：重整理/重刷/崩溃恢复都优先读 `contentTypeLocked`，state 只是缓存
+- [x] 旧笔记兼容：模板 traits 只从真实结构字段派生，旧笔记可渲染 H3 与现在一致（`docs/audit/note-headings-v0.5.15.json`，35 篇 `h3Diff=0`）；`h2Diff=4` 均为修复空补充区标题，不是回归
+- [x] 修复补充区空标题：`pickSupplement` 返回空数组时不再 push 空 H2
+- [x] 测试：`cd core && node --test` 446 tests / 446 pass / 0 fail；`npm run check` 126 个文件；`npm run self-check` 35 篇（当前格式 35 / 旧格式 0）错误 0 警告 0，索引 605 条双链 / 手册 10 篇，状态 35 条无缺失
+- [x] 阶段 0 基线：v0.5.15 model 分类器 26 条 ×3 轮，26/26、25/26、25/26；失败分别是北京外卖（interview）与汉字文化圈（other），已写入 `docs/audit/baseline-v0.5.15.json`
+- [x] 标签冻结：26 条拆 18 train / 8 holdout，5 个陷阱单独标记；北京外卖 expected 放宽为 `documentary|interview`
+- [x] evidence 训练集审计：18 条 12 通过 / 6 失败，6 条均为 opinion 被判 science（`explainsMechanism` 过宽）；未达到 17/18 gate，`config.typeClassifier` 默认保持 `model`，evidence 只作为可选实验模式
+- [ ] 用户 10 行类型抽查尚未做；按计划，≥7/10 同意则目标改为「稳定 + 可改」，不承诺减少观点
+- [x] evidence holdout 审计：8 条 6 通过 / 2 失败（汉字文化圈被判课程、3A 被判科普）；训练集与 holdout 均未达 gate，`typeClassifier` 默认保持 `model`，evidence 仅作为可选实验模式，release note 不写「分类变准」
+
+已知边界：改类型不会重写正文；旧 format 4 笔记不支持改类型，返回 `note-format-unsupported`。evidence 分类器当前未达 gate，默认不启用。
