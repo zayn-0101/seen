@@ -48,6 +48,15 @@ export function buildStartedNotification(data = {}) {
   }
 }
 
+export function buildQueuedNotification(data = {}) {
+  const ahead = Math.max(1, Math.floor(Number(data.queueSize) || 2) - 1)
+  return {
+    title: notificationTitle(data),
+    subtitle: notificationSubtitle('已加入队列', data.source),
+    body: ahead === 1 ? '前面还有 1 条，处理完会自动开始' : '前面还有 ' + ahead + ' 条，会按顺序处理',
+  }
+}
+
 export function buildTranscribingNotification(data = {}) {
   const minutes = Number(data.estimateMinutes) || 0
   return {

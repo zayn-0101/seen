@@ -827,7 +827,7 @@ export async function rememberVideo({ config, title, subject, summary, keyPoints
 - `saved` 事件 payload 带 `contentType` / `contentTypeDisplay` / `contentTypeLocked`，面板据此立即显示类型，不用等快照重绘。
 - `askLibrary({ question })` 检索笔记并调用 `answerQuestion`，返回 `{ ok, question, answer, citations, sources }`；笔记库没有命中时返回说明文字而不是报错。
 - `renameTag({ from, to })` 合并主题标签：逐篇 `updateNoteTags` 成功后才改该篇 state 的 `video.tags` 并立即落盘，最后更新 `tagVocabulary` 与 `rebuildKnowledgePages`；类型/概念/学科标签拒绝合并。中途失败返回 `{ ok:false, partial:true, changed, remaining, retryable:true, warnings }`，已改的笔记与 state 保持一致，未处理的保持原样；HTTP `/api/tags/merge` 与 `/api/reviews` 对 `ok || partial` 返回 200 并原样带出 `partial` / `warnings`。
-- 事件类型：`foreground / stable / detected / fetching / progress / content / classified / transcript / summarizing / summarized / saved / skipped / refresh / error / status`。
+- 事件类型：`foreground / stable / detected / fetching / progress / content / classified / transcript / summarizing / summarized / saved / skipped / refresh / error / status`。`stable` 的 payload 带 `queueSize`（含正在处理的那条），服务端在 `queueSize > 1` 且来源不是抖音时补发一条「已加入队列」通知。
 
 - 配置、状态、日志、轮询、编排、工具注册都在这里。
 - 内部工具名：`course_map_status`、`course_map_scan`、`course_map_check`，由服务构造的 ctx.tools 注册表调用（对应 /api/status、/api/scan、/api/check），不是对外公开 API。

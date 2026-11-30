@@ -1162,7 +1162,8 @@ export function apply(ctx, rawConfig = {}) {
       pending = null
       const queued = processQueue.push(p)
       if (queued.ok) {
-        emit('stable', { title: p.title, url: p.url, bvid: p.bvid, videoId: p.videoId, source: p.source })
+        // queueSize 含正在处理的那条：>1 表示前面还有任务，服务端据此补一条「已加入队列」通知。
+        emit('stable', { title: p.title, url: p.url, bvid: p.bvid, videoId: p.videoId, source: p.source, queueSize: queued.size })
       } else if (queued.full) {
         logger.log('process.queue.full key=' + JSON.stringify(p.key) + ' size=' + queued.size)
       }

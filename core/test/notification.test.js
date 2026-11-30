@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   buildFailedNotification,
+  buildQueuedNotification,
   buildSavedNotification,
   buildStartedNotification,
   buildTranscribingNotification,
@@ -44,6 +45,25 @@ test('notification 开始整理：没有作者时给说明，标题缺失时回�
   assert.equal(note.title, '新视频')
   assert.equal(note.subtitle, '拾影 · B站 · 开始整理')
   assert.equal(note.body, '正在识别视频内容，稍后开始整理')
+})
+
+test('notification 已加入队列：前面还有一条时给出等待说明', () => {
+  const note = buildQueuedNotification({
+    title: '为什么越努力越焦虑',
+    source: 'bilibili',
+    queueSize: 2,
+  })
+  assert.deepEqual(note, {
+    title: '为什么越努力越焦虑',
+    subtitle: '拾影 · B站 · 已加入队列',
+    body: '前面还有 1 条，处理完会自动开始',
+  })
+})
+
+test('notification 已加入队列：前面多条时按数量说明', () => {
+  const note = buildQueuedNotification({ title: '第三条', source: 'youtube', queueSize: 4 })
+  assert.equal(note.subtitle, '拾影 · YouTube · 已加入队列')
+  assert.equal(note.body, '前面还有 3 条，会按顺序处理')
 })
 
 test('notification 本地转写：保留视频标题和预计时间', () => {

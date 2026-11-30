@@ -793,3 +793,13 @@
 - GitHub Release：<https://github.com/zayn-0101/seen/releases/tag/v0.5.16>，资产 `Seen-v0.5.16.dmg` 已上传（state uploaded，digest 与本地 SHA256 一致），已确认为 Latest。
 - 发布前验证：`cd core && node --test` 447 tests / 447 pass；`npm run check` 126 个文件；`npm run self-check` 35 篇 0 错误 0 警告。
 - 本版不改变默认分类方式（`typeClassifier=model`）；证据模式仍未达 gate，release note 未宣称「分类变准」。
+
+## 2026-11-30 排队通知：前面还有任务时补一条提醒
+
+背景：第一条视频还在转写/总结时打开第二条，第二条会正常入队，但要等第一条结束后才开始处理，期间只有面板事件、没有系统通知，容易以为没识别到。
+
+- [x] `stable` 事件 payload 增加 `queueSize`（含正在处理项）；`processQueue.push` 已有的 `size` 直接透出，不改队列语义
+- [x] `server/notification.js` 新增 `buildQueuedNotification`：副标题「拾影 · 平台 · 已加入队列」，正文「前面还有 N 条，处理完会自动开始 / 会按顺序处理」
+- [x] `server/index.js` 在 `stable` 且 `queueSize > 1` 时发通知；抖音跳过（前台标题是站点口号，等「开始整理」时才有真实标题）
+- [x] 测试：`cd core && node --test` 449 tests / 449 pass / 0 fail；`npm run check` 126 个文件
+- [x] 文档：README 通知表新增「已加入队列」行并说明抖音例外；CLAUDE.md 通知节点说明同步

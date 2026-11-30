@@ -18,6 +18,7 @@ import { DEFAULTS, resolveConfig } from '../core/lib/config.js'
 import { createNotifier } from '../core/lib/notify.js'
 import {
   buildFailedNotification,
+  buildQueuedNotification,
   buildSavedNotification,
   buildStartedNotification,
   buildTranscribingNotification,
@@ -225,6 +226,11 @@ function notifyTranscribing(data = {}) {
   emitNotification(buildTranscribingNotification(data))
 }
 
+/** 队列里前面还有任务时提醒一次：否则用户会以为第二条没被识别到。 */
+function notifyQueued(data = {}) {
+  emitNotification(buildQueuedNotification(data))
+}
+
 function notifyFailed(data = {}) {
   emitNotification(buildFailedNotification(data))
 }
@@ -234,6 +240,8 @@ engine.onEvent((event) => {
   // 抖音的标签页标题是站点口号，真正标题在页面解析后才有：
   // 等 fetchDouyinContent 发出 metadata 事件再通知，避免通知里出现网站副标题。
   if (event.type === 'detected' && event.data?.source !== 'douyin') notifyStarted(event.data)
+  // 抖音前台标题是站点口号，排队通知等不到真实标题，留给真正开始时的「开始整理」通知。
+  if (event.type === 'stable' && event.data?.source !== 'douyin' && Number(event.data?.queueSize) > 1) notifyQueued(event.data)
   if (event.type === 'progress' && event.data?.stage === 'metadata') notifyStarted(event.data)
   if (event.type === 'progress' && event.data?.stage === 'transcribe') notifyTranscribing(event.data)
   if (event.type === 'saved') {
