@@ -784,3 +784,12 @@
 - [x] evidence holdout 审计：8 条 6 通过 / 2 失败（汉字文化圈被判课程、3A 被判科普）；训练集与 holdout 均未达 gate，`typeClassifier` 默认保持 `model`，evidence 仅作为可选实验模式，release note 不写「分类变准」
 
 已知边界：改类型不会重写正文；旧 format 4 笔记不支持改类型，返回 `note-format-unsupported`。evidence 分类器当前未达 gate，默认不启用。
+
+## 2026-11-30 v0.5.16 发布：类型判定 v2 与可改类型
+
+- 功能提交 `f831697`，版本提交 `6e917a4`；`main` 推送 `a00a374..6e917a4`，tag `v0.5.16` 已推送。
+- 安装包：`dist/Seen-v0.5.16.dmg`（89,225,909 bytes），SHA256 `f960d5e5f65145a38c3508123df14be9148bcc6dfdba8c28997b9b46f4e7b793`。
+- 安装：`/Applications/Seen.app` 版本 0.5.16，旧版备份 `~/.seen/install-backups/Seen.app.20261130-124707`；进程 PID 29988 / 服务 30006；`codesign --verify --deep --strict` 通过；`/api/status` ok、polling true、vault ok；`POST /api/note-type` 返回 400（路由存在，空 body 预期）。
+- GitHub Release：<https://github.com/zayn-0101/seen/releases/tag/v0.5.16>，资产 `Seen-v0.5.16.dmg` 已上传（state uploaded，digest 与本地 SHA256 一致），已确认为 Latest。
+- 发布前验证：`cd core && node --test` 447 tests / 447 pass；`npm run check` 126 个文件；`npm run self-check` 35 篇 0 错误 0 警告。
+- 本版不改变默认分类方式（`typeClassifier=model`）；证据模式仍未达 gate，release note 未宣称「分类变准」。
