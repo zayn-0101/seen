@@ -780,7 +780,7 @@
 - [x] 阶段 0 基线：v0.5.15 model 分类器 26 条 ×3 轮，26/26、25/26、25/26；失败分别是北京外卖（interview）与汉字文化圈（other），已写入 `docs/audit/baseline-v0.5.15.json`
 - [x] 标签冻结：26 条拆 18 train / 8 holdout，5 个陷阱单独标记；北京外卖 expected 放宽为 `documentary|interview`
 - [x] evidence 训练集审计：18 条 12 通过 / 6 失败，6 条均为 opinion 被判 science（`explainsMechanism` 过宽）；未达到 17/18 gate，`config.typeClassifier` 默认保持 `model`，evidence 只作为可选实验模式
-- [ ] 用户 10 行类型抽查尚未做；按计划，≥7/10 同意则目标改为「稳定 + 可改」，不承诺减少观点
+- [x] 用户 10 行类型抽查（2026-11-30）：10 篇判定全部认可；结论是观点类偏多属于内容分布，不是分类错误，目标定为「稳定 + 可改」，不再追分类准确率；evidence 模式保持关闭的实验选项
 - [x] evidence holdout 审计：8 条 6 通过 / 2 失败（汉字文化圈被判课程、3A 被判科普）；训练集与 holdout 均未达 gate，`typeClassifier` 默认保持 `model`，evidence 仅作为可选实验模式，release note 不写「分类变准」
 
 已知边界：改类型不会重写正文；旧 format 4 笔记不支持改类型，返回 `note-format-unsupported`。evidence 分类器当前未达 gate，默认不启用。
