@@ -821,3 +821,18 @@
 - [x] `core/test/note-check.test.js`：新增 `v5 metadata-only notes may omit 核心知识点`，确认渲染出的仅元数据笔记通过 `checkNoteShape`
 - [x] 文档：`docs/contracts.md` 的 note-check 契约补充同一规则
 - [x] 验证：`node --test test/note-check.test.js` 19/19；`npm run self-check` 45 篇（当前格式 45 / 旧格式 0）错误 0 警告 0，索引 710 条双链 / 手册 10 篇，状态 45 条无缺失
+
+## 2026-12-01 v0.5.18 发布：自检修正与清理
+
+- 功能提交 `5edcc6a fix: 自检不再误判仅元数据笔记`，样例清理 `382bcef docs: 删除 v5 示例文件`，版本提交 `eee5129 chore: release v0.5.18`；`main` 推送 `cdb7153..eee5129`，tag `v0.5.18` 已推送。
+- 安装包：`dist/Seen-v0.5.18.dmg`（89,293,833 bytes），SHA256 `12cc3a193ef1bfe71c8302e3a512f324e93fa4f8f06695e532ac2e54e2c14263`。
+- 安装：`/Applications/Seen.app` 版本 0.5.18，旧版备份 `~/.seen/install-backups/Seen.app.20261201-232337`；主进程 PID 20171 / 服务 20186；`codesign --verify --deep --strict` 通过；安装包 `core/lib/note-check.js` 已含 `metadata-only` 分支；`/api/status` ok、polling true、vault ok。
+- GitHub Release：<https://github.com/zayn-0101/seen/releases/tag/v0.5.18>，资产 `Seen-v0.5.18.dmg` 已上传（state uploaded，digest 与本地 SHA256 一致），已确认为 Latest。
+- 发布前验证：`cd core && node --test` 450 tests / 450 pass；`npm run check` 126 个文件；`npm run self-check` 48 篇 0 错误 0 警告，索引 740 条双链 / 手册 11 篇。
+- 清理：删除 `docs/examples/note-format-v5-sample.md`、Obsidian 预览 `视频笔记/资料/示例/【预览】手机壳的灰色帝国-1129.md`（空目录一并删除），以及本地旧安装包 `Seen-v0.5.15.dmg`、`Seen-v0.5.16.dmg`、`Seen-v0.5.17.dmg`；构建与安装备份各保留 2 份。
+
+## 2026-12-01 重跑 4 篇偏短笔记
+
+- 用已安装的 0.5.18 通过 `POST /api/resummarize` 按字幕存档依次重跑，4 篇均返回 200：北京外卖、Obsidian+AI、割裂的 30 帧、司机。
+- 重跑后大小：北京外卖 12,118 字节、Obsidian+AI 9,977 字节、割裂的 30 帧 9,994 字节、司机 9,264 字节；回跑前备份在 `~/.seen/backups/rerun-20261201/`。
+- 3A 笔记 `## 05 相关笔记` 与 `[[视频笔记/笔记/游戏产业/GTA 背后的千亿豪赌|GTA 背后的千亿豪赌]]` 仍在；本轮没有重跑 3A，无需再次补回。
