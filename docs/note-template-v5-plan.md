@@ -1,7 +1,6 @@
 # 拾影视频笔记 v5 模板优化方案（完整版）
 
 > 状态：已完成。format 5 于 2026-11-26 迁移正式库（当时 22 篇，原文件与状态备份在 `~/.seen/backups/v5-2026-11-26T16-23-02`），2026-11-27 补充真复习卡并改为独立编号附录。后续版本与发布记录见 `docs/acceptance.md` 和 GitHub Releases。2026-11-30 起类型判定 v2 取代本方案的旧决策树：`lib/classify-type.js` 固定决策表、模板与类型解耦（`templateTraits` 只按真实结构字段渲染）、类型标签单源（不再写 `类型/`）、面板可改类型并锁定；详见 `docs/note-type-classification-plan.md`。callout 配色统一尚未做，当前沿用 Obsidian 默认配色。
-> 样例：docs/examples/note-format-v5-sample.md
 > 可选样式：docs/examples/seen-note.css
 
 ## 一、目标与范围
@@ -315,7 +314,7 @@
 ### Phase 4：质量与兼容
 - [x] note-check v5 解析与校验
 - [x] render/note-check/title/tags/dates 测试（403 项，402 通过 / 1 跳过）
-- [x] 样例 docs/examples/note-format-v5-sample.md
+- [x] 样例验证（样例文件已于 2026-12-01 删除）
 - [x] 真实 B 站笔记端到端（临时 vault，真实抓取 + 模型，5 张复习卡、无假时间、无重复概念、文件名去尾句号）
 - [x] 真实抖音笔记端到端（临时 vault，真实抓取 + 本地转写，真实发布时间、短标题、6 个带时间的关键数字、4 张复习卡）
 - [x] 真实 YouTube 笔记端到端（临时 vault，真实字幕 + 模型；完整转写和仅元数据两种情况都验证）
