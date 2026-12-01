@@ -583,7 +583,7 @@ npm run prune:build -- --keep 3    # 预览清理 menubar/build 构建备份（-
 npm run prune:install -- --keep 2  # 预览清理 ~/.seen/install-backups 安装备份（--apply 才删除）
 ```
 
-`self-check` 只读，不联网、不改笔记；用缓存的弹幕/字幕回放，检查版式区块、区块顺序、标签（学科/主题；旧版含类型/概念）、章节时间轴、双链是否断、状态与笔记是否同步。旧格式笔记（frontmatter 里的 `format` 低于当前版本 5）的结构缺失只算警告，当前格式的问题才算错误，退出码 1 表示有错误。`--runs 5` 可加次数，`--json <路径>` 输出机器可读报告。`audit-transcripts` 同样只读：旧 `字幕/` 路径只报 warning；state 的 transcriptPath 指向别人的存档、路径非法或指向字幕目录外、存档 owner 对不上、同一 owner 多份、同名无主多份、字幕目录读不了（含指向 vault 外部的符号链接）才算 error；它不会自动迁移或删除文件。
+`self-check` 只读，不联网、不改笔记；检查版式区块、区块顺序、标签（学科/主题；旧版含类型/概念）、章节时间轴、双链是否断、状态与笔记是否同步。旧格式笔记（frontmatter 里的 `format` 低于当前版本 5）的结构缺失只算警告，当前格式的问题才算错误，退出码 1 表示有错误。`--json <路径>` 输出机器可读报告；`--llm`（即 `npm run self-check:llm`）再用缓存回放分段与总结，`--runs 5` 可加每例次数。`audit-transcripts` 同样只读：旧 `字幕/` 路径只报 warning；state 的 transcriptPath 指向别人的存档、路径非法或指向字幕目录外、存档 owner 对不上、同一 owner 多份、同名无主多份、字幕目录读不了（含指向 vault 外部的符号链接）才算 error；它不会自动迁移或删除文件。
 
 开发约定见 [CLAUDE.md](CLAUDE.md)。
 

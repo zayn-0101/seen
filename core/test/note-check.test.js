@@ -385,3 +385,21 @@ test('v5 notes parse Chinese properties, seen-meta and concept table', async () 
   assert.deepEqual(note.conceptEntries.map((item) => item.name), ['3A 游戏', '买断制'])
   assert.deepEqual(checkNoteShape(note), [])
 })
+
+test('v5 metadata-only notes may omit 核心知识点', async () => {
+  const { renderVideoNoteV5 } = await import('../lib/render.js')
+  const md = renderVideoNoteV5({
+    title: '仅元数据',
+    subject: '测试学科',
+    summary: '只有简介时的摘要',
+    question: '能从简介回答的问题？',
+    answer: '简短答案',
+    tags: ['测试学科', '元数据'],
+    contentQuality: 'metadata-only',
+    noteRoot: '视频笔记',
+  })
+  const note = parseNoteMarkdown(md)
+  assert.equal(note.contentQuality, 'metadata-only')
+  assert.ok(!note.sectionTitles.includes('核心知识点'))
+  assert.deepEqual(checkNoteShape(note), [])
+})

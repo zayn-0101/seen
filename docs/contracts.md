@@ -719,7 +719,7 @@ export function summarizeFindings(findings): { total, errors, warnings, errorGro
 type Finding = { code: string, level: 'error' | 'warn', message: string }
 ```
 
-严重度：旧格式笔记（`format < NOTE_FORMAT`）的结构缺失与概念漂移降级为 warn；当前格式（format 4 或 format 5）为 error。v5 用中文属性 + seen-meta 解析，H2 的 `01` 前缀会去掉再匹配 SECTION_ORDER_V5，H3 收在 `subsections`；概念表通过即视为带块引用（不再依赖 `^concept-`），callout 折叠视为 `detailsOk`，`flashcards` / `review` 作为控制标签跳过。标签规则（学科首个、无脏值、主题 2–6 字上限 4、概念 2–8 字上限 6 且与「核心概念」同名）对两种格式都生效；旧 `类型/` 标签仍按原枚举兼容校验，新流程不再生成，缺失不报错。当前格式（format 4/5）还会检查 `contentType`（缺失 warn、未知 error）与 `quality`（缺失或不在 1–5 warn），并反查装饰回潮：出现 `cover` 字段或封面图报 `legacy-cover`、出现「## 思维导图」报 `legacy-mindmap`、出现「所属章节：」报 `legacy-chapter-tag`。`checkSummaryShape` 还校验 contentType 枚举、keyPoints 的 `{ text, time }`、quotes ≤3 且每条 ≤80 字、terms ≤8 且名称 2–12 字、resources ≤6。
+严重度：旧格式笔记（`format < NOTE_FORMAT`）的结构缺失与概念漂移降级为 warn；当前格式（format 4 或 format 5）为 error。v5 用中文属性 + seen-meta 解析，H2 的 `01` 前缀会去掉再匹配 SECTION_ORDER_V5，H3 收在 `subsections`；概念表通过即视为带块引用（不再依赖 `^concept-`），callout 折叠视为 `detailsOk`，`flashcards` / `review` 作为控制标签跳过。仅元数据（`contentQuality: metadata-only`）的 v5 笔记按设计没有「核心知识点」，只要求「我的补充」；其余 v5 笔记仍要求「核心知识点」与「我的补充」。标签规则（学科首个、无脏值、主题 2–6 字上限 4、概念 2–8 字上限 6 且与「核心概念」同名）对两种格式都生效；旧 `类型/` 标签仍按原枚举兼容校验，新流程不再生成，缺失不报错。当前格式（format 4/5）还会检查 `contentType`（缺失 warn、未知 error）与 `quality`（缺失或不在 1–5 warn），并反查装饰回潮：出现 `cover` 字段或封面图报 `legacy-cover`、出现「## 思维导图」报 `legacy-mindmap`、出现「所属章节：」报 `legacy-chapter-tag`。`checkSummaryShape` 还校验 contentType 枚举、keyPoints 的 `{ text, time }`、quotes ≤3 且每条 ≤80 字、terms ≤8 且名称 2–12 字、resources ≤6。
 
 ## lib/note-clean.js
 

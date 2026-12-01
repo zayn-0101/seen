@@ -278,7 +278,10 @@ export function checkNoteShape(note) {
   const soft = isCurrent ? 'error' : 'warn'
   const legacyHint = isCurrent ? '' : '（旧格式，仅供参考）'
   const titles = note.sectionTitles
-  const required = isV5 ? ['核心知识点', '我的补充'] : [...REQUIRED_ALWAYS, ...REQUIRED_CURRENT]
+  // 仅元数据笔记按设计不写核心知识点，不能按完整笔记的要求判错。
+  const required = isV5
+    ? (note.contentQuality === 'metadata-only' ? ['我的补充'] : ['核心知识点', '我的补充'])
+    : [...REQUIRED_ALWAYS, ...REQUIRED_CURRENT]
   for (const title of required) {
     if (!titles.includes(title)) findings.push(finding('missing-section', soft, '缺少「## ' + title + '」' + legacyHint))
   }

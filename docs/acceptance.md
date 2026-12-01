@@ -812,3 +812,12 @@
 - GitHub Release：<https://github.com/zayn-0101/seen/releases/tag/v0.5.17>，资产 `Seen-v0.5.17.dmg` 已上传（state uploaded，digest 与本地 SHA256 一致），已确认为 Latest。
 - 发布前验证：`cd core && node --test` 449 tests / 449 pass；`npm run check` 126 个文件；`npm run self-check` 37 篇 0 错误 0 警告。
 - 文档收尾：修正 README 类型判定默认方式、面板不显示置信度、补 `SEEN_TYPE_CLASSIFIER` 与类型筛选；CLAUDE.md 决策表仅 evidence 生效；CLAUDE.local.md 安装路径改为 `/Applications/Seen.app`；core/README.md 补 `setNoteType`；contracts 修正 template 归一说明；v5 计划与类型判定计划状态行收敛到已完成；architecture 补队列通知与 `structureEvidence`。
+
+## 2026-12-01 自检修正：仅元数据笔记不再判缺核心知识点
+
+背景：v0.5.17 后新增的仅元数据视频笔记（`contentQuality: metadata-only`）按设计不写「## 核心知识点」，但 `note-check.js` 对所有 v5 笔记都要求这一节，导致 `npm run self-check` 在 45 篇上报 4 个 `missing-section` 错误。
+
+- [x] `core/lib/note-check.js`：`contentQuality === 'metadata-only'` 的 v5 笔记只要求「我的补充」，不再要求「核心知识点」；完整笔记的必需区块不变
+- [x] `core/test/note-check.test.js`：新增 `v5 metadata-only notes may omit 核心知识点`，确认渲染出的仅元数据笔记通过 `checkNoteShape`
+- [x] 文档：`docs/contracts.md` 的 note-check 契约补充同一规则
+- [x] 验证：`node --test test/note-check.test.js` 19/19；`npm run self-check` 45 篇（当前格式 45 / 旧格式 0）错误 0 警告 0，索引 710 条双链 / 手册 10 篇，状态 45 条无缺失
