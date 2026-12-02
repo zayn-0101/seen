@@ -37,6 +37,13 @@ test('pickAppleScriptTab skips blank windows and prefers video tabs', () => {
   ])
   assert.deepEqual(picked, { title: '视频', url: 'https://www.bilibili.com/video/BV1xx' })
   assert.equal(pickAppleScriptTab([{ title: 'about:blank', url: 'about:blank' }]), null)
+  assert.deepEqual(
+    pickAppleScriptTab([
+      { title: '普通页面', url: 'https://example.com/' },
+      { title: '番剧', url: 'https://www.bilibili.com/bangumi/play/ep737919' },
+    ]),
+    { title: '番剧', url: 'https://www.bilibili.com/bangumi/play/ep737919' },
+  )
 })
 
 test('error classification', () => {

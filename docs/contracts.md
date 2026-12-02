@@ -112,6 +112,8 @@ export interface ForegroundResult {
 export function parseLsappinfoFront(stdout: string): string | null
 export function parseLsappinfoName(stdout: string): string | null
 export function parseAppleScriptTab(stdout: string): { title: string, url: string } | null
+export function parseAppleScriptTabs(stdout: string): Array<{ title: string, url: string }>
+export function pickAppleScriptTab(tabs: Array<{ title: string, url: string }>): { title: string, url: string } | null
 export function classifyForegroundError(error: unknown): 'denied' | 'timeout' | 'unknown'
 export async function observeDarwin(config = {}): Promise<ForegroundResult>
 export async function probeDarwinPermission(): Promise<{ ok: boolean, detail: string }>
@@ -119,6 +121,7 @@ export async function probeDarwinPermission(): Promise<{ ok: boolean, detail: st
 
 支持浏览器（按前台 App 名称）：Google Chrome、Safari、Microsoft Edge、Brave Browser、Chromium、Arc、Firefox。
 - 前 6 个尝试 AppleScript 读取 active tab 的 title + URL；Firefox 直接走 System Events 窗口标题。
+- 当前台窗口的 active tab 是空白页或读不到时，再扫描同一浏览器所有窗口的 active tab，优先视频 URL；仍没有才回退 System Events。
 - AppleScript 失败时用 System Events 读窗口标题。
 - 所有子进程 `timeout: 5000`，失败不抛错，返回 error/permission。
 

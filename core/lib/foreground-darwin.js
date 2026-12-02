@@ -132,7 +132,7 @@ export function pickAppleScriptTab(tabs) {
     if (/^about:blank$/i.test(url)) return false
     return true
   })
-  const video = usable.find((tab) => /(bilibili\.com\/video|youtube\.com\/watch|youtu\.be\/|douyin\.com\/)/i.test(String(tab.url || '')))
+  const video = usable.find((tab) => /(bilibili\.com\/(video|bangumi\/play\/ep)|youtube\.com\/watch|youtu\.be\/|douyin\.com\/)/i.test(String(tab.url || '')))
   return video || usable[0] || null
 }
 

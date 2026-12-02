@@ -138,7 +138,7 @@
 |---|---|
 | config.js | 默认配置、vault 自动检测、文件名清洗 |
 | state.js | 状态读写、去重、失败冷却 |
-| foreground*.js | 跨平台前台窗口读取 |
+| foreground*.js | 跨平台前台窗口读取（空白页时扫描同浏览器其他窗口） |
 | bilibili.js | URL/bvid/番剧 ep 解析与 B 站内容抓取（含多 P 的 page/part） |
 | transcript.js | B 站字幕抓取与缓存、无字幕音频下载 + 本地转写兜底 |
 | analyze.js | LLM 提示词（model / evidence 双模式）、JSON 解析、总结、发布前润色、无章节视频的时间轴切段 |
