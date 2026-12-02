@@ -106,6 +106,36 @@ export function parseAppleScriptTab(stdout) {
   return { title, url }
 }
 
+/** 解析“所有窗口的活动标签”：每行 title\u001furl。 */
+export function parseAppleScriptTabs(stdout) {
+  const text = String(stdout === null || stdout === undefined ? '' : stdout)
+    .replace(/^\uFEFF/, '')
+  if (!text.trim()) return []
+  const tabs = []
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue
+    const index = line.indexOf('\u001f')
+    const title = (index === -1 ? line : line.slice(0, index)).trim()
+    const url = (index === -1 ? '' : line.slice(index + 1)).trim()
+    if (title || url) tabs.push({ title, url })
+  }
+  return tabs
+}
+
+/** 从多窗口结果里选一个可用的视频标签；跳过 about:blank 和空标题。 */
+export function pickAppleScriptTab(tabs) {
+  const list = Array.isArray(tabs) ? tabs : []
+  const usable = list.filter((tab) => {
+    const title = String(tab?.title || '').trim()
+    const url = String(tab?.url || '').trim()
+    if (!title || /^about:blank$/i.test(title)) return false
+    if (/^about:blank$/i.test(url)) return false
+    return true
+  })
+  const video = usable.find((tab) => /(bilibili\.com\/video|youtube\.com\/watch|youtu\.be\/|douyin\.com\/)/i.test(String(tab.url || '')))
+  return video || usable[0] || null
+}
+
 /** 错误分类：denied / timeout / unknown */
 export function classifyForegroundError(error) {
   if (!error) return 'unknown'
@@ -152,6 +182,38 @@ function safariScript() {
     '    set tabUrl to URL of current tab of front window',
     '    return tabTitle & linefeed & tabUrl',
     '  end if',
+    'end tell',
+  ].join('\n')
+}
+
+function chromiumAllWindowsScript(appName) {
+  return [
+    'tell application "' + appName + '"',
+    '  set out to ""',
+    '  repeat with w in windows',
+    '    try',
+    '      set tabTitle to title of active tab of w',
+    '      set tabUrl to URL of active tab of w',
+    '      set out to out & tabTitle & (ASCII character 31) & tabUrl & linefeed',
+    '    end try',
+    '  end repeat',
+    '  return out',
+    'end tell',
+  ].join('\n')
+}
+
+function safariAllWindowsScript() {
+  return [
+    'tell application "Safari"',
+    '  set out to ""',
+    '  repeat with w in windows',
+    '    try',
+    '      set tabTitle to name of current tab of w',
+    '      set tabUrl to URL of current tab of w',
+    '      set out to out & tabTitle & (ASCII character 31) & tabUrl & linefeed',
+    '    end try',
+    '  end repeat',
+    '  return out',
     'end tell',
   ].join('\n')
 }
@@ -248,7 +310,7 @@ export async function observeDarwin(config = {}) {
     const result = await runExec('osascript', ['-e', script])
     if (result.ok) {
       const tab = parseAppleScriptTab(result.stdout)
-      if (tab && tab.title) {
+      if (tab && tab.title && !/^about:blank$/i.test(tab.title) && !/^about:blank$/i.test(tab.url)) {
         return {
           platform: 'darwin',
           app,
@@ -261,6 +323,27 @@ export async function observeDarwin(config = {}) {
     } else {
       lastError = result.error
       permission = classifyForegroundError(result.error)
+    }
+
+    // 前台窗口是空白页，或 AppleScript 读不到 active tab 时，扫描所有窗口的活动标签。
+    // 典型场景：Chrome 有一个空白窗口在最前，视频播放页在另一个窗口；只读 front window 会永远看到 about:blank。
+    const allScript = safariApp ? safariAllWindowsScript() : chromiumAllWindowsScript(chromiumApp)
+    const all = await runExec('osascript', ['-e', allScript])
+    if (all.ok) {
+      const picked = pickAppleScriptTab(parseAppleScriptTabs(all.stdout))
+      if (picked) {
+        return {
+          platform: 'darwin',
+          app,
+          title: picked.title,
+          url: picked.url,
+          source: 'applescript',
+          permission: 'ok',
+        }
+      }
+    } else if (!lastError) {
+      lastError = all.error
+      permission = classifyForegroundError(all.error)
     }
   }
 

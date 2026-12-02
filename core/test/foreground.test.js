@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  parseLsappinfoFront, parseLsappinfoName, parseAppleScriptTab, classifyForegroundError,
+  parseLsappinfoFront, parseLsappinfoName, parseAppleScriptTab, parseAppleScriptTabs,
+  pickAppleScriptTab, classifyForegroundError,
 } from '../lib/foreground-darwin.js'
 import { isBrowserName } from '../lib/foreground.js'
 
@@ -18,6 +19,24 @@ test('AppleScript tab output parser', () => {
   })
   assert.deepEqual(parseAppleScriptTab('only title'), { title: 'only title', url: '' })
   assert.equal(parseAppleScriptTab(''), null)
+})
+
+test('AppleScript multi-window parser', () => {
+  const tabs = parseAppleScriptTabs('视频标题\u001fhttps://www.bilibili.com/video/BV1xx\n\u001fabout:blank\n')
+  assert.deepEqual(tabs, [
+    { title: '视频标题', url: 'https://www.bilibili.com/video/BV1xx' },
+    { title: '', url: 'about:blank' },
+  ])
+})
+
+test('pickAppleScriptTab skips blank windows and prefers video tabs', () => {
+  const picked = pickAppleScriptTab([
+    { title: 'about:blank', url: 'about:blank' },
+    { title: '普通页面', url: 'https://example.com/' },
+    { title: '视频', url: 'https://www.bilibili.com/video/BV1xx' },
+  ])
+  assert.deepEqual(picked, { title: '视频', url: 'https://www.bilibili.com/video/BV1xx' })
+  assert.equal(pickAppleScriptTab([{ title: 'about:blank', url: 'about:blank' }]), null)
 })
 
 test('error classification', () => {
