@@ -836,3 +836,14 @@
 - 用已安装的 0.5.18 通过 `POST /api/resummarize` 按字幕存档依次重跑，4 篇均返回 200：北京外卖、Obsidian+AI、割裂的 30 帧、司机。
 - 重跑后大小：北京外卖 12,118 字节、Obsidian+AI 9,977 字节、割裂的 30 帧 9,994 字节、司机 9,264 字节；回跑前备份在 `~/.seen/backups/rerun-20261201/`。
 - 3A 笔记 `## 05 相关笔记` 与 `[[视频笔记/笔记/游戏产业/GTA 背后的千亿豪赌|GTA 背后的千亿豪赌]]` 仍在；本轮没有重跑 3A，无需再次补回。
+
+## 2026-12-02 v0.5.19 发布：前台空白页多窗口兜底
+
+- 修复提交 `639844c fix: 前台空白页时扫描浏览器其他窗口`，补充提交 `0b4be7d fix: 前台多窗口优先识别番剧并补齐说明`，版本提交 `e342d09 chore: release v0.5.19`；`main` 推送 `e59e437..e342d09`，tag `v0.5.19` 已推送。
+- 行为：前台窗口是 `about:blank` 或读不到 active tab 时，AppleScript 扫描同一浏览器所有窗口的 active tab，优先选 B 站普通/番剧、YouTube、抖音视频页；仍没有才回退 System Events。新增 `parseAppleScriptTabs`、`pickAppleScriptTab` 与测试。
+- 文档：README 自动检测段、CLAUDE.md 前台窗口规则、docs/contracts.md 的 foreground 契约与说明、docs/architecture.md 模块表、core/README.md 同步。
+- 安装包：`dist/Seen-v0.5.19.dmg`（89,270,973 bytes），SHA256 `fca5f8bdfff28a5d7580dcad4c61db53d066087b6e85069921e2b1209c470e79`。
+- 安装：`/Applications/Seen.app` 版本 0.5.19，旧版备份 `~/.seen/install-backups/Seen.app.20261202-132652`；主进程 PID 57366 / 服务 57384；`codesign --verify --deep --strict` 通过；安装包 `core/lib/foreground-darwin.js` 已含多窗口函数；`/api/status` 的 `status.ok`、`status.polling`、`status.vault.ok` 均为 true。
+- GitHub Release：<https://github.com/zayn-0101/seen/releases/tag/v0.5.19>，资产 `Seen-v0.5.19.dmg` 已上传（state uploaded，digest 与本地 SHA256 一致），已确认为 Latest。
+- 发布前验证：`cd core && node --test` 452 tests / 452 pass；`npm run check` 126 个文件；`npm run self-check` 49 篇 0 错误 0 警告。
+- 备注：安装前约 13:24 开始的一条「这编剧的逻辑思维是不是有什么毛病？」识别事件因重启中断，重启后 state 无 pending/failures，未生成笔记；没有自动补跑，避免误处理用户未确认的视频。
