@@ -120,6 +120,7 @@ node server/index.js            # 独立服务，默认 http://127.0.0.1:4780
 - macOS 前台窗口读取依赖 AppleScript，需要「系统设置 → 隐私与安全性 → 自动化」授权；macOS 27 已移除独立的「辅助功能」分类，诊断要按实际调用能力判断，不能查 UI elements enabled 标志。
 - 前台窗口读到空白页（about:blank）时，macOS 会再扫描同一浏览器所有窗口的活动标签，优先视频 URL；Chrome 可能保留用户看不见的空白窗口，不能只信 front window。
 - B 站优先从 `/x/player/wbi/v2` 取 UP 主/AI 字幕（AI 字幕 URL 必须含当前 aid+cid；`/x/player/v2` 在部分登录态会返回最近观看视频的 URL，不能直接采信）；取不到再用 yt-dlp 下载字幕，带 Cookie 失败会自动无 Cookie 重试；仍没有则用 yt-dlp 下载 bestaudio、ffmpeg 转 16kHz 单声道 wav、本地 Whisper 转写，失败仍出仅元数据笔记。每一步失败写进 transcript detail/attempts，日志不再静默。多 P 视频的去重键是 `bvid:<BV>:p<n>`（P1 仍是 `bvid:<BV>`），字幕缓存按 `<bvid>__<cid>.json`，P2 起的笔记标题带「- Pn 分P名」，状态里记录 page/cid，避免分P互相覆盖。
+- YouTube Shorts（`youtube.com/shorts/<id>`）不处理：前台识别直接跳过，手动粘贴返回 `youtube-shorts`；历史重刷和存档重整仍允许维护已有笔记。`youtu.be` 和 `watch?v=` 无法仅凭 URL 区分 Shorts，这类链接仍按普通视频处理。
 - 抖音精选依赖无头 Chrome（解析 SSR `RENDER_DATA`，带 UA/中文 locale/反自动化参数，首次失败等 800ms 重试一次，验证页与作品不存在分别给明确提示）、ffmpeg、whisper-cli 和本地模型；不保存抖音 Cookie；只取评论/弹幕总数，不抓正文。只处理 `/jingxuan` 精选页；普通 `/video/<id>` 在自动检测与手动粘贴时都拒绝，历史重刷（refresh）例外。
 - YouTube 走本机 yt-dlp：`-J` 取元数据；字幕按「人工优先自动」且先原声语言（`parseYoutubeJson` 的 `language`，自动字幕先找 `<lang>-orig`），再按中英日韩兜底；都没有则下载音频本地转写（下载音频必须加 `--extractor-args "youtube:player_client=tv,web_embedded"`，默认 client 常 403）；不读取浏览器 Cookie，不用 YouTube Data API。
 - YouTube 自动字幕接口限制严格（实测多为 429），实际常落到本地转写；结果缓存 `~/.seen/cache/youtube/<id>.json`（`youtubeCacheDays`，默认 30 天，缓存带 version 2，缺 `timedTranscript` 的旧缓存会重建并沿用旧转写）。抖音缓存同样 30 天（`douyinCacheDays`）。

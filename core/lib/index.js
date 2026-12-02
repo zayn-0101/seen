@@ -25,7 +25,7 @@ import { classify, segmentTranscript, summarize, resolveModel } from './analyze.
 import { getBilibiliCookieHeader } from './session.js'
 import { fetchTranscript } from './transcript.js'
 import { findYtDlp } from './ytdlp.js'
-import { videoIdentity, detectSource, extractDouyinId, extractYoutubeId, isDouyinJingxuanUrl, sourceLabel } from './source.js'
+import { videoIdentity, detectSource, extractDouyinId, extractYoutubeId, isDouyinJingxuanUrl, isYoutubeShortsUrl, sourceLabel } from './source.js'
 import { fetchDouyinContent, findChrome, findFfmpeg } from './douyin.js'
 import { findWhisperCli, findWhisperModel } from './whisper.js'
 import { fetchYoutubeContent, probeYoutube, youtubeWatchUrl } from './youtube.js'
@@ -540,6 +540,10 @@ export function apply(ctx, rawConfig = {}) {
       }
       if (source === 'douyin' && !refresh && !isDouyinJingxuanUrl(input?.url || '')) {
         return { ok: false, code: 'douyin-not-jingxuan', message: '只处理抖音精选视频：请从精选页复制带 modal_id 的链接；普通 /video/ 视频不处理' }
+      }
+      // 识别阶段排除 YouTube Shorts；历史重刷和存档重整仍允许维护已有笔记。
+      if (source === 'youtube' && isYoutubeShortsUrl(input?.url || '') && !refresh && !archiveOnly) {
+        return { ok: false, code: 'youtube-shorts', message: '不处理 YouTube Shorts 短视频：请打开普通视频页面' }
       }
       if (!refresh && !input?.force && isSeen(state, key)) {
         return { ok: true, skipped: true, message: '已处理过该视频，保持静默' }
@@ -1128,6 +1132,10 @@ export function apply(ctx, rawConfig = {}) {
     if (!source) return
     if (source === 'douyin' && !isDouyinJingxuanUrl(rawUrl)) {
       logger.logOnce('douyin-skip|' + rawUrl, 'foreground.skip source=douyin reason=not-jingxuan app=' + JSON.stringify(fg.app) + ' url=' + JSON.stringify(rawUrl))
+      return
+    }
+    if (source === 'youtube' && isYoutubeShortsUrl(rawUrl)) {
+      logger.logOnce('youtube-shorts|' + rawUrl, 'foreground.skip source=youtube reason=shorts app=' + JSON.stringify(fg.app) + ' url=' + JSON.stringify(rawUrl))
       return
     }
     const bangumiEpId = source === 'bilibili' ? extractBangumiEpId(rawUrl) : ''

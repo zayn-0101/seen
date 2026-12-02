@@ -551,7 +551,7 @@ const server = createServer(async (req, res) => {
       const status = result.ok ? 200
         : result.code === 'queue-full' ? 429
         : ['duplicate-video', 'note-identity-mismatch'].includes(result.code) ? 409
-        : (result.code === 'douyin-not-jingxuan' || result.code === 'unsupported-source') ? 400
+        : (result.code === 'douyin-not-jingxuan' || result.code === 'unsupported-source' || result.code === 'youtube-shorts') ? 400
         : 500
       return json(res, status, { ...data, result, ...(result.ok ? {} : { error: result.message }) })
     }

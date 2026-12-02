@@ -7,7 +7,7 @@ import {
   pickYoutubeSubtitle,
   youtubeWatchUrl,
 } from '../lib/youtube.js'
-import { detectSource, extractYoutubeId, isYoutubeUrl, sourceLabel } from '../lib/source.js'
+import { detectSource, extractYoutubeId, isYoutubeShortsUrl, isYoutubeUrl, sourceLabel } from '../lib/source.js'
 import { buildTimeLink, renderVideoNote } from '../lib/render.js'
 
 const META_JSON = JSON.stringify({
@@ -49,6 +49,13 @@ test('detectSource recognises YouTube without breaking other platforms', () => {
   assert.equal(detectSource({ url: 'https://example.com/' }), null)
   assert.equal(isYoutubeUrl('https://m.youtube.com/watch?v=aircAruvnKk'), true)
   assert.equal(isYoutubeUrl('https://notyoutube.com/watch?v=aircAruvnKk'), false)
+  assert.equal(isYoutubeShortsUrl('https://www.youtube.com/shorts/abc123XYZ_-'), true)
+  assert.equal(isYoutubeShortsUrl('https://m.youtube.com/shorts/abc123XYZ_-?feature=share'), true)
+  assert.equal(isYoutubeShortsUrl('youtube.com/shorts/abc123XYZ_-'), true)
+  assert.equal(isYoutubeShortsUrl('https://youtu.be/abc123XYZ_-'), false)
+  assert.equal(isYoutubeShortsUrl('https://www.youtube.com/watch?v=abc123XYZ_-'), false)
+  assert.equal(isYoutubeShortsUrl('https://notyoutube.com/shorts/abc123XYZ_-'), false)
+  assert.equal(isYoutubeShortsUrl(''), false)
   assert.equal(sourceLabel('youtube'), 'YouTube')
   assert.equal(youtubeWatchUrl('aircAruvnKk'), 'https://www.youtube.com/watch?v=aircAruvnKk')
 })

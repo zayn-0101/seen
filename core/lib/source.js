@@ -77,6 +77,25 @@ export function isYoutubeUrl(value) {
     || hasHost(value, 'youtube-nocookie.com')
 }
 
+/** 是否为 YouTube Shorts 页面（/shorts/<11 位 ID>）。仅用于排除自动识别和手动粘贴。 */
+export function isYoutubeShortsUrl(value) {
+  const text = String(value ?? '').trim()
+  if (!text) return false
+  let url
+  try {
+    url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : 'https://' + text)
+  } catch {
+    return false
+  }
+  const host = url.hostname.toLowerCase()
+  const isYoutubeHost = host === 'youtube.com'
+    || host.endsWith('.youtube.com')
+    || host === 'youtube-nocookie.com'
+    || host.endsWith('.youtube-nocookie.com')
+  if (!isYoutubeHost) return false
+  return /^\/shorts\/[A-Za-z0-9_-]{11}(?:\/|$)/.test(url.pathname)
+}
+
 /** 从 YouTube 链接或裸视频 ID 中提取 11 位 ID；识别不到返回空字符串。 */
 export function extractYoutubeId(value) {
   const text = String(value ?? '')

@@ -346,5 +346,8 @@ test('批量链接接口返回每条失败原因，兼容原有单条扫描', as
   assert.equal(data.result.failed, 2)
   assert.deepEqual(data.result.failures.map(item => item.code), ['unsupported-source', 'unsupported-source'])
   assert.equal((await post(fixture.base, '/api/scan', { url: '示例' })).status, 400)
+  const shorts = await post(fixture.base, '/api/scan', { url: 'https://www.youtube.com/shorts/abc123XYZ_-' })
+  assert.equal(shorts.status, 400)
+  assert.equal((await shorts.json()).result.code, 'youtube-shorts')
   assert.equal((await post(fixture.base, '/api/scan', { urls: [] })).status, 400)
 })

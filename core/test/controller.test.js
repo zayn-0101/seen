@@ -50,6 +50,26 @@ test('standalone controller exposes start/stop/interval/scan', async () => {
   }
 })
 
+test('YouTube Shorts 链接在识别阶段被拒绝，不进入抓取', async () => {
+  const vault = mkdtempSync(join(tmpdir(), 'seen-controller-'))
+  const state = mkdtempSync(join(tmpdir(), 'seen-controller-state-'))
+  try {
+    const api = apply(fakeCtx(new Map()), {
+      vaultPath: vault, stateDir: state, autoStart: false, exposeController: true,
+      provider: 'fake', model: 'fake-model', enableMnemon: false,
+      fetchContent: false, fetchTranscript: false,
+    })
+    await api.ready
+    const result = await api.scan({ title: 'YouTube Shorts 测试', url: 'https://www.youtube.com/shorts/abc123XYZ_-' })
+    assert.equal(result.ok, false)
+    assert.equal(result.code, 'youtube-shorts')
+    assert.match(result.message, /Shorts/)
+  } finally {
+    rmSync(vault, { recursive: true, force: true })
+    rmSync(state, { recursive: true, force: true })
+  }
+})
+
 test('另一个实例持有锁时进入只读状态并说明原因', async () => {
   const vault = mkdtempSync(join(tmpdir(), 'seen-controller-'))
   const state = mkdtempSync(join(tmpdir(), 'seen-controller-state-'))

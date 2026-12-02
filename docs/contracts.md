@@ -761,6 +761,7 @@ export async function rememberVideo({ config, title, subject, summary, keyPoints
   取内容顺序：人工字幕 → 自动字幕 → 音频 + whisper.cpp → 仅元数据；结果缓存 `~/.seen/cache/youtube/<id>.json`（`youtubeCacheDays`，默认 30 天，缓存带 version 2；缺 `timedTranscript` 的旧缓存会重建，元数据/字幕刷新失败时可沿用旧转写）。
   字幕语言：先原声语言（`parseYoutubeJson` 返回的 `language`，自动字幕先找 `<lang>-orig`），再按中英日韩兜底；人工字幕始终优先于自动字幕。
   纯函数（可离线单测）：`parseYoutubeJson(raw)`、`pickYoutubeSubtitle(meta)`、`buildYoutubeChapters(chapters)`、`buildYoutubeContent({meta,id,url,transcript,transcriptSource})`、`youtubeWatchUrl(id)`。`buildYoutubeChapters` 会丢弃空标题、`<Untitled Chapter N>` 和 `Untitled` 占位。
+- `isYoutubeShortsUrl(value)` 只认 YouTube 域名下的 `/shorts/<11 位 ID>`；`observeOnce` 对它直接 skip，`processTitle` 在非 refresh/archiveOnly 时返回 `{ ok:false, code:'youtube-shorts' }`，`POST /api/scan` 返回 400。
 - YouTube 依赖：yt-dlp（元数据与字幕）、ffmpeg + whisper-cli + 模型（仅无字幕时）。
 
 ## lib/ytdlp.js
