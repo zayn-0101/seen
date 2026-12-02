@@ -852,7 +852,7 @@
 
 - 功能提交 98f55f3 feat: 排除 YouTube Shorts 识别，文档提交 b579146 docs: 补充 YouTube Shorts 自动检测说明，版本提交 6bd3b3a chore: release v0.5.20；main 推送 6d02c37..6bd3b3a，tag v0.5.20 已推送。
 - 行为：前台识别到 youtube.com/shorts/<id> 直接 skip；手动粘贴返回 400，code youtube-shorts；历史重刷和存档重整仍允许维护已有笔记；watch?v= 与 youtu.be 无法仅凭 URL 区分 Shorts，仍按普通视频处理。
-- 清理：用户手动删除的「喬丹同樣的動作放到普通人身上，為什麼完全做不到？」残留已清掉。备份在 ~/.seen/backups/delete-note-20261202-185415；state 删除 1 条视频记录、1 个 seen 键和空的体育学科桶；重建索引、概念页、主题页、手册与总览；删除已无笔记的 体育 手册和空目录。清理后 self-check 49 篇 0 错误 0 警告。
+- 清理：用户手动删除的「喬丹同樣的動作放到普通人身上，為什麼完全做不到？」残留已清掉。按用户要求不保留删除备份；state 删除 1 条视频记录、1 个 seen 键和空的体育学科桶；重建索引、概念页、主题页、手册与总览；删除已无笔记的 体育 手册和空目录。清理后 self-check 49 篇 0 错误 0 警告。
 - 安装包：dist/Seen-v0.5.20.dmg（89,999,217 bytes），SHA256 0642529f5220a7666c06d271c287e7d7896d39e4b8d36b9632ae53abfae4ff73。
 - 安装：/Applications/Seen.app 版本 0.5.20，旧版备份 ~/.seen/install-backups/Seen.app.20261202-185546；主进程 PID 49756 / 服务 49776；codesign --verify --deep --strict 通过；安装后实际 POST /api/scan 传 Shorts 链接返回 HTTP 400，code youtube-shorts。
 - GitHub Release：<https://github.com/zayn-0101/seen/releases/tag/v0.5.20>，资产 Seen-v0.5.20.dmg 已上传（state uploaded，digest 与本地 SHA256 一致），已确认为 Latest。
