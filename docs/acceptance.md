@@ -867,3 +867,12 @@
 - GitHub Release：<https://github.com/zayn-0101/seen/releases/tag/v0.5.21>，资产 `Seen-v0.5.21.dmg` 已上传（state uploaded，digest 与本地 SHA256 一致），已确认为 Latest。
 - 发布前验证：`cd core && node --test` 453 tests / 453 pass；`npm run check` 126 个文件；`npm run self-check` 51 篇（当前格式 51 / 旧格式 0）错误 0 警告 0，索引 791 条双链 / 手册 11 篇。
 - 清理：删除 `build/release` 与旧安装包 `dist/Seen-v0.5.20.dmg`；构建备份保留最新 2 份（删除 4 份，约 935.2 MB），安装备份保留最新 2 份（删除 3 份，约 701.4 MB）。
+
+## 2026-12-04 v0.5.22 发布：轮询按钮改用品牌主色与中性暂停态
+
+- 样式提交 `bedfc05 style: 轮询按钮改用品牌主色与中性暂停态`，版本提交 `732646f chore: release v0.5.22`；`main` 推送 `67af8f4..732646f`，tag `v0.5.22` 已推送。
+- 行为：网页端与菜单栏面板统一为——轮询中品牌锈红实心按钮、白字、白色实心点；已暂停中性浅灰底、灰字、空心点；只读灰色禁用。去掉原来的绿色/琥珀色方案，绿色只保留给成功/状态提示。不改变轮询、队列或笔记生成逻辑。
+- 安装包：`dist/Seen-v0.5.22.dmg`（89,228,366 bytes），SHA256 `d1c322ab0706b0506cf3efd57074377d8aaad5f6ae48bdc0ac4627b9c3bdb97e`。
+- 安装：`/Applications/Seen.app` 版本 0.5.22，旧版备份 `~/.seen/install-backups/Seen.app.20261204-144708`；主进程 PID 69878 / 服务 69898；`codesign --verify --deep --strict` 通过；`/api/status` 的 `status.ok`、`status.polling`、`status.vault.ok` 均为 true，history 51；安装包 `web/style.css` 已含 `aria-pressed="true"` 规则，实测轮询中按钮 `rgb(200, 75, 28)` 实心、白字。
+- GitHub Release：<https://github.com/zayn-0101/seen/releases/tag/v0.5.22>，资产 `Seen-v0.5.22.dmg` 已上传（state uploaded，digest 与本地 SHA256 一致），已确认为 Latest。
+- 发布前验证：`cd core && node --test` 453 tests / 453 pass；`npm run check` 126 个文件；`npm run self-check` 51 篇（当前格式 51 / 旧格式 0）错误 0 警告 0，索引 791 条双链 / 手册 11 篇。
