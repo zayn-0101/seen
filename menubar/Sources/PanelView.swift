@@ -37,7 +37,7 @@ struct PanelView: View {
                 primaryButton("启动服务", icon: "power") { model.startService() }
                     .padding(.top, 15)
             } else {
-                primaryButton(pollingLabel, icon: model.status?.polling == true ? "pause.fill" : "play.fill") {
+                primaryButton(pollingLabel, icon: model.status?.polling == true ? "pause.fill" : "play.fill", fill: pollingFill) {
                     model.togglePolling()
                 }
                 .padding(.top, 15)
@@ -100,6 +100,14 @@ struct PanelView: View {
         if model.busy { return "处理中…" }
         if model.status?.readOnly == true { return "只读" }
         return model.status?.polling == true ? "轮询中" : "已暂停"
+    }
+
+    private var pollingFill: Color {
+        if model.status?.readOnly == true { return secondary }
+        if model.status?.polling == true {
+            return isDark ? Color(red: 0.20, green: 0.45, blue: 0.28) : green
+        }
+        return isDark ? Color(red: 0.48, green: 0.30, blue: 0.08) : amber
     }
 
     private func statusCard(_ status: ServiceStatus) -> some View {
@@ -231,7 +239,7 @@ struct PanelView: View {
 
     private var divider: some View { Rectangle().fill(rule).frame(height: 1) }
 
-    private func primaryButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+    private func primaryButton(_ title: String, icon: String, action: @escaping () -> Void, fill: Color? = nil) -> some View {
         let disabled = model.busy || model.status?.readOnly == true
         return Button(action: action) {
             HStack(spacing: 7) {
@@ -240,7 +248,7 @@ struct PanelView: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 10)
-            .background(accent, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .background(fill ?? accent, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             .opacity(disabled ? 0.55 : 1)
         }
         .buttonStyle(.plain)
