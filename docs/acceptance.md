@@ -857,3 +857,13 @@
 - 安装：/Applications/Seen.app 版本 0.5.20，旧版备份 ~/.seen/install-backups/Seen.app.20261202-185546；主进程 PID 49756 / 服务 49776；codesign --verify --deep --strict 通过；安装后实际 POST /api/scan 传 Shorts 链接返回 HTTP 400，code youtube-shorts。
 - GitHub Release：<https://github.com/zayn-0101/seen/releases/tag/v0.5.20>，资产 Seen-v0.5.20.dmg 已上传（state uploaded，digest 与本地 SHA256 一致），已确认为 Latest。
 - 发布前验证：cd core && node --test 453 tests / 453 pass；npm run check 126 个文件；npm run self-check 49 篇 0 错误 0 警告。
+
+## 2026-12-04 v0.5.21 发布：轮询按钮状态配色
+
+- 样式提交 `3bae1ac style: 区分轮询中与已暂停按钮配色`（网页端）、`8ded557 style: 菜单栏轮询按钮按状态配色`（菜单栏面板），版本提交 `022e23d chore: release v0.5.21`；`main` 推送 `096b124..022e23d`，tag `v0.5.21` 已推送。
+- 行为：网页工作台轮询中为浅绿底、绿边框、绿字、实心圆点，已暂停为灰底、灰边框、灰字、空心圆点；菜单栏弹窗轮询中为深绿主按钮，已暂停为琥珀色，只读保持灰色禁用。不改变轮询、队列或笔记生成逻辑。
+- 安装包：`dist/Seen-v0.5.21.dmg`（89,246,251 bytes），SHA256 `0e8b49af85c65374e46a01c3f62a76b4631f76ee4e3cd83beba25f9f0ea03fea`。
+- 安装：`/Applications/Seen.app` 版本 0.5.21，旧版备份 `~/.seen/install-backups/Seen.app.20261204-135030`；主进程 PID 51366；`codesign --verify --deep --strict` 通过；`/api/status` ok、polling true、vault ok、history 51；安装包 `web/style.css` 已含 `aria-pressed="true"` 状态规则。
+- GitHub Release：<https://github.com/zayn-0101/seen/releases/tag/v0.5.21>，资产 `Seen-v0.5.21.dmg` 已上传（state uploaded，digest 与本地 SHA256 一致），已确认为 Latest。
+- 发布前验证：`cd core && node --test` 453 tests / 453 pass；`npm run check` 126 个文件；`npm run self-check` 51 篇（当前格式 51 / 旧格式 0）错误 0 警告 0，索引 791 条双链 / 手册 11 篇。
+- 清理：删除 `build/release` 与旧安装包 `dist/Seen-v0.5.20.dmg`；构建备份保留最新 2 份（删除 4 份，约 935.2 MB），安装备份保留最新 2 份（删除 3 份，约 701.4 MB）。
