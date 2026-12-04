@@ -120,10 +120,15 @@ a { color: inherit; }
 .pill.ok { color: var(--success); background: var(--success-soft); border-color: transparent; }
 .pill.warn { color: var(--amber); background: var(--amber-soft); border-color: transparent; }
 .pill.bad { color: var(--red); background: var(--red-soft); border-color: transparent; }
-.toggle { min-height: 34px; color: var(--ink); font-weight: 600; transition: border-color .18s ease, background .18s ease; }
+.toggle { min-height: 34px; color: var(--ink); font-weight: 600; transition: color .18s ease, border-color .18s ease, background .18s ease; }
 .toggle:hover { border-color: var(--line-strong); }
 .toggle:disabled { opacity: .55; cursor: not-allowed; }
+.toggle[aria-pressed="true"] { color: var(--success); background: var(--success-soft); border-color: var(--success); }
+.toggle[aria-pressed="true"]:hover { color: var(--success); background: var(--success-soft); border-color: var(--success); }
+.toggle[aria-pressed="false"] { color: var(--muted); background: var(--surface-soft); border-color: var(--line-strong); }
+.toggle[aria-pressed="false"]:hover { color: var(--ink); background: var(--surface); border-color: var(--faint); }
 .toggle-dot { width: 7px; height: 7px; border-radius: 50%; background: #8b988d; }
+.toggle[aria-pressed="false"] .toggle-dot { background: transparent; box-shadow: inset 0 0 0 1.5px var(--faint); }
 .toggle[aria-pressed="true"] .toggle-dot { background: #5a9b65; box-shadow: 0 0 0 3px rgba(90,155,101,.14); }
 
 .app { max-width: 1440px; margin: 0 auto; padding: 44px clamp(24px, 4.2vw, 64px) 30px; }
