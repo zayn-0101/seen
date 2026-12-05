@@ -876,3 +876,4 @@
 - 安装：`/Applications/Seen.app` 版本 0.5.22，旧版备份 `~/.seen/install-backups/Seen.app.20261204-144708`；主进程 PID 69878 / 服务 69898；`codesign --verify --deep --strict` 通过；`/api/status` 的 `status.ok`、`status.polling`、`status.vault.ok` 均为 true，history 51；安装包 `web/style.css` 已含 `aria-pressed="true"` 规则，实测轮询中按钮 `rgb(200, 75, 28)` 实心、白字。
 - GitHub Release：<https://github.com/zayn-0101/seen/releases/tag/v0.5.22>，资产 `Seen-v0.5.22.dmg` 已上传（state uploaded，digest 与本地 SHA256 一致），已确认为 Latest。
 - 发布前验证：`cd core && node --test` 453 tests / 453 pass；`npm run check` 126 个文件；`npm run self-check` 51 篇（当前格式 51 / 旧格式 0）错误 0 警告 0，索引 791 条双链 / 手册 11 篇。
+- 清理：删除 `build/release` 与旧安装包 `dist/Seen-v0.5.21.dmg`；构建备份保留最新 2 份（删除 2 份，约 234.8 MB），安装备份保留最新 2 份（删除 1 份，约 233.8 MB）。
