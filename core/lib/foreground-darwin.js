@@ -92,6 +92,14 @@ export function parseLsappinfoName(stdout) {
   return null
 }
 
+/** 解析 lsappinfo info 输出中的进程 PID，例如 "pid = 99601 token=..." */
+export function parseLsappinfoPid(stdout) {
+  const match = String(stdout || '').match(/\bpid\s*=\s*(\d+)/)
+  if (!match) return null
+  const pid = Number(match[1])
+  return Number.isInteger(pid) && pid > 0 ? pid : null
+}
+
 /** 解析 AppleScript 返回的 "标题\nURL" */
 export function parseAppleScriptTab(stdout) {
   const text = String(stdout === null || stdout === undefined ? '' : stdout)
@@ -222,12 +230,23 @@ function escapeAppleScriptString(text) {
   return String(text || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"')
 }
 
-function systemEventsScript(appName) {
+function systemEventsScript(appName, pid) {
+  const id = Number(pid)
+  const target = Number.isInteger(id) && id > 0
+    ? 'tell (first application process whose unix id is ' + id + ')'
+    : 'tell process "' + escapeAppleScriptString(appName) + '"'
   return [
     'tell application "System Events"',
-    '  tell process "' + escapeAppleScriptString(appName) + '"',
+    '  ' + target,
     '    if (count of windows) > 0 then',
-    '      return name of front window',
+    '      set w to front window',
+    '      set t to name of w',
+    '      set u to ""',
+    '      try',
+    '        set rawUrl to value of attribute "AXDocument" of w',
+    '        if rawUrl is not missing value then set u to rawUrl as text',
+    '      end try',
+    '      return t & (ASCII character 31) & u',
     '    end if',
     '  end tell',
     'end tell',
@@ -250,7 +269,8 @@ async function readFrontApp() {
       continue
     }
     const app = parseLsappinfoName(info.stdout)
-    if (app) return { app, asn, error: null }
+    const pid = parseLsappinfoPid(info.stdout)
+    if (app) return { app, asn, pid, error: null }
   }
 
   // 回退：System Events 取 frontmost 进程名
@@ -260,11 +280,11 @@ async function readFrontApp() {
   ])
   if (fallback.ok) {
     const app = String(fallback.stdout || '').trim()
-    if (app) return { app, asn: null, error: null }
+    if (app) return { app, asn: null, pid: null, error: null }
   } else {
     lastError = fallback.error
   }
-  return { app: '', asn: null, error: lastError || new Error('无法读取前台应用') }
+  return { app: '', asn: null, pid: null, error: lastError || new Error('无法读取前台应用') }
 }
 
 function matchesCustomBrowser(app, config) {
@@ -349,15 +369,15 @@ export async function observeDarwin(config = {}) {
 
   // 2) System Events 读窗口标题（Firefox / 自定义浏览器 / AppleScript 失败回退）
   if (supported) {
-    const result = await runExec('osascript', ['-e', systemEventsScript(app)])
+    const result = await runExec('osascript', ['-e', systemEventsScript(app, front.pid)])
     if (result.ok) {
-      const title = String(result.stdout || '').trim()
-      if (title) {
+      const picked = pickAppleScriptTab(parseAppleScriptTabs(result.stdout))
+      if (picked) {
         return {
           platform: 'darwin',
           app,
-          title,
-          url: '',
+          title: picked.title,
+          url: picked.url,
           source: 'system-events',
           permission: 'ok',
         }
@@ -419,9 +439,28 @@ export async function probeDarwinPermission() {
     const target = host ? '「' + host + '」' : '运行本服务的程序（菜单栏应用 Seen，或你启动服务的终端）'
     return {
       ok: false,
-      detail: '需要「自动化」权限：请在「系统设置 → 隐私与安全性 → 自动化」中允许' + target + '控制 System Events 与浏览器（' + kind + '）',
+      detail: '需要「辅助功能 / 自动化」权限：请在「系统设置 → 隐私与安全性 → 辅助功能」或「自动化」中允许' + target + '控制 System Events 与浏览器（' + kind + '）',
     }
   }
   const appName = String(front.stdout || '').trim()
+
+  // 仅能读前台应用名还不够：窗口标题 / AXDocument 需要辅助功能权限。
+  const windows = await runExec('osascript', [
+    '-e',
+    'tell application "System Events" to get count of windows of (first application process whose frontmost is true)',
+  ])
+  if (!windows.ok) {
+    const kind = classifyForegroundError(windows.error)
+    // -1728（前台 App 没有可读窗口）不等于权限不足；只有明确的 denied/timeout 才报错。
+    if (kind === 'denied' || kind === 'timeout') {
+      const host = hostAppName()
+      const target = host ? '「' + host + '」' : '运行本服务的程序（菜单栏应用 Seen，或你启动服务的终端）'
+      return {
+        ok: false,
+        detail: '需要「辅助功能」权限：请在「系统设置 → 隐私与安全性 → 辅助功能」中允许' + target + '读取窗口（' + kind + '）',
+      }
+    }
+  }
+
   return { ok: true, detail: '前台检测可用' + (appName ? '（当前前台：' + appName + '）' : '') }
 }

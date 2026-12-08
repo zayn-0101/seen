@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  parseLsappinfoFront, parseLsappinfoName, parseAppleScriptTab, parseAppleScriptTabs,
+  parseLsappinfoFront, parseLsappinfoName, parseLsappinfoPid, parseAppleScriptTab, parseAppleScriptTabs,
   pickAppleScriptTab, classifyForegroundError,
 } from '../lib/foreground-darwin.js'
 import { isBrowserName } from '../lib/foreground.js'
@@ -11,6 +11,9 @@ test('lsappinfo parsers', () => {
   assert.equal(parseLsappinfoName('"Google Chrome" ASN:0x0-0x156156:'), 'Google Chrome')
   assert.equal(parseLsappinfoName('"LSDisplayName"="Safari"'), 'Safari')
   assert.equal(parseLsappinfoName(''), null)
+  assert.equal(parseLsappinfoPid('pid = 99601 token=[sess=100020]'), 99601)
+  assert.equal(parseLsappinfoPid('pid = 0'), null)
+  assert.equal(parseLsappinfoPid('no pid here'), null)
 })
 
 test('AppleScript tab output parser', () => {

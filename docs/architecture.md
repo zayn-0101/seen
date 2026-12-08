@@ -7,8 +7,8 @@
   → observeForeground()
       → lsappinfo 取前台 App
       → 支持浏览器：osascript 读取 active tab {title, url}
-      → 失败：System Events 窗口标题
-      → 再失败：返回错误（诊断会提示缺少「自动化」权限）
+      → AppleScript 失败或 0 个窗口：System Events 按前台 PID 读窗口标题与 AXDocument URL
+      → 再失败：返回错误（诊断会提示缺少「辅助功能 / 自动化」权限）
   → cleanTitle + extractBvid / extractBangumiEpId / extractDouyinId / extractYoutubeId
   → B 站番剧 ep：resolveBangumiEpisode(ep) 换成 bvid（成功缓存 10 分钟）
   → 去重（state.seen：bvid 优先，其次 <source>:<videoId>）
@@ -138,7 +138,7 @@
 |---|---|
 | config.js | 默认配置、vault 自动检测、文件名清洗 |
 | state.js | 状态读写、去重、失败冷却 |
-| foreground*.js | 跨平台前台窗口读取（空白页时扫描同浏览器其他窗口） |
+| foreground*.js | 跨平台前台窗口读取（空白页时扫描同浏览器其他窗口；多 Chrome 实例按前台 PID 回退 System Events） |
 | bilibili.js | URL/bvid/番剧 ep 解析与 B 站内容抓取（含多 P 的 page/part） |
 | transcript.js | B 站字幕抓取与缓存、无字幕音频下载 + 本地转写兜底 |
 | analyze.js | LLM 提示词（model / evidence 双模式）、JSON 解析、总结、发布前润色、无章节视频的时间轴切段 |
