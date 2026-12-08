@@ -17,6 +17,8 @@ export const DEFAULTS: {
   maxTokens: 4096,
   titleMinLen: 4,
   fetchContent: true,
+  fetchTranscript: true,
+  transcriptProofread: true,
   enableMnemon: false,
   mnemonBin: null,
   mnemonStore: 'default',
@@ -296,6 +298,57 @@ export interface SummaryResult {
 - evidence 模式额外要求 `structureEvidence` 8 项，每项 `{ present, evidence }`；只有 present=true 且 evidence 非空才算命中，最终类型由代码决策表决定，模型 contentType 只作参考。
 - `vocabulary` 是已有高频主题词（`buildTagVocabulary(state)` 的前 40 个）；非空时提示词追加词表，要求「能准确概括就复用同一写法，不相关不要硬套」。
 - JSON 解析失败重试一次，再失败返回 null/fallback。
+
+## lib/proofread.js
+
+```js
+export const PROOFREAD_SOURCES: string[]  // ai-subtitle / whisper / auto-subtitle
+export const PROOFREAD_KINDS: string[]    // person / place / work / org / event / term / number
+export function shouldProofread(source: string): boolean
+export function splitProofreadChunks(text: string, { maxChars = 2500, overlap = 200, maxChunks = 12 } = {}): string[]
+export function buildProofreadPrompt({ title, source, text, index, total } = {}): string
+export function parseProofreadJson(text: string): { corrections: any[] } | null
+export function normalizeCorrections(raw: any, { transcript = '' } = {}): { corrections: Correction[], rejected: Rejection[] }
+export function applyCorrections(text: string, corrections: Correction[], { minConfidence = 'high' } = {}): { text: string, applied: Correction[], skipped: Correction[] }
+export function mergeCorrections(lists: Correction[][]): Correction[]
+export async function proofreadTranscript(ctx, config, { title, transcript, timedTranscript, source, cacheDir } = {}): Promise<{
+  transcript: string,
+  timedTranscript: string,
+  corrections: Correction[],
+  stats: { source, cached, chunks, corrections, applied, skipped, errors: string[] },
+}>
+```
+
+- 只处理自动识别来源（`ai-subtitle` / `whisper` / `auto-subtitle`）；人工字幕与存档重整理按 `transcriptOrigin` 判断。
+- 只允许改人名、地名、作品/机构名、历史事件、术语和数字；`before` 必须逐字命中当前字幕，长度 2~80、长度差 ≤12、不含换行。
+- 默认只应用 `high` 置信度；`medium` 保留在 `corrections` 里供审计，不写回正文。
+- 长字幕按 2500 字切块、200 字重叠、最多 12 块，默认 3 块并发；每块单独请求，失败块保留原文、其他块照常应用，只记 `stats.errors`，不阻塞总结。
+- 只有全部块都成功（没有空输出、网络错误或解析失败）才写缓存；失败时下次会重试，避免一次失败永久锁死该视频。
+- 缓存文件带 `version: 2`，分块参数或版本变化时旧缓存不再复用。
+- 校对结果缓存在 `<stateDir>/proofread/<sha256>.json`，键包含标题、来源、纯文本和带时间轴文本；缓存命中不再调用模型。
+- 原始字幕存档不写校对结果；校对只作用于进入总结的副本。
+
+## lib/grounding.js
+
+```js
+export function normalizeGroundingText(value: string): string
+export function buildGroundingSource({ title, desc, transcript, timedTranscript } = {}): string
+export function isGrounded(value: string, source: string): boolean
+export function isGroundedEntity(value: string, source: string, support = ''): boolean
+export function groundSummary(summary: SummaryResult, { title, desc, transcript, timedTranscript } = {}): {
+  summary: SummaryResult,
+  dropped: { concepts: any[], terms: any[], resources: any[], quotes: any[], numbers: any[] },
+  grounded: boolean,
+  sourceLength: number,
+}
+export function countDropped(dropped: object): number
+```
+
+- 用标题、简介、校对后的纯文本和去时间戳的带时间轴文本拼成接地源；NFKC、小写、去标点/符号/空白后做子串匹配。
+- 只过滤可核验实体：`concepts`（name 或任一 alias 命中；alias 只保留命中的）、`terms.name`、`resources.name`、`quotes.text`、`numbers.value`。
+- 概念和术语用 `isGroundedEntity` 做较宽松的实体判断：精确命中、英文/数字、英文素材直接放行；两字中文要求两个字在 4 字窗口内按顺序出现；三字以上只要任一汉字出现；术语定义或概念解释里出现 4 字以上原文片段也可放行（保护「双链」这类缩写）。alias 仍要求精确命中。
+- 不改写 `summary` / `question` / `answer` / `keyPoints` / `reviewCards` / `template`；没有字幕的仅元数据笔记不执行。
+- 源文本归一后不足 10 字时原样返回，`grounded: false`，避免把短标题误当完整依据。
 
 ## lib/classify-type.js
 

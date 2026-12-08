@@ -29,6 +29,7 @@ export const DEFAULTS = Object.freeze({
   maxSubjects: 12,
   fetchContent: true,
   fetchTranscript: true,
+  transcriptProofread: true,
   ytDlpBin: null,
   useBrowserCookies: true,
   cookieBrowser: 'chrome',
@@ -55,7 +56,7 @@ export const DEFAULTS = Object.freeze({
 const NOTE_LAYOUTS = ['flat', 'structured']
 const TYPE_CLASSIFIERS = ['model', 'evidence']
 const POSITIVE_NUMBER_KEYS = ['pollIntervalMs', 'stablePolls', 'maxTokens', 'titleMinLen', 'maxSubjects', 'commentLimit', 'transcriptCacheDays', 'douyinCacheDays', 'youtubeCacheDays']
-const BOOLEAN_KEYS = ['enabled', 'autoStart', 'exposeController', 'fetchContent', 'fetchTranscript', 'useBrowserCookies', 'useTranscriptCache', 'enableMnemon', 'openInObsidian', 'editorPass']
+const BOOLEAN_KEYS = ['enabled', 'autoStart', 'exposeController', 'fetchContent', 'fetchTranscript', 'transcriptProofread', 'useBrowserCookies', 'useTranscriptCache', 'enableMnemon', 'openInObsidian', 'editorPass']
 const NULLABLE_NON_EMPTY_STRING_KEYS = ['provider', 'model', 'mnemonBin', 'ytDlpBin', 'chromePath', 'ffmpegBin', 'whisperBin', 'whisperModel']
 
 function isPlainObject(value) {

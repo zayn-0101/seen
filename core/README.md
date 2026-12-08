@@ -35,7 +35,9 @@ onEvent(fn) / isReadOnly() / isStarted()
 | `lib/index.js` | 编排：轮询、去重、分类、总结、写入 |
 | `lib/source.js` `douyin.js` `bilibili.js` `youtube.js` | 平台识别与内容抓取 |
 | `lib/transcript.js` | 字幕获取、SRT 解析、时间轴 |
+| `lib/proofread.js` | 自动字幕专名校对：分块、置信度、缓存、失败回退原文 |
 | `lib/analyze.js` | 提示词与 LLM 输出解析 |
+| `lib/grounding.js` | 概念/术语/资源/原话/数字的字幕接地检查 |
 | `lib/render.js` | Markdown 渲染（笔记、手册、总览） |
 | `lib/note-content.js` | 内容类型、类型模板字段、术语与质量分标准化 |
 | `lib/review-schedule.js` | 间隔复习调度与到期队列 |

@@ -25,7 +25,9 @@
       → transcript.fetchTranscript()：播放器字幕（校验 AI 字幕 URL 的 aid+cid）→ yt-dlp SRT → 下载音频 + 本地 Whisper 转写
       → classify()：LLM JSON → {isCourse, subject, title, keywords}
       → 非课程：markSeen，静默
+      → proofreadTranscript()：只对 AI 字幕/Whisper/自动字幕，按块校对专名与术语；缓存到 stateDir/proofread，失败块保留原文；原始字幕存档仍写原文
       → summarize()：LLM JSON → {summary, question, answer, keyPoints, reviewCards, concepts, numbers, template, quotes, terms, resources, contentType, typeConfidence, typeReason, contentTypeSource, structureEvidence, tags, discussion, mnemonSummary}
+      → groundSummary()：概念/术语/资源/原话/关键数字必须能在标题、简介或校对后字幕中找到依据，否则丢弃并记录 dropped
       → renderVideoNoteV5()（旧 renderVideoNote 仅保留给 format 4）
       → writeVideoNote()（原子写；冲突处理）
       → updateSubjectManual()（只更新 AUTO 区）

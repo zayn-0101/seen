@@ -359,7 +359,7 @@ type: "video"
     })
     await writeTranscriptNote({
       vaultPath: vault, noteRoot: '视频笔记', noteName: '人工字幕视频',
-      content: renderTranscriptNote({ title: '人工字幕视频', notePath: note.relPath, transcript: '这是 UP 主提供的字幕存档，用于验证重整理不会因为来源变成 archive 而丢掉人工字幕的评分。' }),
+      content: renderTranscriptNote({ title: '人工字幕视频', notePath: note.relPath, transcript: '这是 UP 主提供的字幕存档，涉及概念0、概念1、概念2、概念3，用于验证重整理不会因为来源变成 archive 而丢掉人工字幕的评分。' }),
     })
     writeFileSync(join(state, 'state.json'), JSON.stringify({ subjects: { 学科甲: { videos: [{
       title: '人工字幕视频', source: 'bilibili', bvid: 'BV1Archive01', url: 'https://www.bilibili.com/video/BV1Archive01', notePath: note.relPath,

@@ -30,6 +30,8 @@ import { fetchDouyinContent, findChrome, findFfmpeg } from './douyin.js'
 import { findWhisperCli, findWhisperModel } from './whisper.js'
 import { fetchYoutubeContent, probeYoutube, youtubeWatchUrl } from './youtube.js'
 import { renderVideoNoteV5 } from './render.js'
+import { proofreadTranscript, shouldProofread } from './proofread.js'
+import { groundSummary, countDropped } from './grounding.js'
 import { cleanDisplayTitle, pickOriginalTitle } from './text.js'
 import { findRelatedVideos } from './concept.js'
 import { buildTagVocabulary, mergeNoteTags, mergeTags, mergeTagInVideos, rememberTags } from './tags.js'
@@ -744,6 +746,32 @@ export function apply(ctx, rawConfig = {}) {
       }
       // 重整理时内容来源标为 archive，但评分与来源说明仍使用原始字幕来源。
       const noteTranscriptOrigin = String(input?.transcriptOrigin || transcriptSource || '').trim()
+      // 存档字幕保留自动识别的原文；校对只作用于进入总结的副本。
+      const originalTranscript = transcript
+      const originalTimedTranscript = timedTranscript
+      let proofreadStats = null
+      if (transcript && config.transcriptProofread !== false && shouldProofread(noteTranscriptOrigin)) {
+        try {
+          const proofread = await proofreadTranscript(ctx, config, {
+            title: content?.title || title,
+            transcript,
+            timedTranscript,
+            source: noteTranscriptOrigin,
+            cacheDir: config.stateDir,
+          })
+          transcript = proofread.transcript
+          timedTranscript = proofread.timedTranscript
+          proofreadStats = proofread.stats
+          if (proofread.stats.applied > 0) {
+            logger.log('proofread.applied=' + proofread.stats.applied + ' cached=' + proofread.stats.cached + ' corrections=' + proofread.stats.corrections)
+          }
+          if (proofread.stats.errors.length > 0) {
+            logger.log('proofread.errors=' + proofread.stats.errors.join(' | '))
+          }
+        } catch (error) {
+          logger.log('proofread.failed msg=' + (error?.message || error))
+        }
+      }
       if (content) {
         content.transcript = transcript
         content.transcriptSource = transcriptSource
@@ -758,13 +786,28 @@ export function apply(ctx, rawConfig = {}) {
       const finalTitle = cleanDisplayTitle(originalTitle)
       displayTitle = finalTitle
       emit('summarizing', { title: finalTitle, subject, transcriptLength: transcript.length })
-      const summary = await summarize(ctx, config, {
+      let summary = await summarize(ctx, config, {
         title: finalTitle, subject, keywords, content: contentForSummary, transcript, transcriptSource,
         // 历史主题词表：让同一主题在不同视频里沿用同一种写法，避免标签漂移
         vocabulary: buildTagVocabulary(state),
         lockedContentType,
       })
       const contentQuality = transcript ? 'full' : 'metadata-only'
+      let groundingDropped = null
+      if (contentQuality === 'full') {
+        const grounded = groundSummary(summary, {
+          title: finalTitle,
+          desc: content?.desc || '',
+          transcript,
+          timedTranscript,
+        })
+        summary = grounded.summary
+        groundingDropped = grounded.dropped
+        const droppedCount = countDropped(groundingDropped)
+        if (droppedCount > 0) {
+          logger.log('grounding.dropped=' + droppedCount + ' ' + JSON.stringify(groundingDropped))
+        }
+      }
       // 元数据版没有字幕支撑，概念与数字容易被模型编出来，不写进笔记与状态
       const noteConcepts = contentQuality === 'full' ? summary.concepts : []
       const noteNumbers = contentQuality === 'full' ? summary.numbers : []
@@ -914,8 +957,8 @@ export function apply(ctx, rawConfig = {}) {
             videoId: content?.videoId || inputVideoId || '',
             author: content?.owner || content?.author || '',
             createdAt,
-            transcript,
-            timedTranscript,
+            transcript: originalTranscript,
+            timedTranscript: originalTimedTranscript,
             notePath: writeResult.relPath,
           })
           const saved = await writeTranscriptNote({ vaultPath, noteRoot: config.noteRoot, noteName, content: archive })
@@ -969,6 +1012,8 @@ export function apply(ctx, rawConfig = {}) {
         quality: noteQuality,
         review: noteReview,
         createdAt,
+        ...(proofreadStats ? { proofread: proofreadStats } : {}),
+        ...(groundingDropped && countDropped(groundingDropped) > 0 ? { grounding: { dropped: groundingDropped } } : {}),
       }
       const videos = state.subjects[subject].videos
       const existed = videos.findIndex(matchesVideo)
@@ -1236,6 +1281,7 @@ export function apply(ctx, rawConfig = {}) {
       provider: config.provider,
       model: config.model,
       fetchTranscript: config.fetchTranscript,
+      transcriptProofread: Boolean(config.transcriptProofread),
       useBrowserCookies: config.useBrowserCookies,
       commentLimit: config.commentLimit,
       editorPass: Boolean(config.editorPass),

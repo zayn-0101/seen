@@ -11,6 +11,7 @@ test('resolveConfig merges defaults and validates', () => {
   const config = resolveConfig({ vaultPath: join(tmpdir(), 'seen-test-vault') })
   assert.equal(config.pollIntervalMs, 15000)
   assert.equal(config.stablePolls, 2)
+  assert.equal(config.transcriptProofread, true)
   assert.equal(config.noteRoot, '视频笔记')
   assert.ok(config.stateDir.endsWith(join('.seen', 'state')))
   assert.equal(config.vaultPath, join(tmpdir(), 'seen-test-vault'))

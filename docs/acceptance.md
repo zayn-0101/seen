@@ -902,3 +902,15 @@
 - 自动识别实测：Chrome 播放 B 站 `BV1ezkhzKECA`，`poll.log` 记录 `foreground.browser ... source=bilibili id=BV1ezkhzKECA`，生成 `视频笔记/笔记/语言文化/我去了趟琉球，怎么到处都是汉字啊？？.md`，`videos=52`。
 - GitHub Release：<https://github.com/zayn-0101/seen/releases/tag/v0.5.24>，资产 `Seen-v0.5.24.dmg` 已上传（state uploaded，digest `sha256:bdf6ca7586bb562016c4e3cb227006c9809040dcd7ed585e3eafd79d91be3a13`，size 89,314,108，与本地一致），已确认为 Latest。
 - 权限状态：安装后不需要再给 node 单独授权；只要 Seen.app 在「辅助功能」里被允许，快照即可工作。若从源码直接跑 `node server/index.js`，权限仍会算在终端/Node 上。
+
+## 2026-12-08 自动字幕校对与笔记接地（未发版）
+
+- 背景：B 站 AI 字幕、YouTube 自动字幕和 Whisper 转写存在同音错字；用户明确要求系统性解决，不在笔记正文加提示。
+- 新增 `core/lib/proofread.js`：只对自动字幕来源做专名校对，只改人名/地名/作品/机构/历史事件/术语/数字；`before` 必须逐字命中、长度 2~80、长度差 ≤12、不含换行；默认只应用 high，medium 留审计；长字幕按 2500 字切块、200 字重叠、最多 12 块、默认 3 块并发；失败块保留原文、其他块照常应用；缓存 `<stateDir>/proofread/<sha256>.json`（版本 2）；原始字幕存档仍写自动识别原文。
+- 新增 `core/lib/grounding.js`：总结后过滤 concepts/terms/resources/quotes/numbers 中无法在标题、简介或校对后字幕找到依据的实体；概念和术语用较宽松的实体判断（两字词 4 字窗口、三字以上部分汉字、定义中 4 字以上原文片段可放行），alias 仍要求精确命中；dropped 写日志与 state 的 `video.grounding`。
+- 接入：`core/lib/config.js` 新增 `transcriptProofread: true` 与 `BOOLEAN_KEYS`；`core/lib/index.js` 在字幕进入总结前调用 `proofreadTranscript`，总结后调用 `groundSummary`；`getSafeConfig` 暴露开关；`videoRecord` 记录 `proofread` 与 `grounding`。
+- 真实校对：琉球 7,698 字字幕按 2500 字块/并发 3 运行约 414 秒，27 条 corrections（17 high 应用、10 medium 跳过），包括 `与那国岛`、`方言札`、`石敢当`、`珊瑚`、`守礼之邦`、`二战`、`悬而未决`；此前 7000 字块仅 3 条，已确认召回明显下降并改为 2500 字块。
+- 旧笔记只读审计：54 篇中 48 篇有字幕存档，6 篇无；严格 exact/fuzzy 会误杀 73 terms / 76 concepts（英文播客中文译名、缩写等）；采用实体规则后剩 5 terms / 1 concept，包括已知样本「泡盛」（字幕出现 0 次）。未自动修改任何旧笔记。
+- 验证：`cd core && node --test` **471 tests / 471 pass / 0 fail**；`npm run check` **130 个文件**；`npm run self-check` **54 篇（当前格式 54 / 旧格式 0）错误 0 警告 0**，索引 847 条双链 / 手册 11 篇；`git diff --check` 通过。
+- 校对缓存只在整个字幕全部块成功时写入；空输出或网络失败不写缓存，下次会重试，避免一次失败永久锁死该视频。
+- 已知限制：medium 修正（如 `古代日本朝 安南→古代日本朝鲜 安南`）默认不应用；带时间轴字幕的修正若跨行可能命不中；接地规则仍可能丢弃少数合法但未在字幕中逐字出现的短词。改动尚未 commit、未发版，`package.json` 仍为 0.5.24。
