@@ -877,3 +877,15 @@
 - GitHub Release：<https://github.com/zayn-0101/seen/releases/tag/v0.5.22>，资产 `Seen-v0.5.22.dmg` 已上传（state uploaded，digest 与本地 SHA256 一致），已确认为 Latest。
 - 发布前验证：`cd core && node --test` 453 tests / 453 pass；`npm run check` 126 个文件；`npm run self-check` 51 篇（当前格式 51 / 旧格式 0）错误 0 警告 0，索引 791 条双链 / 手册 11 篇。
 - 清理：删除 `build/release` 与旧安装包 `dist/Seen-v0.5.21.dmg`；构建备份保留最新 2 份（删除 2 份，约 234.8 MB），安装备份保留最新 2 份（删除 1 份，约 233.8 MB）。
+
+## 2026-12-08 v0.5.23 发布：前台检测按 PID 回退 System Events
+
+- 修复提交 `7b220bf fix: 前台检测按 PID 回退 System Events 读取 AXDocument`，版本提交 `9662274 chore: release v0.5.23`；`main` 推送 `b3299ad..9662274`，tag `v0.5.23` 已推送。
+- 背景：B 站自动识别失效。根因是两项叠加：macOS「辅助功能」权限被拒（`-25211`），以及本机同时存在正常 Chrome 与 ego-lite Chrome 两个实例；AppleScript 绑定到没有窗口的实例，返回 0 个窗口。旧诊断只测前台 App 名，误报「前台可用」。
+- 行为：`foreground-darwin.js` 从 `lsappinfo info` 解析前台 PID；AppleScript 返回 0 个窗口时，用 System Events 按 PID 定位窗口，读取标题和 `AXDocument` URL；诊断实际读取窗口，缺少辅助功能权限时明确报错；`-1728`（无可读窗口）不误判为权限不足。新增 `parseLsappinfoPid` 与测试。
+- 文档：README 自动检测与权限排障、CLAUDE.md、docs/architecture.md、docs/contracts.md、core/README.md 同步。
+- 发布前验证：`cd core && node --test` 453 tests / 453 pass；`npm run check` 126 个文件；`npm run self-check` 51 篇（当前格式 51 / 旧格式 0）错误 0 警告 0，索引 791 条双链 / 手册 11 篇；`git diff --check` 通过。
+- 安装包：`dist/Seen-v0.5.23.dmg`（89,247,100 bytes），SHA256 `ad13af26526b2e11fead8a761073a2a1d5989fb6d7cbf44ccdf59613ba57c386`。
+- 安装：`/Applications/Seen.app` 版本 0.5.23，旧版备份 `~/.seen/install-backups/Seen.app.20261208-101117`；主进程 PID 25712 / 服务 25741；`codesign --verify --deep --strict` 通过；`/api/status` 的 `status.ok`、`status.polling`、`status.vault.ok` 均为 true，history 51。
+- GitHub Release：<https://github.com/zayn-0101/seen/releases/tag/v0.5.23>，资产 `Seen-v0.5.23.dmg` 已上传（state uploaded，digest 与本地 SHA256 一致），已确认为 Latest。
+- 权限状态：安装后 `POST /api/check` 的 `foreground` 仍为 `denied`（`osascript` 不允许辅助访问 -25211），需要在「系统设置 → 隐私与安全性 → 辅助功能」允许 Seen 读取窗口；授权后复测自动识别。修复代码已包含在安装包中，但在授权前未完成端到端验证。
