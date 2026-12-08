@@ -903,7 +903,7 @@
 - GitHub Release：<https://github.com/zayn-0101/seen/releases/tag/v0.5.24>，资产 `Seen-v0.5.24.dmg` 已上传（state uploaded，digest `sha256:bdf6ca7586bb562016c4e3cb227006c9809040dcd7ed585e3eafd79d91be3a13`，size 89,314,108，与本地一致），已确认为 Latest。
 - 权限状态：安装后不需要再给 node 单独授权；只要 Seen.app 在「辅助功能」里被允许，快照即可工作。若从源码直接跑 `node server/index.js`，权限仍会算在终端/Node 上。
 
-## 2026-12-08 自动字幕校对与笔记接地（未发版）
+## 2026-12-08 v0.5.25 发布：自动字幕校对与笔记接地
 
 - 背景：B 站 AI 字幕、YouTube 自动字幕和 Whisper 转写存在同音错字；用户明确要求系统性解决，不在笔记正文加提示。
 - 新增 `core/lib/proofread.js`：只对自动字幕来源做专名校对，只改人名/地名/作品/机构/历史事件/术语/数字；`before` 必须逐字命中、长度 2~80、长度差 ≤12、不含换行；默认只应用 high，medium 留审计；长字幕按 2500 字切块、200 字重叠、最多 12 块、默认 3 块并发；失败块保留原文、其他块照常应用；缓存 `<stateDir>/proofread/<sha256>.json`（版本 2）；原始字幕存档仍写自动识别原文。
@@ -913,4 +913,8 @@
 - 旧笔记只读审计：54 篇中 48 篇有字幕存档，6 篇无；严格 exact/fuzzy 会误杀 73 terms / 76 concepts（英文播客中文译名、缩写等）；采用实体规则后剩 5 terms / 1 concept，包括已知样本「泡盛」（字幕出现 0 次）。未自动修改任何旧笔记。
 - 验证：`cd core && node --test` **471 tests / 471 pass / 0 fail**；`npm run check` **130 个文件**；`npm run self-check` **54 篇（当前格式 54 / 旧格式 0）错误 0 警告 0**，索引 847 条双链 / 手册 11 篇；`git diff --check` 通过。
 - 校对缓存只在整个字幕全部块成功时写入；空输出或网络失败不写缓存，下次会重试，避免一次失败永久锁死该视频。
-- 已知限制：medium 修正（如 `古代日本朝 安南→古代日本朝鲜 安南`）默认不应用；带时间轴字幕的修正若跨行可能命不中；接地规则仍可能丢弃少数合法但未在字幕中逐字出现的短词。改动尚未 commit、未发版，`package.json` 仍为 0.5.24。
+- 发布提交 `13a4453 feat: 自动字幕校对与笔记接地`，版本提交 `05a1101 chore: release v0.5.25`；`main` 推送 `53f2853..05a1101`，tag `v0.5.25` 已推送。
+- 安装包：`dist/Seen-v0.5.25.dmg`（89,305,900 bytes），SHA256 `e51397b2d711333043b25e42627ad01469343808b22ed8780c58161c5dd6c892`；`codesign --verify --deep --strict` 通过。
+- 安装：`/Applications/Seen.app` 版本 0.5.25，旧版备份 `~/.seen/install-backups/Seen.app.20261208-134728`；重启后主进程 PID 35429 / 服务 35441；`POST /api/check` 13 项全 ok，foreground 为「前台检测可用（原生 AX，当前前台：微信）」；快照来源 `ax-snapshot`。
+- GitHub Release：<https://github.com/zayn-0101/seen/releases/tag/v0.5.25>，资产 `Seen-v0.5.25.dmg` 已上传（state uploaded，digest `sha256:e51397b2d711333043b25e42627ad01469343808b22ed8780c58161c5dd6c892`，size 89,305,900，与本地一致），已确认为 Latest。
+- 已知限制：medium 修正（如 `古代日本朝 安南→古代日本朝鲜 安南`）默认不应用；带时间轴字幕的修正若跨行可能命不中；接地规则仍可能丢弃少数合法但未在字幕中逐字出现的短词。
