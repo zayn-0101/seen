@@ -101,7 +101,7 @@ export interface ForegroundResult {
   app: string
   title: string
   url: string
-  source: 'applescript' | 'system-events' | 'powershell' | 'none' | 'unsupported'
+  source: 'ax-snapshot' | 'ax' | 'applescript' | 'system-events' | 'powershell' | 'none' | 'unsupported'
   error?: string
   permission?: 'ok' | 'denied' | 'timeout' | 'unknown'
 }
@@ -116,15 +116,22 @@ export function parseAppleScriptTab(stdout: string): { title: string, url: strin
 export function parseAppleScriptTabs(stdout: string): Array<{ title: string, url: string }>
 export function pickAppleScriptTab(tabs: Array<{ title: string, url: string }>): { title: string, url: string } | null
 export function classifyForegroundError(error: unknown): 'denied' | 'timeout' | 'unknown'
+export function appBinaryFromExecPath(execPath: string): string | null
+export function resolveAppleScriptHelper(env?: object, execPath?: string): string | null
+export function parseAppleScriptHelperOutput(stdout: string): object | null
+export function parseAXHelperOutput(stdout: string): object | null
+export function foregroundSnapshotPath(stateDir?: string): string
+export async function readForegroundSnapshot(stateDir?: string, now?: number): Promise<object | null>
 export async function observeDarwin(config = {}): Promise<ForegroundResult>
 export async function probeDarwinPermission(): Promise<{ ok: boolean, detail: string }>
 ```
 
 支持浏览器（按前台 App 名称）：Google Chrome、Safari、Microsoft Edge、Brave Browser、Chromium、Arc、Firefox。
-- 前 6 个尝试 AppleScript 读取 active tab 的 title + URL；Firefox 直接走 System Events 窗口标题。
+- 菜单栏应用每秒把原生 AX 读取结果写到 `~/.seen/state/foreground.json`（含 `ok/trusted/app/pid/title/url/updatedAt`）。`observeDarwin` 优先读该快照，5 秒内且 `ok:true` 时直接返回 `source:'ax-snapshot'`；这样 TCC 归属 Seen 主程序，而不是内嵌 node。
+- 快照不可用时回退原生 AX（`Seen --ax-front`，`source:'ax'`），再回退 AppleScript（安装包内由 `Seen --applescript` 执行，开发模式用 `osascript`）。
 - 当前台窗口的 active tab 是空白页或读不到时，再扫描同一浏览器所有窗口的 active tab，优先视频 URL；仍没有才回退 System Events。
 - AppleScript 失败或返回 0 个窗口时，用 System Events 按前台进程 PID 定位窗口，读窗口标题与 `AXDocument` URL（避免多个 Chrome 实例时读错实例）。
-- 所有子进程 `timeout: 5000`，失败不抛错，返回 error/permission。
+- 所有子进程 `timeout: 5000`（AppleScript helper 8000），失败不抛错，返回 error/permission。
 
 ### lib/foreground-win32.js
 保留原有的 PowerShell 前台检测逻辑，导出：

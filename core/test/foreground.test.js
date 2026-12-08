@@ -2,9 +2,13 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   parseLsappinfoFront, parseLsappinfoName, parseLsappinfoPid, parseAppleScriptTab, parseAppleScriptTabs,
-  pickAppleScriptTab, classifyForegroundError,
+  pickAppleScriptTab, classifyForegroundError, parseAppleScriptHelperOutput, appBinaryFromExecPath,
+  resolveAppleScriptHelper, parseAXHelperOutput, foregroundSnapshotPath, readForegroundSnapshot, observeDarwin,
 } from '../lib/foreground-darwin.js'
 import { isBrowserName } from '../lib/foreground.js'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 test('lsappinfo parsers', () => {
   assert.equal(parseLsappinfoFront('ASN:0x0-0x156156: (in front)'), 'ASN:0x0-0x156156:')
@@ -49,6 +53,39 @@ test('pickAppleScriptTab skips blank windows and prefers video tabs', () => {
   )
 })
 
+test('AppleScript helper output parser', () => {
+  assert.deepEqual(parseAppleScriptHelperOutput('{"ok":true,"result":"Google Chrome"}'), {
+    ok: true, result: 'Google Chrome',
+  })
+  assert.deepEqual(parseAppleScriptHelperOutput('{"ok":false,"error":"not authorized","number":-25211}'), {
+    ok: false, error: 'not authorized', number: -25211,
+  })
+  assert.equal(parseAppleScriptHelperOutput('not json'), null)
+  assert.equal(parseAppleScriptHelperOutput(''), null)
+})
+
+test('AX helper output parser', () => {
+  assert.deepEqual(
+    parseAXHelperOutput('{"ok":true,"trusted":true,"app":"Google Chrome","pid":99601,"title":"视频","url":"https://www.bilibili.com/video/BV1xx"}'),
+    { ok: true, trusted: true, app: 'Google Chrome', pid: 99601, title: '视频', url: 'https://www.bilibili.com/video/BV1xx' },
+  )
+  assert.deepEqual(parseAXHelperOutput('{"ok":false,"trusted":false,"error":"denied","code":-25211}'), {
+    ok: false, trusted: false, error: 'denied', code: -25211,
+  })
+  assert.equal(parseAXHelperOutput('not json'), null)
+  assert.equal(parseAXHelperOutput(''), null)
+})
+
+test('Seen app binary path from embedded Node', () => {
+  assert.equal(
+    appBinaryFromExecPath('/Applications/Seen.app/Contents/Resources/runtime/node-arm64'),
+    '/Applications/Seen.app/Contents/MacOS/Seen',
+  )
+  assert.equal(appBinaryFromExecPath('/usr/local/bin/node'), null)
+  assert.equal(resolveAppleScriptHelper({ SEEN_APP_BINARY: '/bin/sh' }, '/usr/local/bin/node'), '/bin/sh')
+  assert.equal(resolveAppleScriptHelper({ SEEN_APP_BINARY: '/nonexistent/Seen' }, '/usr/local/bin/node'), null)
+})
+
 test('error classification', () => {
   assert.equal(classifyForegroundError(new Error('AppleEvent timed out (-1712)')), 'timeout')
   assert.equal(classifyForegroundError(new Error('not authorized to send Apple events')), 'denied')
@@ -60,4 +97,43 @@ test('browser name matching', () => {
   assert.equal(isBrowserName('Safari'), true)
   assert.equal(isBrowserName('Finder'), false)
   assert.equal(isBrowserName('Chrome', { browserNames: ['Chrome'] }), true)
+})
+
+test('foreground snapshot path and freshness', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'seen-fg-snapshot-'))
+  try {
+    assert.equal(foregroundSnapshotPath(dir), join(dir, 'foreground.json'))
+    assert.equal(await readForegroundSnapshot(dir), null)
+
+    const now = 1_800_000_000_000
+    const snapshot = {
+      ok: true, trusted: true, app: 'Google Chrome', pid: 99601,
+      title: '视频', url: 'https://www.bilibili.com/video/BV1xx', updatedAt: now - 1000,
+    }
+    await writeFile(foregroundSnapshotPath(dir), JSON.stringify(snapshot))
+    assert.deepEqual(await readForegroundSnapshot(dir, now), snapshot)
+    assert.equal(await readForegroundSnapshot(dir, now + 6000), null)
+
+    await writeFile(foregroundSnapshotPath(dir), JSON.stringify({ ...snapshot, ok: false }))
+    assert.equal(await readForegroundSnapshot(dir, now), null)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('observeDarwin prefers a fresh menu bar snapshot', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'seen-fg-observe-'))
+  try {
+    await writeFile(foregroundSnapshotPath(dir), JSON.stringify({
+      ok: true, trusted: true, app: 'Google Chrome', pid: 99601,
+      title: '视频', url: 'https://www.bilibili.com/video/BV1xx', updatedAt: Date.now(),
+    }))
+    const result = await observeDarwin({ stateDir: dir })
+    assert.equal(result.source, 'ax-snapshot')
+    assert.equal(result.app, 'Google Chrome')
+    assert.equal(result.url, 'https://www.bilibili.com/video/BV1xx')
+    assert.equal(result.permission, 'ok')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

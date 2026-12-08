@@ -9,11 +9,17 @@
  */
 
 import { execFile, execFileSync } from 'node:child_process'
+import { accessSync, constants as fsConstants } from 'node:fs'
+import { readFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join, sep } from 'node:path'
 import { promisify } from 'node:util'
 
 const execFileP = promisify(execFile)
 const TIMEOUT_MS = 5000
+const APPLESCRIPT_TIMEOUT_MS = 8000
 const MAX_BUFFER = 1024 * 1024
+const FOREGROUND_SNAPSHOT_MAX_AGE_MS = 5000
 
 // macOS 不同版本 lsappinfo 位置不同，按顺序尝试
 const LSAPPINFO_BINS = [
@@ -53,8 +59,129 @@ async function runExec(file, args, timeout = TIMEOUT_MS) {
   }
 }
 
+function isExecutable(file) {
+  try {
+    accessSync(file, fsConstants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 从内嵌 Node 的路径推出 Seen.app/Contents/MacOS/Seen；开发模式返回 null。 */
+export function appBinaryFromExecPath(execPath) {
+  const text = String(execPath || '')
+  const marker = sep + 'Contents' + sep + 'Resources' + sep + 'runtime' + sep
+  const index = text.indexOf(marker)
+  if (index === -1) return null
+  return join(text.slice(0, index), 'Contents', 'MacOS', 'Seen')
+}
+
+/** 找可执行 AppleScript 的 Seen 主程序；没有则回退 /usr/bin/osascript。 */
+export function resolveAppleScriptHelper(env = process.env, execPath = process.execPath) {
+  const override = env && env.SEEN_APP_BINARY
+  if (override) return isExecutable(override) ? override : null
+  const candidate = appBinaryFromExecPath(execPath)
+  return candidate && isExecutable(candidate) ? candidate : null
+}
+
+/** 解析 Seen --applescript 的 JSON 输出。 */
+export function parseAppleScriptHelperOutput(stdout) {
+  const text = String(stdout === null || stdout === undefined ? '' : stdout).trim()
+  if (!text) return null
+  let data
+  try {
+    data = JSON.parse(text)
+  } catch {
+    return null
+  }
+  if (!data || typeof data !== 'object') return null
+  if (data.ok === true) return { ok: true, result: String(data.result ?? '') }
+  if (data.ok === false) {
+    return {
+      ok: false,
+      error: String(data.error || 'AppleScript error'),
+      number: Number.isFinite(Number(data.number)) ? Number(data.number) : 0,
+    }
+  }
+  return null
+}
+
+/**
+ * 执行 AppleScript。
+ *
+ * macOS 27 按发起 Apple Event 的二进制判定辅助功能；/usr/bin/osascript
+ * 会绕过 Seen 的授权并报 -25211。安装包里改用 Seen 自己的 --applescript
+ * 子进程，TCC 就会按 Seen 的签名判断。开发模式没有 Seen.app 时仍走 osascript。
+ */
+async function runAppleScript(script, timeout = APPLESCRIPT_TIMEOUT_MS) {
+  const helper = resolveAppleScriptHelper()
+  if (!helper) return runExec('osascript', ['-e', script], timeout)
+
+  const result = await runExec(helper, ['--applescript', script], timeout)
+  const raw = result.ok ? result.stdout : (result.error && result.error.stdout)
+  const parsed = parseAppleScriptHelperOutput(raw)
+  if (parsed && parsed.ok) return { ok: true, stdout: parsed.result, stderr: '' }
+  if (parsed && !parsed.ok) {
+    const error = new Error(parsed.error)
+    error.code = parsed.number
+    return { ok: false, error }
+  }
+  if (!result.ok) return result
+  return { ok: false, error: new Error('AppleScript helper 返回了无法解析的输出') }
+}
+
+/** 解析 Seen --ax-front / --ax-trusted 的 JSON 输出。 */
+export function parseAXHelperOutput(stdout) {
+  const text = String(stdout === null || stdout === undefined ? '' : stdout).trim()
+  if (!text) return null
+  let data
+  try {
+    data = JSON.parse(text)
+  } catch {
+    return null
+  }
+  if (!data || typeof data !== 'object') return null
+  return data
+}
+
+/** 用 Seen 自己的原生 AX 读取前台窗口；没有 helper 时返回 null。 */
+async function runAXHelper(mode, timeout = APPLESCRIPT_TIMEOUT_MS) {
+  const helper = resolveAppleScriptHelper()
+  if (!helper) return null
+  const flag = mode === 'trusted' ? '--ax-trusted' : '--ax-front'
+  const result = await runExec(helper, [flag], timeout)
+  const raw = result.ok ? result.stdout : (result.error && result.error.stdout)
+  const parsed = parseAXHelperOutput(raw)
+  if (parsed) return parsed
+  if (!result.ok) {
+    return { ok: false, error: errorMessage(result.error), code: 0, trusted: null }
+  }
+  return { ok: false, error: 'AX helper 返回了无法解析的输出', code: 0, trusted: null }
+}
+
 function appKey(name) {
   return String(name || '').trim().toLowerCase()
+}
+
+/** 菜单栏应用写出的前台快照路径。 */
+export function foregroundSnapshotPath(stateDir) {
+  const base = stateDir || join(homedir(), '.seen', 'state')
+  return join(base, 'foreground.json')
+}
+
+/** 读取菜单栏应用写的前台快照；过期或不可用时返回 null。 */
+export async function readForegroundSnapshot(stateDir, now = Date.now()) {
+  try {
+    const text = await readFile(foregroundSnapshotPath(stateDir), 'utf8')
+    const data = JSON.parse(text)
+    if (!data || data.ok !== true) return null
+    const updatedAt = Number(data.updatedAt)
+    if (!Number.isFinite(updatedAt) || now - updatedAt > FOREGROUND_SNAPSHOT_MAX_AGE_MS) return null
+    return data
+  } catch {
+    return null
+  }
 }
 
 function isFirefox(name) {
@@ -273,11 +400,20 @@ async function readFrontApp() {
     if (app) return { app, asn, pid, error: null }
   }
 
-  // 回退：System Events 取 frontmost 进程名
-  const fallback = await runExec('osascript', [
-    '-e',
+  // 回退：原生 AX 取 frontmost 应用名（TCC 归属 Seen，不经过 System Events）
+  const ax = await runAXHelper('front')
+  if (ax && ax.ok && ax.app) {
+    const pid = Number(ax.pid)
+    return { app: String(ax.app), asn: null, pid: Number.isInteger(pid) && pid > 0 ? pid : null, error: null }
+  }
+  if (ax && ax.trusted === false) {
+    lastError = new Error('辅助功能未授权（AXIsProcessTrusted=false）')
+  }
+
+  // 再回退：System Events 取 frontmost 进程名
+  const fallback = await runAppleScript(
     'tell application "System Events" to get name of first application process whose frontmost is true',
-  ])
+  )
   if (fallback.ok) {
     const app = String(fallback.stdout || '').trim()
     if (app) return { app, asn: null, pid: null, error: null }
@@ -299,6 +435,19 @@ function matchesCustomBrowser(app, config) {
  * 返回 ForegroundResult；权限不足时 error 带可读原因、permission 标明分类。
  */
 export async function observeDarwin(config = {}) {
+  // 菜单栏应用自己读 AX 并写快照，服务端只读文件；这样 TCC 归属 Seen，而不是内嵌 node。
+  const snapshot = await readForegroundSnapshot(config.stateDir)
+  if (snapshot && (snapshot.title || snapshot.url)) {
+    return {
+      platform: 'darwin',
+      app: String(snapshot.app || ''),
+      title: String(snapshot.title || ''),
+      url: String(snapshot.url || ''),
+      source: 'ax-snapshot',
+      permission: 'ok',
+    }
+  }
+
   const front = await readFrontApp()
   const app = front.app
 
@@ -327,7 +476,7 @@ export async function observeDarwin(config = {}) {
   // 1) AppleScript 读 active tab（Firefox 不支持，直接走 System Events）
   if (chromiumApp || safariApp) {
     const script = safariApp ? safariScript() : chromiumScript(chromiumApp)
-    const result = await runExec('osascript', ['-e', script])
+    const result = await runAppleScript(script)
     if (result.ok) {
       const tab = parseAppleScriptTab(result.stdout)
       if (tab && tab.title && !/^about:blank$/i.test(tab.title) && !/^about:blank$/i.test(tab.url)) {
@@ -348,7 +497,7 @@ export async function observeDarwin(config = {}) {
     // 前台窗口是空白页，或 AppleScript 读不到 active tab 时，扫描所有窗口的活动标签。
     // 典型场景：Chrome 有一个空白窗口在最前，视频播放页在另一个窗口；只读 front window 会永远看到 about:blank。
     const allScript = safariApp ? safariAllWindowsScript() : chromiumAllWindowsScript(chromiumApp)
-    const all = await runExec('osascript', ['-e', allScript])
+    const all = await runAppleScript(allScript)
     if (all.ok) {
       const picked = pickAppleScriptTab(parseAppleScriptTabs(all.stdout))
       if (picked) {
@@ -367,9 +516,28 @@ export async function observeDarwin(config = {}) {
     }
   }
 
-  // 2) System Events 读窗口标题（Firefox / 自定义浏览器 / AppleScript 失败回退）
+  // 2) 原生 AX 读前台窗口（Chrome 多实例或 AppleScript 读不到时最可靠）
   if (supported) {
-    const result = await runExec('osascript', ['-e', systemEventsScript(app, front.pid)])
+    const ax = await runAXHelper('front')
+    if (ax && ax.ok && (ax.title || ax.url)) {
+      return {
+        platform: 'darwin',
+        app,
+        title: String(ax.title || ''),
+        url: String(ax.url || ''),
+        source: 'ax',
+        permission: 'ok',
+      }
+    }
+    if (ax && ax.trusted === false) {
+      lastError = new Error('辅助功能未授权（AXIsProcessTrusted=false）')
+      permission = 'denied'
+    }
+  }
+
+  // 3) System Events 读窗口标题（Firefox / 自定义浏览器 / AX 与 AppleScript 都失败时）
+  if (supported) {
+    const result = await runAppleScript(systemEventsScript(app, front.pid))
     if (result.ok) {
       const picked = pickAppleScriptTab(parseAppleScriptTabs(result.stdout))
       if (picked) {
@@ -429,10 +597,25 @@ export async function probeDarwinPermission() {
     return { ok: false, detail: 'lsappinfo 不可用：' + (errorMessage(lsError) || '未知错误') }
   }
 
-  const front = await runExec('osascript', [
-    '-e',
+  // 优先用 Seen 自己的原生 AX；它直接走辅助功能，不经过 System Events。
+  const ax = await runAXHelper('front')
+  if (ax && ax.ok) {
+    const name = String(ax.app || '').trim()
+    return { ok: true, detail: '前台检测可用（原生 AX' + (name ? '，当前前台：' + name : '') + '）' }
+  }
+  if (ax && ax.trusted === false) {
+    const host = hostAppName()
+    const target = host ? '「' + host + '」' : '运行本服务的程序（菜单栏应用 Seen，或你启动服务的终端）'
+    const reason = ax.error ? '：' + ax.error : ''
+    return {
+      ok: false,
+      detail: '需要「辅助功能」权限：请在「系统设置 → 隐私与安全性 → 辅助功能」中允许' + target + '读取窗口（AXIsProcessTrusted=false' + reason + '）',
+    }
+  }
+
+  const front = await runAppleScript(
     'tell application "System Events" to get name of first application process whose frontmost is true',
-  ])
+  )
   if (!front.ok) {
     const kind = classifyForegroundError(front.error)
     const host = hostAppName()
@@ -445,10 +628,9 @@ export async function probeDarwinPermission() {
   const appName = String(front.stdout || '').trim()
 
   // 仅能读前台应用名还不够：窗口标题 / AXDocument 需要辅助功能权限。
-  const windows = await runExec('osascript', [
-    '-e',
+  const windows = await runAppleScript(
     'tell application "System Events" to get count of windows of (first application process whose frontmost is true)',
-  ])
+  )
   if (!windows.ok) {
     const kind = classifyForegroundError(windows.error)
     // -1728（前台 App 没有可读窗口）不等于权限不足；只有明确的 denied/timeout 才报错。

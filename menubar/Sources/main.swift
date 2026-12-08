@@ -1,6 +1,21 @@
 import AppKit
 import SwiftUI
 
+// 原生 AX 读取入口：--ax-front / --ax-trusted
+if CommandLine.arguments.contains("--ax-front") {
+    AXReader.runFront()
+}
+if CommandLine.arguments.contains("--ax-trusted") {
+    AXReader.runTrusted()
+}
+
+// 前台检测的 AppleScript 执行入口：--applescript <source>
+// 让 TCC 按 Seen 自己的签名判断辅助功能，而不是按 /usr/bin/osascript。
+if let index = CommandLine.arguments.firstIndex(of: "--applescript") {
+    let source = CommandLine.arguments.count > index + 1 ? CommandLine.arguments[index + 1] : ""
+    AppleScriptRunner.run(source)
+}
+
 // 登录自启的脚本化入口（也用于排障）：--autostart status|on|off
 if let index = CommandLine.arguments.firstIndex(of: "--autostart") {
     let value = CommandLine.arguments.count > index + 1 ? CommandLine.arguments[index + 1] : "status"

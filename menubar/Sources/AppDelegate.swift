@@ -152,6 +152,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var timer: Timer?
+    private var axTimer: Timer?
     private var signalSources: [DispatchSourceSignal] = []
 
     private func log(_ text: String) {
@@ -230,10 +231,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { await self.model.refresh() }
             self.model.refreshAutoStart()
         }
+
+        // 前台窗口快照由菜单栏应用自己写（TCC 归属 Seen），服务端只读文件，
+        // 避免内嵌 node 子进程被 macOS 当成另一个未授权程序。
+        let axSnapshotPath = NSHomeDirectory() + "/.seen/state/foreground.json"
+        AXReader.writeSnapshot(to: axSnapshotPath)
+        axTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+            AXReader.writeSnapshot(to: axSnapshotPath)
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
+        axTimer?.invalidate()
         EventStream.shared.stop()
         service.stopIfSpawnedByUs()
     }

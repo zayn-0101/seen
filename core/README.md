@@ -49,7 +49,7 @@ onEvent(fn) / isReadOnly() / isStarted()
 | `lib/session.js` `ytdlp.js` | B 站登录态、yt-dlp 定位与自动安装 |
 | `lib/whisper.js` | 音频工具与本地转写：ffmpeg 缺失自动下载、Whisper 模型由面板按推荐安装，调 whisper.cpp 转写 |
 | `lib/download.js` | 下载候选地址：官方优先，GitHub release 追加镜像兜底 |
-| `lib/foreground*.js` | 前台窗口检测（macOS / Windows；空白页时扫描同浏览器其他窗口；多 Chrome 实例按 PID 回退 System Events） |
+| `lib/foreground*.js` | 前台窗口检测（优先读菜单栏应用的 AX 快照；空白页时扫描同浏览器其他窗口；多 Chrome 实例按 PID 回退 System Events） |
 | `lib/state.js` | 状态持久化与去重记录 |
 | `lib/mnemon.js` | 可选的本地记忆库写入 |
 | `lib/index-note.js` `review.js` `notify.js` | 视频/概念/标签索引、每周回顾、系统通知 |
