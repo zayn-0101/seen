@@ -889,3 +889,16 @@
 - 安装：`/Applications/Seen.app` 版本 0.5.23，旧版备份 `~/.seen/install-backups/Seen.app.20261208-101117`；主进程 PID 25712 / 服务 25741；`codesign --verify --deep --strict` 通过；`/api/status` 的 `status.ok`、`status.polling`、`status.vault.ok` 均为 true，history 51。
 - GitHub Release：<https://github.com/zayn-0101/seen/releases/tag/v0.5.23>，资产 `Seen-v0.5.23.dmg` 已上传（state uploaded，digest 与本地 SHA256 一致），已确认为 Latest。
 - 权限状态：安装后 `POST /api/check` 的 `foreground` 仍为 `denied`（`osascript` 不允许辅助访问 -25211），需要在「系统设置 → 隐私与安全性 → 辅助功能」允许 Seen 读取窗口；授权后复测自动识别。修复代码已包含在安装包中，但在授权前未完成端到端验证。
+
+## 2026-12-08 v0.5.24 发布：菜单栏应用写 AX 快照，修复内嵌服务辅助功能权限
+
+- 修复提交 `d0e2779 fix: 菜单栏应用写前台快照，修复内嵌服务辅助功能权限`，版本提交 `d64e1f6 chore: release v0.5.24`；`main` 推送 `43faf9f..d64e1f6`，tag `v0.5.24` 已推送。
+- 背景：0.5.23 安装后自动识别仍失败。`/usr/bin/osascript` 被 macOS 27 单独判定，Seen.app 的辅助功能开关覆盖不到；服务实际是 Seen 启动的内嵌 node 子进程，TCC 把 AX 权限记在 node 上，因此 `AXIsProcessTrusted=false` / `AXFocusedWindow error -25211`。直接以 Seen 身份运行 `Seen --ax-front` 返回 trusted:true，证明 app 二进制有权限。
+- 行为：`menubar/Sources/AXReader.swift` 每秒用原生 AX 读前台 App/窗口标题/`AXDocument`，原子写 `~/.seen/state/foreground.json`；`AppDelegate.swift` 启动时立即写一次并启动 1 秒 Timer，退出时 invalidate。`core/lib/foreground-darwin.js` 的 `observeDarwin` 优先读该快照（`FOREGROUND_SNAPSHOT_MAX_AGE_MS=5000`，`ok:true`，`source:'ax-snapshot'`）；快照不可用回退 `Seen --ax-front`（`source:'ax'`），再回退 `Seen --applescript`/`osascript` 与 System Events。新增 `foregroundSnapshotPath`、`readForegroundSnapshot`、`appBinaryFromExecPath`、`resolveAppleScriptHelper`、`parseAppleScriptHelperOutput`、`parseAXHelperOutput`；新增 `--ax-front`/`--ax-trusted`/`--applescript` 入口。
+- 文档：CLAUDE.md、README 自动检测与权限排障、docs/architecture.md、docs/contracts.md、core/README.md 同步；明确主路径只需「辅助功能」，不需要「自动化」。
+- 发布前验证：`cd core && node --test` 458 tests / 458 pass；`npm run check` 126 个文件；`npm run self-check` 52 篇（当前格式 52 / 旧格式 0）错误 0 警告 0，索引 810 条双链 / 手册 11 篇；`git diff --check` 通过。
+- 安装包：`dist/Seen-v0.5.24.dmg`（89,314,108 bytes），SHA256 `bdf6ca7586bb562016c4e3cb227006c9809040dcd7ed585e3eafd79d91be3a13`。
+- 安装：`/Applications/Seen.app` 版本 0.5.24，旧版备份 `~/.seen/install-backups/Seen.app.20261208-115007`；主进程 PID 64073 / 服务 64112；`codesign --verify --deep --strict` 通过；`POST /api/check` 全 13 项 ok，foreground 为「前台检测可用（原生 AX，当前前台：Google Chrome）」。
+- 自动识别实测：Chrome 播放 B 站 `BV1ezkhzKECA`，`poll.log` 记录 `foreground.browser ... source=bilibili id=BV1ezkhzKECA`，生成 `视频笔记/笔记/语言文化/我去了趟琉球，怎么到处都是汉字啊？？.md`，`videos=52`。
+- GitHub Release：<https://github.com/zayn-0101/seen/releases/tag/v0.5.24>，资产 `Seen-v0.5.24.dmg` 已上传（state uploaded，digest `sha256:bdf6ca7586bb562016c4e3cb227006c9809040dcd7ed585e3eafd79d91be3a13`，size 89,314,108，与本地一致），已确认为 Latest。
+- 权限状态：安装后不需要再给 node 单独授权；只要 Seen.app 在「辅助功能」里被允许，快照即可工作。若从源码直接跑 `node server/index.js`，权限仍会算在终端/Node 上。
