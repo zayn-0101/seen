@@ -10,6 +10,9 @@ const state = {
   processingStarted: 0,
   stageLabel: '',
   eventSource: null,
+  pending: [],
+  pendingCount: 0,
+  pendingHasMore: false,
 }
 
 const CONTENT_TYPE_OPTIONS = [
@@ -36,6 +39,10 @@ const ICONS = {
   summarized: '总结完成',
   saved: '已保存笔记',
   skipped: '已跳过',
+  pending: '待确认',
+  'pending-resolved': '待确认已处理',
+  'pending-failed': '待确认失败',
+  'pending-full': '待确认已满',
   error: '处理失败',
   status: '轮询状态',
 }
@@ -135,7 +142,10 @@ async function api(path, options = {}) {
   const data = await res.json().catch(() => null)
   if (!res.ok) {
     const detail = data && (data.error || data.result?.message || data.message)
-    throw new Error(detail || ('HTTP ' + res.status))
+    const error = new Error(detail || ('HTTP ' + res.status))
+    error.data = data
+    error.status = res.status
+    throw error
   }
   return data
 }
@@ -876,6 +886,19 @@ function historyItem(row) {
   return button
 }
 
+function skipReasonText(reason) {
+  switch (reason) {
+    case 'platform-entertainment': return '音乐/娱乐分区'
+    case 'uncertain-model': return '不确定，已放待确认'
+    case 'review-uncertain': return '分区像娱乐，字幕里也没看出明确讲解，已放待确认'
+    case 'review-no-transcript': return '没有可判断的字幕，已放待确认'
+    case 'model-non-knowledge': return '模型判断不是知识内容'
+    case 'user-ignored': return '你选择不再自动整理'
+    case 'non-course': return '非知识内容'
+    default: return reason || '非知识内容'
+  }
+}
+
 function renderEvents(events) {
   const list = $('events')
   list.replaceChildren()
@@ -892,6 +915,8 @@ function renderEvents(events) {
     else if (event.type === 'status' && event.data) text = event.data.polling ? '轮询已启动' : '轮询已停止'
     else if (event.type === 'transcript' && event.data) text = '字幕就绪：' + (event.data.length || 0) + ' 字'
     else if (event.type === 'progress' && event.data?.message) text = event.data.message
+    else if (event.type === 'skipped') text = '已跳过：' + skipReasonText(event.data?.reason)
+    else if (event.type === 'pending' && event.data?.candidate?.title) text = '待确认：' + event.data.candidate.title
     li.append(el('span', '', text))
     list.append(li)
   }
@@ -1140,6 +1165,113 @@ async function refreshSavedLibrary() {
   }
 }
 
+function pendingReasonText(candidate = {}) {
+  const reason = String(candidate.reason || '')
+  if (candidate.gateReason === 'category-unknown') return '分区信息缺失，先按待确认处理'
+  if (reason === 'platform-entertainment') return '分区像音乐/娱乐，未发现讲解标记'
+  if (reason === 'uncertain-model') return '模型不确定是不是知识视频'
+  if (reason === 'review-uncertain') return '分区像娱乐，字幕里也没看出明确讲解'
+  if (reason === 'review-no-transcript') return '分区像娱乐，没拿到可判断的字幕'
+  if (reason === 'stale-cache') return '旧缓存没有分类信息，按娱乐分区待确认'
+  return '需要你确认是否整理成笔记'
+}
+
+function pendingDuration(seconds) {
+  const value = Number(seconds) || 0
+  if (!value) return ''
+  const mm = Math.floor(value / 60)
+  const ss = String(Math.floor(value % 60)).padStart(2, '0')
+  return mm + ':' + ss
+}
+
+function renderPending(items, count, hasMore) {
+  const card = $('pendingCard')
+  const list = $('pendingList')
+  if (!card || !list) return
+  state.pending = Array.isArray(items) ? items.slice() : []
+  state.pendingCount = Number(count) || state.pending.length
+  state.pendingHasMore = Boolean(hasMore)
+  card.hidden = state.pendingCount === 0
+  const countBadge = $('pendingCount')
+  countBadge.textContent = state.pendingCount + ' 个'
+  countBadge.className = 'state ' + (state.pendingCount > 0 ? 'warning' : 'stopped')
+  list.replaceChildren()
+  for (const candidate of state.pending) {
+    const row = el('div', 'pending-item')
+    const info = el('div', 'pending-info')
+    info.append(el('div', 'pending-title', candidate.title || '未命名视频'))
+    const meta = [candidate.subject, candidate.author, pendingDuration(candidate.duration), platformLabel(candidate.source)].filter(Boolean).join(' · ')
+    const metaLine = el('div', 'pending-meta', meta)
+    if (candidate.url) {
+      if (meta) metaLine.append(document.createTextNode(' · '))
+      const link = el('a', 'pending-link', '原视频')
+      link.href = candidate.url
+      link.target = '_blank'
+      link.rel = 'noopener noreferrer'
+      metaLine.append(link)
+    }
+    if (meta || candidate.url) info.append(metaLine)
+    info.append(el('div', 'pending-reason', pendingReasonText(candidate)))
+    if (candidate.lastError) {
+      info.append(el('div', 'pending-error', '上次失败：' + String(candidate.lastError).slice(0, 160)))
+    }
+    row.append(info)
+    const actions = el('div', 'pending-actions')
+    const confirmLabel = candidate.processing ? '整理中…' : (candidate.lastError ? '重试整理' : '整理成笔记')
+    const confirm = el('button', 'button primary', confirmLabel)
+    confirm.type = 'button'
+    confirm.disabled = Boolean(candidate.processing)
+    confirm.addEventListener('click', () => pendingDecision(candidate.key, 'confirm', confirm))
+    const ignore = el('button', 'button ghost pending-ignore', '以后都不自动整理')
+    ignore.type = 'button'
+    ignore.disabled = Boolean(candidate.processing)
+    ignore.addEventListener('click', () => pendingDecision(candidate.key, 'ignore', ignore))
+    actions.append(confirm, ignore)
+    row.append(actions)
+    list.append(row)
+  }
+  const more = $('pendingMore')
+  if (more) more.hidden = !state.pendingHasMore
+}
+
+async function pendingDecision(key, action, button) {
+  if (!key) return
+  if (action === 'ignore' && !window.confirm('以后都不自动整理这个视频？\n\n这个视频不会自动生成笔记；需要时可以手动粘贴链接再整理。')) return
+  button.disabled = true
+  try {
+    const data = await api('/api/pending/' + action, { method: 'POST', body: JSON.stringify({ key }) })
+    const result = data.result || {}
+    if (result.queued) showToast('已加入整理队列')
+    else if (result.alreadyResolved) showToast(result.reason === 'ignored' ? '这个视频已经设为不再自动整理' : '这个视频已经处理过')
+    else if (result.ignored) showToast('以后不再自动整理这个视频')
+    renderSnapshot(data)
+  } catch (error) {
+    if (error.data) renderSnapshot(error.data)
+    const notePath = error.data?.result?.notePath
+    const noteExists = error.data?.result?.code === 'note-exists'
+    showToast(notePath ? (error.message || '操作失败') + '：' + notePath : (error.message || '操作失败'), !noteExists)
+    button.disabled = false
+  }
+}
+
+async function loadMorePending() {
+  try {
+    const data = await api('/api/pending?offset=' + state.pending.length + '&limit=20')
+    const merged = state.pending.concat(Array.isArray(data.items) ? data.items : [])
+    renderPending(merged, data.count, data.hasMore)
+  } catch (error) {
+    showToast(error.message || '加载待确认失败', true)
+  }
+}
+
+async function refreshPendingOnly() {
+  try {
+    // 保留用户已经展开的页数，避免一次后台刷新就折叠回第一页。
+    const limit = Math.max(20, state.pending.length || 20)
+    const data = await api('/api/pending?offset=0&limit=' + limit)
+    renderPending(data.items || [], data.count, data.hasMore)
+  } catch { /* 忽略 */ }
+}
 function renderSnapshot(snap) {
   libraryRevision++
   conceptCache = null
@@ -1163,6 +1295,7 @@ function renderSnapshot(snap) {
   const editorPassToggle = $('settingsEditorPass')
   if (editorPassToggle) editorPassToggle.checked = Boolean(snap.config?.editorPass)
   renderHistory(snap.history || [])
+  renderPending(snap.pendingCandidates || [], snap.pendingCount, snap.pendingHasMore)
   renderDuplicateNotes(snap.duplicateVideos || [])
   renderReviews(snap.reviews || { due: [], stats: {} })
   renderFailures(snap.status?.failures || [])
@@ -1246,6 +1379,11 @@ function handleEvent(event) {
   }
   if (event.type === 'update') renderUpdate(event.data)
   if (event.type === 'pages-warning') showToast(event.data?.message || '知识库页面更新失败', true)
+  if (event.type === 'pending' || event.type === 'pending-resolved' || event.type === 'pending-failed' || event.type === 'pending-full') {
+    void refreshPendingOnly()
+    if (event.type === 'pending-failed') showToast(event.data?.message || '待确认整理失败', true)
+    if (event.type === 'pending-full') showToast('待确认已满，请先处理已有候选', true)
+  }
   if (event.type === 'saved' && event.data) {
     renderSummary(event.data, '已生成')
     void refreshSavedLibrary()
@@ -1354,8 +1492,121 @@ function parseScanInput(raw) {
     .filter(Boolean)
 }
 
-async function scan(force) {
-  const items = parseScanInput($('manualUrl').value)
+function showManualOverride(message, items = []) {
+  const body = $('summaryBody')
+  if (!body) return
+  const originalItems = Array.isArray(items) ? items.slice() : []
+  body.className = 'summary-body'
+  body.replaceChildren()
+  body.append(el('h3', 'summary-title', '需要确认'))
+  body.append(el('blockquote', 'summary-quote', message || '这个视频之前被判为非知识或已忽略。确认后仍会整理成笔记。'))
+  if (originalItems.length) body.append(el('p', 'summary-subject', originalItems.join('、')))
+  const action = el('button', 'button primary', '仍要整理')
+  action.type = 'button'
+  action.addEventListener('click', async () => {
+    const label = action.textContent
+    action.disabled = true
+    action.textContent = '处理中…'
+    try {
+      // 用弹层创建时的原始条目重跑，避免用户中途改了输入框后整理到别的链接。
+      await scan(false, true, originalItems)
+    } finally {
+      action.disabled = false
+      action.textContent = label
+    }
+  })
+  body.append(action)
+  state.processingStarted = 0
+  $('summaryStage').textContent = '需要确认'
+  $('summaryStage').className = 'stage stopped'
+}
+
+function showBatchManualOverride(items = []) {
+  const body = $('summaryBody')
+  if (!body) return
+  const entries = (Array.isArray(items) ? items : []).filter(item => item && item.url)
+  if (!entries.length) return
+  body.className = 'summary-body'
+  body.replaceChildren()
+  body.append(el('h3', 'summary-title', '需要确认的批量视频'))
+  body.append(el('blockquote', 'summary-quote', '这些视频之前被判为非知识或已忽略。默认不勾选；只整理你确认的视频。'))
+  const list = el('ul', 'summary-list batch-confirm-list')
+  for (const item of entries) {
+    const row = el('li', 'batch-confirm-item')
+    const label = el('label', 'batch-confirm-label')
+    const check = document.createElement('input')
+    check.type = 'checkbox'
+    check.className = 'batch-confirm-check'
+    check.value = item.url
+    const text = el('span', 'batch-confirm-text', item.title || item.url)
+    label.append(check, text)
+    const single = el('button', 'button ghost', '仍要整理')
+    single.type = 'button'
+    single.addEventListener('click', async () => {
+      const textLabel = single.textContent
+      single.disabled = true
+      single.textContent = '处理中…'
+      try {
+        await scan(false, true, [item.url])
+      } finally {
+        single.disabled = false
+        single.textContent = textLabel
+      }
+    })
+    row.append(label, single)
+    list.append(row)
+  }
+  body.append(list)
+  body.append(el('p', 'summary-subject', '勾选后点“整理选中项”；也可以逐条点“仍要整理”。'))
+  const action = el('button', 'button primary', '整理选中项')
+  action.type = 'button'
+  action.addEventListener('click', async () => {
+    const selected = [...body.querySelectorAll('.batch-confirm-check:checked')].map(check => check.value).filter(Boolean)
+    if (!selected.length) {
+      showToast('先勾选要整理的视频')
+      return
+    }
+    const label = action.textContent
+    action.disabled = true
+    action.textContent = '处理中…'
+    try {
+      await scan(false, true, selected)
+    } finally {
+      action.disabled = false
+      action.textContent = label
+    }
+  })
+  body.append(action)
+  state.processingStarted = 0
+  $('summaryStage').textContent = '需要确认'
+  $('summaryStage').className = 'stage stopped'
+}
+
+function applyBatchScanResult(result = {}, extraMessage = '') {
+  stopStageClock()
+  const stage = $('summaryStage')
+  const saved = Number(result.saved) || 0
+  const pending = Number(result.pending) || 0
+  const skipped = Number(result.skipped) || 0
+  const failed = Number(result.failed) || 0
+  const manualItems = Array.isArray(result.manualOverrideItems) ? result.manualOverrideItems : []
+  const manual = Number(result.manualOverride) || manualItems.length
+  state.stageLabel = '批量完成：' + saved + ' 篇笔记 · ' + pending + ' 待确认 · ' + skipped + ' 跳过 · ' + failed + ' 失败' + (manual ? ' · ' + manual + ' 需要确认' : '')
+  stage.textContent = state.stageLabel
+  stage.className = 'stage ' + (failed ? 'error' : 'done')
+  updateStageClock()
+  if (manualItems.length) showBatchManualOverride(manualItems)
+  else {
+    const body = $('summaryBody')
+    if (body?.querySelector('.batch-confirm-list')) body.replaceChildren()
+  }
+  const issues = [extraMessage, ...(result.failures || []).map(item => item.message), ...(result.warnings || [])].filter(Boolean)
+  showToast([state.stageLabel, ...new Set(issues)].join(' · '), issues.length > 0)
+}
+
+async function scan(force, userConfirmed = false, explicitItems = []) {
+  const provided = Array.isArray(explicitItems) ? explicitItems.filter(Boolean) : []
+  const items = provided.length ? provided : parseScanInput($('manualUrl').value)
   if (!items.length) { showToast('先粘贴视频链接或 BV 号'); return }
   const button = force ? $('scanForce') : $('scan')
   button.disabled = true
@@ -1363,30 +1614,50 @@ async function scan(force) {
   stage.className = 'stage working'
   stage.textContent = '处理中'
   try {
-    const payload = items.length === 1 ? { url: items[0], force } : { urls: items, force }
+    const payload = items.length === 1
+      ? { url: items[0], force, userConfirmed }
+      : { urls: items, force, userConfirmed }
     const data = await api('/api/scan', { method: 'POST', body: JSON.stringify(payload) })
     const result = data.result || {}
     if (data.history) renderHistory(data.history)
     if (data.duplicateVideos) renderDuplicateNotes(data.duplicateVideos)
     if (items.length === 1) {
-      if (result.message) {
+      if (result.requiresConfirmation || result.code === 'manual-override-required') {
+        stopStageClock()
+        state.stageLabel = '需要确认'
+        stage.textContent = state.stageLabel
+        stage.className = 'stage stopped'
+        showManualOverride(result.message, items)
+      } else if (result.pending) {
+        stopStageClock()
+        state.stageLabel = '已放入待确认'
+        stage.textContent = state.stageLabel
+        stage.className = 'stage stopped'
+        showToast(result.message || '已放入待确认', false)
+      } else if (result.skipped) {
+        stopStageClock()
+        state.stageLabel = '已跳过'
+        stage.textContent = state.stageLabel
+        stage.className = 'stage stopped'
+        showToast(result.message || '已跳过', false)
+      } else if (result.message) {
         const warnings = result.warnings || []
         showToast([result.message, ...warnings].join(' · '), warnings.length > 0)
       }
     } else {
-      stopStageClock()
-      state.stageLabel = '批量完成 ' + result.succeeded + ' / ' + result.total
-      stage.className = 'stage ' + (result.failed ? 'error' : 'done')
-      updateStageClock()
-      const issues = [...(result.failures || []).map(item => item.message), ...(result.warnings || [])]
-      showToast([state.stageLabel, ...new Set(issues)].join(' · '), issues.length > 0)
+      applyBatchScanResult(result)
     }
   } catch (error) {
     stopStageClock()
-    state.stageLabel = '处理失败'
-    stage.textContent = state.stageLabel
-    stage.className = 'stage error'
-    showToast(error.message)
+    if (error.data) renderSnapshot(error.data)
+    if (items.length > 1 && error.data?.result) {
+      applyBatchScanResult(error.data.result, error.message)
+    } else {
+      state.stageLabel = '处理失败'
+      stage.textContent = state.stageLabel
+      stage.className = 'stage error'
+      showToast(error.message)
+    }
   } finally {
     button.disabled = false
   }
@@ -1608,6 +1879,7 @@ $('manualUrl').addEventListener('keydown', event => {
 })
 $('check').addEventListener('click', check)
 $('checkClose').addEventListener('click', () => { $('checkPanel').hidden = true })
+$('pendingMore')?.addEventListener('click', loadMorePending)
 $('conceptToggle')?.addEventListener('click', toggleConceptBrowse)
 $('tagToggle')?.addEventListener('click', toggleTagBrowse)
 $('askButton')?.addEventListener('click', askLibrary)

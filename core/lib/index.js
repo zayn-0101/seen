@@ -32,6 +32,7 @@ import { fetchYoutubeContent, probeYoutube, youtubeWatchUrl } from './youtube.js
 import { renderVideoNoteV5 } from './render.js'
 import { proofreadTranscript, shouldProofread } from './proofread.js'
 import { groundSummary, countDropped } from './grounding.js'
+import { classifyNoteDecision, metadataNoteGate, NOTE_GATE, METADATA_GATE, PENDING_REASONS } from './note-gate.js'
 import { cleanDisplayTitle, pickOriginalTitle } from './text.js'
 import { findRelatedVideos } from './concept.js'
 import { buildTagVocabulary, mergeNoteTags, mergeTags, mergeTagInVideos, rememberTags } from './tags.js'
@@ -298,7 +299,8 @@ export function apply(ctx, rawConfig = {}) {
   async function reconcilePendingState() {
     const pendingVideos = state.pendingVideos && typeof state.pendingVideos === 'object' ? Object.entries(state.pendingVideos) : []
     const pendingReviews = state.pendingReviews && typeof state.pendingReviews === 'object' ? Object.entries(state.pendingReviews) : []
-    if (!pendingVideos.length && !pendingReviews.length) return
+    const pendingCandidates = state.pendingCandidates && typeof state.pendingCandidates === 'object' ? Object.entries(state.pendingCandidates) : []
+    if (!pendingVideos.length && !pendingReviews.length && !pendingCandidates.length) return
     let changed = false
     let restored = false
     let listing = null
@@ -499,6 +501,21 @@ export function apply(ctx, rawConfig = {}) {
       changed = true
     }
 
+    // 候选与已生成/已忽略/已移出的记录冲突时，在启动阶段清理，避免永久阻塞自动检测。
+    for (const [candidateKey, candidate] of Object.entries(pendingCandidateStore())) {
+      if (!candidate || typeof candidate !== 'object') { delete state.pendingCandidates[candidateKey]; changed = true; continue }
+      const keys = pendingKeys(candidate)
+      const conflicting = keys.some((key) => {
+        const seen = state.seen?.[key]
+        return Boolean(seen?.notePath || seen?.ignored === true || seen?.removed === true)
+      })
+      if (!conflicting && !findExistingNoteForCandidate(candidate)) continue
+      delete state.pendingCandidates[candidateKey]
+      changed = true
+      logger.log('state.pending.candidate.dropped key=' + JSON.stringify(candidateKey))
+    }
+    rebuildPendingFullKeys()
+
     if (changed && !readOnly) {
       if (!save()) {
         logger.log('state.pending.reconcile.save.error')
@@ -521,7 +538,7 @@ export function apply(ctx, rawConfig = {}) {
     const bvid = input?.bvid || (source === 'bilibili' ? extractBvid(url) : null)
     const videoId = input?.videoId || (source === 'douyin' ? extractDouyinId(url) : source === 'youtube' ? extractYoutubeId(url) : '')
     const page = source === 'bilibili' ? Number(input?.page) || extractPage(url) : 1
-    const key = seenKey({ bvid, videoId, source, title, page })
+    const key = seenKey({ bvid, videoId, source, title, page, url })
     return { title, source, bvid, videoId, page, key }
   }
 
@@ -536,7 +553,41 @@ export function apply(ctx, rawConfig = {}) {
       const refresh = Boolean(input?.refresh)
       const archiveOnly = Boolean(input?.archiveOnly)
       const subjectLocked = Boolean(input?.subjectLocked)
+      const automatic = Boolean(input?.automatic)
+      let userConfirmed = Boolean(input?.userConfirmed || input?.forceKnowledge)
       const prefetchedContent = input?.prefetchedContent && typeof input.prefetchedContent === 'object' ? input.prefetchedContent : null
+      // 抓取后平台才给出 bvid / videoId：短链（如 b23）初始键是 URL，必须在这里再按真实身份查一次。
+      // 用户明确确认（userConfirmed）时不再静默跳过；已有笔记返回 note-exists，忽略/移出则允许继续。
+      const rememberObservedAlias = (record) => {
+        if (!record || !key || key === fetchedKeyForAlias) return false
+        markSeen(state, key, { ...record, at: record.at || Date.now() })
+        return true
+      }
+      let fetchedKeyForAlias = ''
+      const postFetchDuplicate = (fetchedKey, label) => {
+        if (!fetchedKey || fetchedKey === key || refresh || input?.force) return null
+        fetchedKeyForAlias = fetchedKey
+        const record = state.seen?.[fetchedKey] || null
+        if (record?.notePath) {
+          // 旧状态可能只有 bvid 键；把这次识别到的 URL 键也写成别名，
+          // 否则自动轮询下一轮仍会从 URL 开始完整抓取。
+          rememberObservedAlias(record)
+          removePendingCandidate(fetchedKey)
+          removePendingCandidate(key)
+          if (!save()) warnings.push('状态保存失败：短链别名可能未写入，下一轮可能重复抓取')
+          return { ok: true, skipped: true, code: 'note-exists', title: content?.title || title, notePath: record.notePath, message: '该视频已经有笔记，不重复生成' }
+        }
+        if (userConfirmed) return null
+        if (!automatic && record && (record.isCourse === false || record.ignored === true || record.removed === true)) {
+          if (rememberObservedAlias(record) && !save()) warnings.push('状态保存失败：短链别名可能未写入')
+          return { ok: true, skipped: true, code: 'manual-override-required', requiresConfirmation: true, title: record?.title || content?.title || title, message: '这个视频之前被判为非知识或已忽略；确认仍要整理请再操作一次' }
+        }
+        if (record || findPendingCandidate(fetchedKey)) {
+          if (rememberObservedAlias(record) && !save()) warnings.push('状态保存失败：短链别名可能未写入')
+          return { ok: true, skipped: true, title: content?.title || title, message: label + '已处理过，保持静默' }
+        }
+        return null
+      }
       if (!source) {
         return { ok: false, code: 'unsupported-source', message: '无法识别视频来源：只支持 B站、抖音精选和 YouTube 视频链接' }
       }
@@ -548,15 +599,33 @@ export function apply(ctx, rawConfig = {}) {
         return { ok: false, code: 'youtube-shorts', message: '不处理 YouTube Shorts 短视频：请打开普通视频页面' }
       }
       if (!refresh && !input?.force && isSeen(state, key)) {
-        return { ok: true, skipped: true, message: '已处理过该视频，保持静默' }
+        const seen = state.seen[key] || {}
+        if (seen.notePath && !input?.force) {
+          return { ok: true, skipped: true, code: 'note-exists', notePath: seen.notePath, message: '该视频已经有笔记，不重复生成' }
+        }
+        if (!userConfirmed && !automatic && (seen.isCourse === false || seen.ignored === true || seen.removed === true)) {
+          return { ok: true, skipped: true, code: 'manual-override-required', requiresConfirmation: true, title: seen?.title || content?.title || title, message: '这个视频之前被判为非知识或已忽略；确认仍要整理请再操作一次' }
+        }
+        if (!userConfirmed) {
+          return { ok: true, skipped: true, message: '已处理过该视频，保持静默' }
+        }
       }
-      if (!refresh && !input?.force && !input?.retryKey && shouldSkipFailure(state, key)) {
+      // 手动粘贴/扫描命中待确认，视为用户明确要整理；自动路径仍需等待用户确认。
+      const pendingCandidate = findPendingCandidate(key)
+      if (!automatic && !userConfirmed && pendingCandidate) userConfirmed = true
+      if (automatic && !refresh && !input?.force && !userConfirmed && pendingCandidate) {
+        return { ok: true, skipped: true, code: 'pending-confirmation', message: '该视频在待确认列表中，等待用户选择' }
+      }
+      if (automatic && !refresh && !input?.force && !userConfirmed && pendingFullKeys.has(key)) {
+        return { ok: true, skipped: true, code: 'pending-full-suppressed', message: '待确认已满，暂时不再检测这个视频' }
+      }
+      if (!refresh && !input?.force && !input?.retryKey && !userConfirmed && shouldSkipFailure(state, key)) {
         return { ok: true, skipped: true, message: '该视频最近失败次数过多，已冷却；可稍后手动重试' }
       }
       if (!rawTitle && !input?.url && !input?.bvid && !input?.videoId) {
         return { ok: false, message: '缺少视频标题或 URL' }
       }
-      emit('detected', { title: rawTitle, url: input?.url || '', bvid: inputBvid || null, videoId: inputVideoId || null, source, force: Boolean(input?.force) })
+      emit('detected', { title: rawTitle, url: input?.url || '', bvid: inputBvid || null, videoId: inputVideoId || null, source, force: Boolean(input?.force), automatic: Boolean(input?.automatic) })
 
       let cookieHeader = null
       if (!archiveOnly && source === 'bilibili') {
@@ -572,15 +641,14 @@ export function apply(ctx, rawConfig = {}) {
             title: rawTitle,
             config,
             force: Boolean(input?.force),
-            onProgress: (progress) => emit('progress', { source, ...progress }),
+            onProgress: (progress) => emit('progress', { source, automatic: Boolean(input?.automatic), ...progress }),
           })
           logger.log('douyin content title=' + JSON.stringify(content?.title || rawTitle) + ' videoId=' + (content?.videoId || 'none') + ' transcript=' + (content?.fetchStats?.transcript || 0) + ' comments=' + (content?.fetchStats?.totalComments || 0))
           emit('content', { source, videoId: content?.videoId || null, title: content?.title || rawTitle, fetchStats: content?.fetchStats || null, chapters: [] })
           if (content?.videoId) {
             const videoKey = seenKey({ videoId: content.videoId, source: 'douyin', title: content.title || rawTitle })
-            if (!input?.force && videoKey !== key && isSeen(state, videoKey)) {
-              return { ok: true, skipped: true, message: '该抖音视频已处理过，保持静默' }
-            }
+            const duplicate = postFetchDuplicate(videoKey, '该抖音视频')
+            if (duplicate) return duplicate
             activeKey = videoKey
           }
         } else if (source === 'youtube') {
@@ -590,15 +658,16 @@ export function apply(ctx, rawConfig = {}) {
             title: rawTitle,
             config,
             force: Boolean(input?.force),
-            onProgress: (progress) => emit('progress', { source, ...progress }),
+            automatic,
+            confirmed: userConfirmed,
+            onProgress: (progress) => emit('progress', { source, automatic: Boolean(input?.automatic), ...progress }),
           })
           logger.log('youtube content title=' + JSON.stringify(content?.title || rawTitle) + ' videoId=' + (content?.videoId || 'none') + ' source=' + (content?.transcriptSource || 'none') + ' transcript=' + (content?.fetchStats?.transcript || 0))
           emit('content', { source, videoId: content?.videoId || null, title: content?.title || rawTitle, fetchStats: content?.fetchStats || null, chapters: content?.chapters || [] })
           if (content?.videoId) {
             const videoKey = seenKey({ videoId: content.videoId, source: 'youtube', title: content.title || rawTitle })
-            if (!input?.force && videoKey !== key && isSeen(state, videoKey)) {
-              return { ok: true, skipped: true, message: '该 YouTube 视频已处理过，保持静默' }
-            }
+            const duplicate = postFetchDuplicate(videoKey, '该 YouTube 视频')
+            if (duplicate) return duplicate
             activeKey = videoKey
           }
         } else {
@@ -608,10 +677,15 @@ export function apply(ctx, rawConfig = {}) {
             title: rawTitle,
             cookieHeader,
             commentLimit: config.commentLimit,
+            automatic: Boolean(input?.automatic),
+            force: Boolean(input?.force),
+            confirmed: userConfirmed,
           })
           logger.log('bili content title=' + JSON.stringify(rawTitle) + ' matched=' + Boolean(content?.matched) + ' bvid=' + (content?.bvid || 'none') + ' danmaku=' + (content?.fetchStats?.danmaku || 0) + ' comments=' + (content?.fetchStats?.comments || 0) + ' transcript=' + (content?.fetchStats?.transcript || 0))
           emit('content', { source, bvid: content?.bvid || null, title: content?.title || rawTitle, fetchStats: content?.fetchStats || null, chapters: content?.chapters || [] })
-          if (!cookieHeader && content?.url) {
+          // 平台 gate 判定 skip 时不抓评论：bilibili.js 已提前返回 metadata-only，
+          // 这里不能再补 Cookie 和评论，否则「skip 不抓评论」只是字面承诺。
+          if (!cookieHeader && content?.url && content?.knowledgeGate !== METADATA_GATE.SKIP) {
             try {
               cookieHeader = await getBilibiliCookieHeader({ config, url: content.url })
               if (cookieHeader && content?.aid) {
@@ -625,9 +699,8 @@ export function apply(ctx, rawConfig = {}) {
           }
           if (content?.bvid) {
             const bvidKey = seenKey({ bvid: content.bvid, title: content.title || rawTitle, page: content.page || inputPage })
-            if (!input?.force && bvidKey !== key && isSeen(state, bvidKey)) {
-              return { ok: true, skipped: true, message: '该视频（bvid）已处理过，保持静默' }
-            }
+            const duplicate = postFetchDuplicate(bvidKey, '该视频（bvid）')
+            if (duplicate) return duplicate
             activeKey = bvidKey
           }
         }
@@ -681,69 +754,157 @@ export function apply(ctx, rawConfig = {}) {
       const desc = content?.desc || ''
       const tags = content?.tags || []
       const existing = Object.keys(state.subjects)
-      const cls = subjectLocked
-        ? {
-          isCourse: true,
-          subject: input?.subject || '未分类',
-          title: input?.title || rawTitle,
-          keywords: Array.isArray(input?.keywords) ? input.keywords : [],
-        }
-        : await classify(ctx, config, { title, desc, tags, existingSubjects: existing })
-      logger.log('classify title=' + JSON.stringify(title) + ' locked=' + subjectLocked + ' result=' + JSON.stringify(cls))
-      if (!cls) {
-        throw new Error('视频分类失败（LLM 返回无法解析或调用失败），稍后重试')
-      }
-      const subject = previousRecord?.subject || (subjectLocked && input?.subject) || resolveSubjectName(cls.subject, existing, { maxSubjects: config.maxSubjects })
-      const isCourse = Boolean(previousRecord) || cls.isCourse !== false
-      emit('classified', { isCourse, subject, title: cls.title, keywords: cls.keywords || [] })
-      if (!isCourse) {
-        markSeen(state, activeKey, { at: Date.now(), title, source, bvid: content?.bvid || inputBvid || null, videoId: content?.videoId || inputVideoId || null, page: content?.page || inputPage || 1, cid: content?.cid || null, isCourse: false })
+      const forceKnowledge = Boolean(subjectLocked || input?.forceKnowledge || input?.refresh || archiveOnly || userConfirmed)
+      const sourceGate = content?.knowledgeGate || ''
+      let metadataGate = metadataNoteGate({
+        source,
+        categoryId: content?.categoryId,
+        category: content?.category,
+        categories: content?.categories,
+        title,
+        desc,
+        tags,
+      })
+      if (sourceGate === METADATA_GATE.SKIP) metadataGate = { decision: METADATA_GATE.SKIP, reason: 'platform-entertainment' }
+      if (sourceGate === METADATA_GATE.REVIEW && metadataGate.decision === METADATA_GATE.ALLOW) metadataGate = { decision: METADATA_GATE.REVIEW, reason: 'stale-cache' }
+      const skipCurrent = (reason) => {
+        const seenInfo = { at: Date.now(), title, source, bvid: content?.bvid || inputBvid || null, videoId: content?.videoId || inputVideoId || null, page: content?.page || inputPage || 1, cid: content?.cid || null, isCourse: false, reason }
+        const skipAliases = new Set([activeKey, key, pendingCandidate?.key, pendingCandidate?.activeKey, pendingCandidate?.observedKey].filter(Boolean))
+        for (const alias of skipAliases) markSeen(state, alias, seenInfo)
+        for (const alias of skipAliases) clearFailure(state, alias)
         state.lastTitle = title
         state.stats.skipped += 1
         pruneSeen(state)
+        for (const alias of skipAliases) removePendingCandidate(alias)
         const stateSaved = save()
         if (!stateSaved) warnings.push('状态保存失败：重启后可能重复判断这条视频')
-        emit('skipped', { reason: 'non-course', title })
-        return { ok: true, skipped: true, stateSaved, warnings, message: '非知识内容，已静默忽略' }
+        emit('skipped', { reason, title, key, activeKey: activeKey || key, bvid: content?.bvid || inputBvid || '', videoId: content?.videoId || inputVideoId || '' })
+        return { ok: true, skipped: true, stateSaved, warnings, title, message: '非知识内容，已静默忽略' }
       }
-
-      const keywords = Array.isArray(cls.keywords) ? cls.keywords.map(String).filter(Boolean).slice(0, 10) : []
+      if (automatic && !input?.force && !forceKnowledge && metadataGate.decision === METADATA_GATE.SKIP) {
+        return skipCurrent('platform-entertainment')
+      }
+      const reviewNeedsTranscript = automatic && !input?.force && !forceKnowledge && metadataGate.decision === METADATA_GATE.REVIEW
       // 重整理时优先使用传入的存档字幕。
       let transcript = input?.transcript || content?.transcript || ''
       let timedTranscript = input?.timedTranscript || content?.timedTranscript || ''
       let transcriptSource = input?.transcriptSource || content?.transcriptSource || (transcript ? 'up-subtitle' : '')
       let transcriptDetail = ''
       let transcriptAttempts = []
-      if (!archiveOnly && !transcript && config.fetchTranscript && content?.bvid) {
-        try {
-          const tr = await fetchTranscript({
-            bvid: content.bvid,
-            cid: content.cid,
-            page: content.page || inputPage,
-            url: content.url || input?.url,
-            title: content.title || title,
-            author: content.owner || '',
-            duration: Number(content.duration) || 0,
-            config,
-            cookieHeader,
-            force: Boolean(input?.force),
-            aid: content.aid || null,
-            subtitleEntries: content.subtitleEntries || [],
-            onProgress: (progress) => emit('progress', { source, ...progress }),
-          })
-          transcriptDetail = tr?.detail || ''
-          transcriptAttempts = Array.isArray(tr?.attempts) ? tr.attempts : []
-          if (tr?.text) {
-            transcript = tr.text
-            timedTranscript = tr.timed || ''
-            transcriptSource = tr.source || 'ai-subtitle'
+      let transcriptLoaded = false
+      const loadTranscript = async () => {
+        if (transcriptLoaded) return
+        transcriptLoaded = true
+        if (!archiveOnly && !transcript && config.fetchTranscript && content?.bvid) {
+          try {
+            const tr = await fetchTranscript({
+              bvid: content.bvid,
+              cid: content.cid,
+              page: content.page || inputPage,
+              url: content.url || input?.url,
+              title: content.title || title,
+              author: content.owner || '',
+              duration: Number(content.duration) || 0,
+              config,
+              cookieHeader,
+              force: Boolean(input?.force),
+              allowWhisper: !reviewNeedsTranscript,
+              aid: content.aid || null,
+              subtitleEntries: content.subtitleEntries || [],
+              onProgress: (progress) => emit('progress', {
+                source,
+                automatic: Boolean(input?.automatic),
+                title: content?.title || title,
+                author: content?.owner || content?.author || '',
+                ...progress,
+              }),
+            })
+            transcriptDetail = tr?.detail || ''
+            transcriptAttempts = Array.isArray(tr?.attempts) ? tr.attempts : []
+            if (tr?.text) {
+              transcript = tr.text
+              timedTranscript = tr.timed || ''
+              transcriptSource = tr.source || 'ai-subtitle'
+            }
+            logger.log('transcript source=' + (transcriptSource || 'none') + ' detail=' + transcriptDetail + ' length=' + transcript.length + (transcriptAttempts.length ? ' attempts=' + transcriptAttempts.join(' | ') : ''))
+          } catch (error) {
+            transcriptDetail = '调用异常：' + (error?.message || error)
+            logger.log('transcript.error msg=' + (error?.message || error))
           }
-          logger.log('transcript source=' + (transcriptSource || 'none') + ' detail=' + transcriptDetail + ' length=' + transcript.length + (transcriptAttempts.length ? ' attempts=' + transcriptAttempts.join(' | ') : ''))
-        } catch (error) {
-          transcriptDetail = '调用异常：' + (error?.message || error)
-          logger.log('transcript.error msg=' + (error?.message || error))
         }
       }
+      if (reviewNeedsTranscript) await loadTranscript()
+      // 只有明确锁定学科/重刷/存档整理时才跳过模型分类。
+      // 用户点「仍要整理」或「整理成笔记」只表示允许越过 gate，学科仍应由模型判断，避免整批落进「未分类」。
+      const lockedClassification = subjectLocked || refresh || archiveOnly
+      const cls = lockedClassification
+        ? { isCourse: true, subject: input?.subject || previousRecord?.subject || pendingCandidate?.subject || '未分类', title: input?.title || rawTitle, keywords: input?.keywords || pendingCandidate?.keywords || [] }
+        : await classify(ctx, config, { title, desc, tags, categories: content?.categories || (content?.category ? [content.category] : []), transcriptSample: reviewNeedsTranscript && transcript ? transcript.slice(0, 1500) : '', existingSubjects: existing })
+      logger.log('classify title=' + JSON.stringify(title) + ' locked=' + subjectLocked + ' gate=' + metadataGate.decision + ' result=' + JSON.stringify(cls))
+      if (!cls) {
+        throw new Error('视频分类失败（LLM 返回无法解析或调用失败），稍后重试')
+      }
+      const subject = previousRecord?.subject || (subjectLocked && input?.subject) || resolveSubjectName(cls.subject || pendingCandidate?.subject, existing, { maxSubjects: config.maxSubjects })
+      const manualKnowledge = !automatic && cls.isCourse !== false
+      let decision = forceKnowledge || manualKnowledge
+        ? { decision: NOTE_GATE.AUTO, reason: 'explicit' }
+        : classifyNoteDecision({ isCourse: cls.isCourse, confidence: cls.confidence, metadataGate: metadataGate.decision })
+      if (reviewNeedsTranscript && decision.decision === NOTE_GATE.AUTO && !transcript) {
+        decision = { decision: NOTE_GATE.PENDING, reason: PENDING_REASONS.NO_TRANSCRIPT }
+      }
+      emit('classified', {
+        isCourse: decision.decision === NOTE_GATE.AUTO,
+        decision: decision.decision,
+        automatic: Boolean(input?.automatic),
+        subject,
+        title,
+        source,
+        url: content?.url || input?.url || '',
+        author: content?.owner || content?.author || '',
+        bvid: content?.bvid || inputBvid || '',
+        videoId: content?.videoId || inputVideoId || '',
+        keywords: cls.keywords || [],
+      })
+      if (decision.decision === NOTE_GATE.SKIP) {
+        return skipCurrent(decision.reason || 'non-course')
+      }
+      if (decision.decision === NOTE_GATE.PENDING) {
+        const candidate = {
+          key: activeKey || key,
+          activeKey: activeKey || key,
+          observedKey: key,
+          title: cls.title || title,
+          url: content?.url || input?.url || '',
+          source,
+          bvid: content?.bvid || inputBvid || null,
+          videoId: content?.videoId || inputVideoId || null,
+          page: content?.page || inputPage || 1,
+          author: content?.owner || content?.author || '',
+          duration: Number(content?.duration) || 0,
+          subject,
+          keywords: Array.isArray(cls.keywords) ? cls.keywords.slice(0, 10) : [],
+          confidence: Number.isFinite(Number(cls.confidence)) ? Number(cls.confidence) : null,
+          reason: decision.reason || PENDING_REASONS.UNCERTAIN,
+          metadataGate: metadataGate.decision,
+          gateReason: metadataGate.reason || '',
+          createdAt: Date.now(),
+        }
+        const added = addPendingCandidate(candidate)
+        state.lastTitle = title
+        if (!added.ok) {
+          emit('pending-full', { title, count: pendingCandidateCount() })
+          logger.log('pending.full title=' + JSON.stringify(title))
+          return { ok: false, code: 'pending-full', warnings, message: '待确认已满 200 条，请先处理已有候选' }
+        }
+        const stateSaved = save()
+        if (!stateSaved) warnings.push('状态保存失败：待确认候选可能未持久化')
+        emit('pending', { candidate, count: pendingCandidateCount() })
+        return { ok: true, pending: true, candidate, stateSaved, warnings, message: '已放入待确认' }
+      }
+      if (!reviewNeedsTranscript) await loadTranscript()
+
+      const keywords = Array.isArray(cls.keywords) ? cls.keywords.map(String).filter(Boolean).slice(0, 10) : []
+
       // 重整理时内容来源标为 archive，但评分与来源说明仍使用原始字幕来源。
       const noteTranscriptOrigin = String(input?.transcriptOrigin || transcriptSource || '').trim()
       // 存档字幕保留自动识别的原文；校对只作用于进入总结的副本。
@@ -1045,7 +1206,7 @@ export function apply(ctx, rawConfig = {}) {
         if (!m?.ok) logger.log('mnemon.error title=' + JSON.stringify(finalTitle) + ' msg=' + (m?.error || 'unknown'))
       }
 
-      markSeen(state, activeKey, {
+      const successSeen = {
         at: Date.now(),
         title: finalTitle,
         source,
@@ -1056,15 +1217,18 @@ export function apply(ctx, rawConfig = {}) {
         subject,
         notePath: writeResult.relPath,
         isCourse: true,
-      })
+      }
+      const successAliases = new Set([activeKey, key, pendingCandidate?.key, pendingCandidate?.activeKey, pendingCandidate?.observedKey].filter(Boolean))
+      for (const alias of successAliases) markSeen(state, alias, successSeen)
       state.lastTitle = finalTitle
       state.lastRunAt = Date.now()
       state.stats.processed += 1
       // 词表只累计主题词，供下一篇提示词复用
       rememberTags(state, allTags)
-      clearFailure(state, activeKey)
+      for (const alias of successAliases) clearFailure(state, alias)
       pruneSeen(state)
       delete state.pendingVideos[pendingKey]
+      for (const alias of successAliases) removePendingCandidate(alias)
       const stateSaved = save()
       if (!stateSaved) warnings.push('状态保存失败：重启后可能重复处理这条视频')
       changedSubjects.add(subject)
@@ -1112,14 +1276,17 @@ export function apply(ctx, rawConfig = {}) {
       }
       let errorStateSaved = true
       if (activeKey || key) {
-        if (!noteWritten && state.pendingVideos[activeKey || key]) delete state.pendingVideos[activeKey || key]
-        recordFailure(state, activeKey || key, msg, {
-          title: rawTitle,
-          url: input?.url || '',
-          source,
-          bvid: inputBvid || null,
-          videoId: inputVideoId || null,
-        })
+        const failureKeys = new Set([activeKey, key].filter(Boolean))
+        for (const failureKey of failureKeys) {
+          if (!noteWritten && state.pendingVideos[failureKey]) delete state.pendingVideos[failureKey]
+          recordFailure(state, failureKey, msg, {
+            title: rawTitle,
+            url: input?.url || '',
+            source,
+            bvid: inputBvid || null,
+            videoId: inputVideoId || null,
+          })
+        }
         state.stats.failed += 1
         if (!save()) {
           errorStateSaved = false
@@ -1150,6 +1317,240 @@ export function apply(ctx, rawConfig = {}) {
     },
   })
 
+  function pendingCandidateStore() {
+    if (!state.pendingCandidates || typeof state.pendingCandidates !== 'object') state.pendingCandidates = {}
+    return state.pendingCandidates
+  }
+
+  function findPendingCandidate(key) {
+    const store = pendingCandidateStore()
+    if (store[key]) return store[key]
+    for (const candidate of Object.values(store)) {
+      if (candidate && (candidate.key === key || candidate.activeKey === key || candidate.observedKey === key)) return candidate
+    }
+    return null
+  }
+
+  const pendingFullKeys = new Set()
+  let pendingFullAtBoot = false
+
+  // 满 200 是当天进程内的抑制状态；重启后必须按现有候选重建，
+  // 否则自动检测会重新抓取同一批视频。
+  function rebuildPendingFullKeys() {
+    pendingFullKeys.clear()
+    const store = pendingCandidateStore()
+    pendingFullAtBoot = pendingCapacityReached()
+    if (!pendingFullAtBoot) return
+    for (const candidate of Object.values(store)) {
+      for (const key of [candidate?.key, candidate?.activeKey, candidate?.observedKey]) {
+        if (key) pendingFullKeys.add(key)
+      }
+    }
+  }
+
+  function addPendingCandidate(candidate) {
+    const store = pendingCandidateStore()
+    if (findPendingCandidate(candidate.key) || (candidate.activeKey && findPendingCandidate(candidate.activeKey)) || (candidate.observedKey && findPendingCandidate(candidate.observedKey))) {
+      return { ok: true, existing: true }
+    }
+    if (Object.keys(store).length >= 200) {
+      for (const key of [candidate.key, candidate.activeKey, candidate.observedKey]) {
+        if (key) pendingFullKeys.add(key)
+      }
+      return { ok: false, code: 'pending-full' }
+    }
+    store[candidate.key] = candidate
+    return { ok: true }
+  }
+
+  function removePendingCandidate(key) {
+    const store = pendingCandidateStore()
+    let removed = null
+    for (const [storedKey, candidate] of Object.entries(store)) {
+      if (storedKey === key || candidate?.key === key || candidate?.activeKey === key || candidate?.observedKey === key) {
+        removed = candidate
+        delete store[storedKey]
+      }
+    }
+    if (removed) {
+      for (const alias of [removed.key, removed.activeKey, removed.observedKey]) {
+        if (alias) pendingFullKeys.delete(alias)
+      }
+      if (pendingCandidateCount() < 200) {
+        pendingFullKeys.clear()
+        pendingFullAtBoot = false
+      }
+    }
+    return removed
+  }
+
+  function restorePendingCandidate(candidate) {
+    if (!candidate?.key) return
+    pendingCandidateStore()[candidate.key] = candidate
+    for (const key of [candidate.key, candidate.activeKey, candidate.observedKey]) {
+      if (key) pendingFullKeys.delete(key)
+    }
+    pendingFullAtBoot = pendingCapacityReached()
+  }
+
+  function pendingKeys(candidate) {
+    return [...new Set([candidate?.key, candidate?.activeKey, candidate?.observedKey].filter(Boolean))]
+  }
+
+  function pendingCandidateCount() {
+    return Object.keys(pendingCandidateStore()).length
+  }
+
+  function pendingCapacityReached() {
+    return pendingCandidateCount() >= 200
+  }
+
+  const pendingProcessing = new Set()
+
+  function pendingCandidatesSorted() {
+    return Object.values(pendingCandidateStore())
+      .filter((candidate) => candidate && candidate.title)
+      .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0))
+  }
+
+  function pendingCandidateForClient(candidate) {
+    return { ...candidate, processing: pendingKeys(candidate).some((key) => pendingProcessing.has(key)) }
+  }
+
+  function listPendingCandidates({ limit = 20, offset = 0 } = {}) {
+    const all = pendingCandidatesSorted()
+    const start = Math.max(0, Number(offset) || 0)
+    const size = Math.min(200, Math.max(1, Number(limit) || 20))
+    return {
+      items: all.slice(start, start + size).map(pendingCandidateForClient),
+      count: all.length,
+      offset: start,
+      limit: size,
+      hasMore: start + size < all.length,
+    }
+  }
+
+  function findExistingNoteForCandidate(candidate) {
+    const keys = [candidate.activeKey, candidate.key, candidate.observedKey].filter(Boolean)
+    for (const key of keys) {
+      const seen = state.seen?.[key]
+      if (seen?.notePath) return seen.notePath
+    }
+    const page = Number(candidate.page) || 1
+    for (const data of Object.values(state.subjects || {})) {
+      for (const video of Array.isArray(data?.videos) ? data.videos : []) {
+        if (candidate.bvid && video.bvid === candidate.bvid && (Number(video.page) || 1) === page) return video.notePath || ''
+        if (candidate.videoId && video.videoId === candidate.videoId && video.source === candidate.source) return video.notePath || ''
+      }
+    }
+    return ''
+  }
+
+  function confirmPending(key) {
+    if (readOnly) return { ok: false, code: 'read-only', message: readOnlyMessage }
+    const candidate = findPendingCandidate(String(key || '').trim())
+    if (!candidate) {
+      const seen = state.seen?.[String(key || '').trim()]
+      if (seen?.notePath) return { ok: true, alreadyResolved: true, reason: 'generated', notePath: seen.notePath }
+      if (seen?.ignored === true) return { ok: true, alreadyResolved: true, reason: 'ignored' }
+      if (seen?.removed === true) return { ok: true, alreadyResolved: true, reason: 'removed' }
+      return { ok: false, code: 'candidate-not-found', message: '待确认候选不存在或已处理' }
+    }
+    const existing = findExistingNoteForCandidate(candidate)
+    if (existing) {
+      const removed = removePendingCandidate(candidate.key)
+      if (!save()) {
+        restorePendingCandidate(removed || candidate)
+        return { ok: false, code: 'state-save-failed', notePath: existing, message: '已有笔记，但待确认状态保存失败' }
+      }
+      emit('pending-resolved', { key: candidate.key, action: 'confirmed', notePath: existing })
+      return { ok: false, code: 'note-exists', notePath: existing, message: '这个视频已经有笔记，不生成第二篇' }
+    }
+    const ids = pendingKeys(candidate)
+    if (ids.some((id) => pendingProcessing.has(id))) return { ok: false, code: 'busy', message: '这个视频正在整理' }
+    if (processQueue.size() >= 8) return { ok: false, code: 'queue-full', message: '等待整理的视频已满，请稍后再试' }
+    for (const id of ids) pendingProcessing.add(id)
+    const task = {
+      ...candidate,
+      automatic: false,
+      userConfirmed: true,
+      forceKnowledge: true,
+      subject: candidate.subject || '',
+      keywords: Array.isArray(candidate.keywords) ? candidate.keywords : [],
+      force: false,
+    }
+    const running = processQueue.submit(task)
+    running.then((result) => {
+      for (const key of ids) pendingProcessing.delete(key)
+      const resolvedPath = result?.notePath || (result?.code === 'note-exists' ? result?.notePath : '')
+      if (resolvedPath) {
+        const removed = removePendingCandidate(candidate.key)
+        if (!save()) {
+          restorePendingCandidate(removed || candidate)
+          emit('pending-failed', { key: candidate.key, message: '笔记已生成，但待确认状态保存失败' })
+          return
+        }
+        emit('pending-resolved', { key: candidate.key, action: 'confirmed', notePath: resolvedPath })
+        return
+      }
+      const rawMessage = result?.message || (result?.skipped ? '整理未完成，稍后可重试' : '整理失败')
+      candidate.lastError = /[\u4e00-\u9fff]/.test(String(rawMessage)) ? String(rawMessage) : '整理失败，请稍后重试'
+      save()
+      emit('pending-failed', { key: candidate.key, message: candidate.lastError })
+    }).catch((error) => {
+      for (const key of ids) pendingProcessing.delete(key)
+      logger.log('pending.confirm.failed key=' + JSON.stringify(candidate.key) + ' error=' + JSON.stringify(String(error?.message || error)))
+      candidate.lastError = '整理失败，请稍后重试'
+      save()
+      emit('pending-failed', { key: candidate.key, message: candidate.lastError })
+    })
+    return { ok: true, queued: true, key: candidate.key, message: '已加入整理队列' }
+  }
+
+  function ignorePending(key) {
+    if (readOnly) return { ok: false, code: 'read-only', message: readOnlyMessage }
+    const candidate = findPendingCandidate(String(key || '').trim())
+    if (!candidate) {
+      const seen = state.seen?.[String(key || '').trim()]
+      if (seen?.ignored === true) return { ok: true, alreadyResolved: true, reason: 'ignored' }
+      if (seen?.removed === true) return { ok: true, alreadyResolved: true, reason: 'removed' }
+      if (seen?.notePath) return { ok: true, alreadyResolved: true, reason: 'generated', notePath: seen.notePath }
+      return { ok: false, code: 'candidate-not-found', message: '待确认候选不存在或已处理' }
+    }
+    if (pendingKeys(candidate).some((id) => pendingProcessing.has(id))) {
+      return { ok: false, code: 'busy', message: '这个视频正在整理，暂时不能忽略' }
+    }
+    // 候选还在、笔记其实已生成（例如写完笔记后 state 落盘失败）时，绝不能把它标成“以后都不整理”。
+    const existingNote = findExistingNoteForCandidate(candidate)
+    if (existingNote) {
+      const removed = removePendingCandidate(candidate.key)
+      const seenInfo = {
+        at: Date.now(), title: candidate.title, source: candidate.source, bvid: candidate.bvid, videoId: candidate.videoId, page: candidate.page,
+        notePath: existingNote, isCourse: true,
+      }
+      for (const alias of pendingKeys(candidate)) markSeen(state, alias, seenInfo)
+      const stateSaved = save()
+      if (!stateSaved) {
+        restorePendingCandidate(removed || candidate)
+        return { ok: false, code: 'state-save-failed', message: '状态保存失败，候选仍保留' }
+      }
+      emit('pending-resolved', { key: candidate.key, action: 'generated', notePath: existingNote })
+      return { ok: true, alreadyResolved: true, reason: 'generated', notePath: existingNote, message: '这个视频已经有笔记，不需要再忽略' }
+    }
+    const removed = removePendingCandidate(candidate.key)
+    const seenInfo = {
+      at: Date.now(), title: candidate.title, source: candidate.source, bvid: candidate.bvid, videoId: candidate.videoId, page: candidate.page,
+      isCourse: false, ignored: true, reason: 'user-ignored',
+    }
+    for (const alias of pendingKeys(candidate)) markSeen(state, alias, seenInfo)
+    const stateSaved = save()
+    if (!stateSaved) {
+      restorePendingCandidate(removed || candidate)
+      return { ok: false, code: 'state-save-failed', message: '状态保存失败，候选仍保留' }
+    }
+    emit('pending-resolved', { key: candidate.key, action: 'ignored' })
+    return { ok: true, ignored: true, stateSaved, message: '以后不再自动整理这个视频' }
+  }
   async function observeOnce(generation) {
     if (!config.enabled || !started) return
     let fg
@@ -1205,18 +1606,18 @@ export function apply(ctx, rawConfig = {}) {
     }
     // 多 P 视频的前台 URL 带 ?p=n，去重键也要带分 P 号，否则看完 P1 后 P2 会被当成已看过
     const page = source === 'bilibili' ? extractPage(rawUrl) : 1
-    const key = seenKey({ bvid, videoId, source, title, page })
-    if (isSeen(state, key)) return
+    const key = seenKey({ bvid, videoId, source, title, page, url: rawUrl })
+    if (isSeen(state, key) || findPendingCandidate(key) || pendingFullKeys.has(key)) return
     logger.logOnce('obs|' + key, 'foreground.browser app=' + JSON.stringify(fg.app) + ' title=' + JSON.stringify(title) + ' source=' + source + ' id=' + (bvid || videoId || 'none'))
     const count = previous?.key === key ? previous.count + 1 : 1
-    pending = { key, title, url: rawUrl, bvid, videoId, source, page, count }
+    pending = { key, title, url: rawUrl, bvid, videoId, source, page, count, automatic: true }
     if (pending.count >= config.stablePolls) {
       const p = pending
       pending = null
       const queued = processQueue.push(p)
       if (queued.ok) {
         // queueSize 含正在处理的那条：>1 表示前面还有任务，服务端据此补一条「已加入队列」通知。
-        emit('stable', { title: p.title, url: p.url, bvid: p.bvid, videoId: p.videoId, source: p.source, queueSize: queued.size })
+        emit('stable', { title: p.title, url: p.url, bvid: p.bvid, videoId: p.videoId, source: p.source, queueSize: queued.size, automatic: Boolean(p.automatic) })
       } else if (queued.full) {
         logger.log('process.queue.full key=' + JSON.stringify(p.key) + ' size=' + queued.size)
       }
@@ -1239,6 +1640,7 @@ export function apply(ctx, rawConfig = {}) {
       lastTitle: state.lastTitle,
       lastRunAt: state.lastRunAt,
       subjects,
+      pendingCount: pendingCandidateCount(),
     }
     if (compact) return status
     let mnemonReady = false
@@ -1403,16 +1805,27 @@ export function apply(ctx, rawConfig = {}) {
       const results = []
       for (const input of inputs) {
         const result = await scan(input)
-        results.push({ ...result, url: input.url })
+        results.push({ ...result, url: input.url, title: result.title || input.title || input.url || '' })
         emit('scan-batch-progress', { done: results.length, total: inputs.length })
       }
       const failed = results.filter(item => !item.ok)
+      const pendingItems = results.filter(item => item.ok && item.pending)
+      const manualOverrideItems = results.filter(item => item.ok && item.skipped && !item.pending && item.code === 'manual-override-required')
+      const skippedItems = results.filter(item => item.ok && item.skipped && !item.pending && item.code !== 'manual-override-required')
+      const saved = results.filter(item => item.ok && !item.pending && !item.skipped)
       return {
         ok: true,
         total: inputs.length,
+        saved: saved.length,
+        pending: pendingItems.length,
+        skipped: skippedItems.length,
+        manualOverride: manualOverrideItems.length,
         succeeded: results.length - failed.length,
         failed: failed.length,
         failures: failed,
+        pendingItems,
+        skippedItems,
+        manualOverrideItems,
         warnings: results.flatMap(result => result.warnings || []),
       }
     })
@@ -1901,10 +2314,14 @@ export function apply(ctx, rawConfig = {}) {
   async function getSnapshot() {
     const status = await buildStatus()
     const history = getHistory()
+    const pending = listPendingCandidates({ limit: 20, offset: 0 })
     return {
       status,
       config: getSafeConfig(),
       history,
+      pendingCandidates: pending.items,
+      pendingCount: pending.count,
+      pendingHasMore: pending.hasMore,
       duplicateVideos: findDuplicateVideos(history),
       reviews: getReviews(history),
       events: recentEvents.slice(-40),
@@ -2144,6 +2561,9 @@ export function apply(ctx, rawConfig = {}) {
     getStatus: buildStatus,
     getSnapshot,
     getHistory,
+    listPendingCandidates,
+    confirmPending,
+    ignorePending,
     getConfig: getSafeConfig,
     getEvents: () => recentEvents.slice(-40),
     getLastForeground: () => state.lastForeground ? { ...state.lastForeground, isBrowser: isBrowserName(state.lastForeground.app, config) } : null,

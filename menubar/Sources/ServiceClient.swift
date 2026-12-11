@@ -12,6 +12,7 @@ struct ServiceStatus {
     var vaultPath: String?
     var noteRoot: String?
     var subjects: [(name: String, videos: Int)] = []
+    var pendingCount = 0
     var llmConfigured = true
 }
 
@@ -114,6 +115,7 @@ enum API {
         result.outputDir = status["outputDir"] as? String
         result.vaultPath = status["vaultPath"] as? String
         result.noteRoot = status["noteRoot"] as? String
+        result.pendingCount = status["pendingCount"] as? Int ?? 0
         result.lastTitle = status["lastTitle"] as? String
         if let ms = status["lastRunAt"] as? Double, ms > 0 {
             result.lastRunAt = Date(timeIntervalSince1970: ms / 1000)

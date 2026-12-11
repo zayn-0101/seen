@@ -85,14 +85,16 @@ struct PanelView: View {
     }
 
     private var badgeText: String {
-        guard model.status != nil else { return "服务未运行" }
-        if model.status?.readOnly == true { return "只读" }
-        return model.status?.polling == true ? "轮询中" : "已暂停"
+        guard let status = model.status else { return "服务未运行" }
+        if status.readOnly { return "只读" }
+        if status.pendingCount > 0 { return "待确认 \(status.pendingCount)" }
+        return status.polling ? "轮询中" : "已暂停"
     }
 
     private var badgeColor: Color {
         guard let status = model.status else { return red }
         if status.readOnly { return secondary }
+        if status.pendingCount > 0 { return amber }
         return status.polling ? green : amber
     }
 
@@ -141,6 +143,14 @@ struct PanelView: View {
             }
             .font(.system(size: 10.5))
             .foregroundStyle(secondary)
+            if status.pendingCount > 0 {
+                Button(action: { model.openPanel() }) {
+                    Label("\(status.pendingCount) 个待确认", systemImage: "tray.full")
+                        .font(.system(size: 10.5, weight: .medium))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(amber)
+            }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)

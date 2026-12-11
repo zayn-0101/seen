@@ -171,7 +171,7 @@ export function subtitleSourceFromEntry(entry: any): 'ai-subtitle' | 'up-subtitl
 export function pickSubtitleEntry(entries: any[], { aid = null, cid = null } = {}): any | null
 // AI 字幕 URL 必须包含 String(aid)+String(cid)；优先 ai-zh、zh-Hans、zh-CN、zh、ai-en、en
 export async function fetchSubtitle(view: ViewInfo, options?: { entries?: any[], aid?: number|string|null, cid?: number|string|null, cookieHeader?: string }): Promise<string>
-export async function fetchContent({ ref, title, fetchContent = true, cookieHeader = '', commentLimit = 20 }): Promise<ContentResult>
+export async function fetchContent({ ref, title, fetchContent = true, cookieHeader = '', commentLimit = 20, automatic = false, force = false, confirmed = false }): Promise<ContentResult>
 // 番剧 ep 链接：先解析 ep → bvid/aid/cid，再复用普通视频抓取；url 保持 bangumi 播放页，不改成 /video/BV...；普通视频返回 tname 分区，PGC season type 为 3（纪录片）时返回 genre='documentary' 与 category='纪录片'
 export async function fetchTags(bvid: string): Promise<string[]>  // 可选：直接命中 bvid 时补标签，失败返回 []
 
@@ -203,7 +203,9 @@ export interface ContentResult {
   desc: string
   tags: string[]
   genre: string          // 'documentary' 表示 B 站 PGC 纪录片；普通视频为空字符串
-  category: string       // B 站 tname 分区名，只作类型判断弱提示；无则为空字符串
+  category: string       // B 站叶子 tname 分区名；无则为空字符串
+  categoryId: number | null // B 站叶子 tid；与 tname 一起用于音乐/娱乐/鬼畜 gate
+  knowledgeGate: 'allow' | 'review' | 'skip' | '' // 平台元数据 gate 结果；自动模式 skip 时不抓字幕
   publishedAt: string  // YYYY-MM-DD；平台未提供时为空字符串
   owner: string
   stat: object
@@ -223,7 +225,7 @@ export interface ContentResult {
 - `fetchContent` 不得抛错；内部捕获并返回 matched:false 或空字段。
 - 多 P：`fetchContent` 返回 `page`（从 URL 的 `?p=` 或默认 1）与 `part`（分 P 名）；P2 起标题用 `buildBiliDisplayTitle` 拼成「系列名 - Pn 分P名」，P1 保持系列名。
 - 番剧/影视：只支持 `/bangumi/play/ep...` 单集（`ss` 季页面不猜集数）；ep 通过 PGC season 找到 bvid/aid/cid 后复用普通视频抓取，`url` 保留 bangumi 播放页，标题/时长/日期/统计优先 `fetchView`，失败时用 PGC 元数据兜底。
-- 普通视频的 `tname` 分区写入 `category`；它只是类型判断的弱提示，不能替代内容判断。PGC type=3 才硬判纪录片。
+- 普通视频的 `tname` 叶子分区写入 `category`，叶子 `tid` 写入 `categoryId`。音乐/娱乐/鬼畜三个父区（含叶子）在自动模式下用于 gate；有教学/讲解等知识标记时降为 review，不直接硬判。其他分区仍只是模型分类的弱提示。PGC type=3 才硬判纪录片；bangumi/PGC 不命中娱乐集合。
 
 ## lib/transcript.js
 
@@ -239,12 +241,47 @@ export function chooseSubtitle(subtitles: any[]): any | null
 export function buildBilibiliAudioArgs({ url, dir, cookieBrowser }): string[]
 // --no-warnings --no-playlist -f bestaudio -o <dir>/audio.%(ext)s，可选 --cookies-from-browser，最后是 url
 
-export async function fetchTranscript({ bvid, cid, page = 1, url, title = '', author = '', duration = 0, config = {}, cookieHeader = '', force = false, onProgress, aid = null, subtitleEntries = [] }): Promise<{ text: string, timed: string, source: string, detail: string, attempts?: string[], page?: number }>
+export async function fetchTranscript({ bvid, cid, page = 1, url, title = '', author = '', duration = 0, config = {}, cookieHeader = '', force = false, allowWhisper = true, onProgress, aid = null, subtitleEntries = [] }): Promise<{ text: string, timed: string, source: string, detail: string, attempts?: string[], page?: number }>
 // 先读缓存 → 播放器字幕（pickSubtitleEntry 已校验 aid+cid）→ yt-dlp 字幕（带 Cookie 失败自动无 Cookie 重试）
 // → 无字幕且 config.fetchTranscript !== false 时下载音频并用 Whisper 转写；
 // 进度阶段：audio → transcribe → transcribe-progress；失败不抛错，返回空 text/detail/attempts，不阻断仅元数据笔记。
 // 缓存 TTL 用 transcriptCacheDays（默认 30 天），写 version 2、bvid、cid。
 ```
+
+## lib/note-gate.js
+
+纯函数模块，无网络/文件系统依赖，供平台抓取、引擎和测试共用。
+
+```js
+export const NOTE_GATE = { AUTO: 'auto', SKIP: 'skip', PENDING: 'pending' }
+export const METADATA_GATE = { ALLOW: 'allow', REVIEW: 'review', SKIP: 'skip' }
+export const PENDING_REASONS = {
+  UNCERTAIN: 'uncertain-model',
+  REVIEW: 'review-uncertain',
+  NO_TRANSCRIPT: 'review-no-transcript',
+}
+
+export function normalizeCategories(value): string[]
+export function hasKnowledgeMarker(...values): boolean
+export function metadataNoteGate({ source, categoryId, category, categories, title, desc, tags }): {
+  decision: 'allow' | 'review' | 'skip',
+  reason: string,
+  marker: boolean,
+}
+export function classifyNoteDecision({ isCourse, confidence, metadataGate }): {
+  decision: 'auto' | 'skip' | 'pending',
+  reason: string,
+}
+```
+
+规则：
+
+- 平台硬过滤本期只覆盖 YouTube `Music` 与 B 站音乐/娱乐/鬼畜三个父区（含叶子分区）；其他来源返回 allow。B 站 `96`（星海）和 `217`（动物圈父区）不在娱乐集合。
+- B 站用叶子 `categoryId` + 叶子 `tname` 双轨；tname 为空时用 tid 兜底；bangumi/PGC 不命中娱乐集合。`127`（鬼畜教程演示）和 `244`（音乐教学）是教程叶子，即使 tname 为空也走 review，不硬 skip。
+- 娱乐分区命中知识标记（中英双语，检测文本包含 `category`）返回 `review`，否则 `skip`。
+- `classifyNoteDecision`：metadata skip → skip；isCourse false → skip；isCourse true → auto；null/缺失 → pending。confidence 只记录，不设阈值。
+- review 是**单次带字幕证据的分类**，不是两段式：先允许平台抓字幕（不自动 Whisper），再用标题/简介/分区 + 最多 1500 字字幕片段跑一次 `classify`。无字幕时按模型结果 skip/pending；不要再对外声称“先按标题判知识、抓字幕后二次分类”。
+- B 站自动 skip 后，引擎不得再补 Cookie 或抓评论；`knowledgeGate === 'skip'` 的 content 直接返回。
 
 ## lib/analyze.js
 
@@ -252,7 +289,7 @@ export async function fetchTranscript({ bvid, cid, page = 1, url, title = '', au
 export function parseJson(text: string): any | null
 export function resolveModel(ctx, config): { provider: string, model: string }
 export async function callLlm(ctx, config, { system, messages, maxTokens }): Promise<string>
-export async function classify(ctx, config, { title, desc, tags, existingSubjects }): Promise<ClassifyResult | null>
+export async function classify(ctx, config, { title, desc, tags, categories = [], transcriptSample = '', existingSubjects }): Promise<ClassifyResult | null>
 export async function summarize(ctx, config, { title, subject, keywords, content, transcript, transcriptSource, vocabulary, lockedContentType }): Promise<SummaryResult>
 // lockedContentType 优先；平台 genre=documentary 次之；只有 evidence 模式下才用 structureEvidence 走固定决策表（model 模式忽略该字段），evidence 缺失才回退模型 contentType；低置信度只改类型与依据，不清空 template
 export async function editSummary(ctx, config, { title, summary, question, answer }): Promise<{ summary: string, question: string, answer: string } | null>
@@ -262,11 +299,11 @@ export function normalizeSummary(raw: any, fallbackTitle: string, { typeClassifi
 export function normalizeSummaryTags(raw: any): { themes: string[], types: string[] }  // types 仅为旧缓存兼容，新流程不写类型标签
 
 export interface ClassifyResult {
-  isCourse: boolean
+  isCourse: boolean | null // null 表示模型不确定；缺失/非法值归 null，不再默认 true
   subject: string
   title: string
   keywords: string[]
-  confidence?: number
+  confidence?: number // 仅记录，不作为 pending 阈值
 }
 
 export interface SummaryResult {
@@ -818,8 +855,8 @@ export async function rememberVideo({ config, title, subject, summary, keyPoints
 - 页面解析最多两次（第一次失败等 800ms 重试，第二次 `--virtual-time-budget` 放宽到 35 秒）；验证页、作品不存在、无可解析数据分别给 `captcha` / `missing` / `empty` 的明确提示；结果缓存 30 天（`douyinCacheDays`，version 2）。
 - 纯函数（可离线单测）：`buildDouyinChromeArgs({profile,url,attempt})`、`classifyDouyinPage(html)`。
 - 依赖：Chrome（无头解析）、ffmpeg、whisper-cli、`~/.seen/models/ggml-<model>.bin`（默认 large-v3-turbo，可在面板「诊断」里换）。
-- `fetchYoutubeContent({url,title,config,force,onProgress})` 返回同形对象：`source:'youtube'`、`videoId`、`bvid:null`、`publishedAt`（来自 yt-dlp 的 `upload_date`/`release_date`/`timestamp`，归一为 `YYYY-MM-DD`）、`transcript`、`transcriptSource:'youtube-subtitle'|'auto-subtitle'|'whisper'`、`fetchStats`、`chapters:[{from,content}]`、`comments:[]`、`danmaku:[]`。
-  取内容顺序：人工字幕 → 自动字幕 → 音频 + whisper.cpp → 仅元数据；结果缓存 `~/.seen/cache/youtube/<id>.json`（`youtubeCacheDays`，默认 30 天，缓存带 version 2；缺 `timedTranscript` 的旧缓存会重建，元数据/字幕刷新失败时可沿用旧转写）。
+- `fetchYoutubeContent({url,title,config,force,automatic,confirmed,onProgress})` 返回同形对象：`source:'youtube'`、`videoId`、`bvid:null`、`publishedAt`（来自 yt-dlp 的 `upload_date`/`release_date`/`timestamp`，归一为 `YYYY-MM-DD`）、`transcript`、`transcriptSource:'youtube-subtitle'|'auto-subtitle'|'whisper'`、`fetchStats`、`chapters:[{from,content}]`、`comments:[]`、`danmaku:[]`。
+  取内容顺序：人工字幕 → 自动字幕 → 音频 + whisper.cpp → 仅元数据；结果缓存 `~/.seen/cache/youtube/<id>.json`（`youtubeCacheDays`，默认 30 天，缓存带 version 3 与 `categories`；version 2 旧缓存会重取元数据，元数据/字幕刷新失败时可沿用旧转写）。自动识别在元数据后先过 `metadataNoteGate`：`Music` 等娱乐分类且无知识标记直接 skip、不下载字幕/音频也不写缓存；review 不自动 Whisper、不写完整缓存。
   字幕语言：先原声语言（`parseYoutubeJson` 返回的 `language`，自动字幕先找 `<lang>-orig`），再按中英日韩兜底；人工字幕始终优先于自动字幕。
   纯函数（可离线单测）：`parseYoutubeJson(raw)`、`pickYoutubeSubtitle(meta)`、`buildYoutubeChapters(chapters)`、`buildYoutubeContent({meta,id,url,transcript,transcriptSource})`、`youtubeWatchUrl(id)`。`buildYoutubeChapters` 会丢弃空标题、`<Untitled Chapter N>` 和 `Untitled` 占位。
 - `isYoutubeShortsUrl(value)` 只认 YouTube 域名下的 `/shorts/<11 位 ID>`；`observeOnce` 对它直接 skip，`processTitle` 在非 refresh/archiveOnly 时返回 `{ ok:false, code:'youtube-shorts' }`，`POST /api/scan` 返回 400。
@@ -871,16 +908,18 @@ export async function rememberVideo({ config, title, subject, summary, keyPoints
 
 - 独立服务默认 `autoStart: false`，由服务自己控制轮询；`apply` 返回控制器。
 - 独立服务传 `autoStart: false, exposeController: true`，`apply` 返回控制器：
-  `{ start, stop, setPollInterval, setNoteLayout, setEditorPass, setModel, setMnemonEnabled, scan, scanBatch, refreshHistory, retryFailure, rebuildKnowledgePages, resummarizeNote, setNoteType, getReviews, recordReview, askLibrary, renameTag, getStatus, getSnapshot, getHistory, getConfig, getEvents, getLastForeground, onEvent, isReadOnly, isStarted }`。
+  `{ start, stop, setPollInterval, setNoteLayout, setEditorPass, setModel, setMnemonEnabled, scan, scanBatch, refreshHistory, retryFailure, rebuildKnowledgePages, resummarizeNote, setNoteType, listPendingCandidates, confirmPending, ignorePending, getReviews, recordReview, askLibrary, renameTag, getStatus, getSnapshot, getHistory, getConfig, getEvents, getLastForeground, onEvent, isReadOnly, isStarted }`。
 - 控制器的 `ready` 是目录准备完成后结束的 Promise；只读实例不会创建笔记目录。`getStatus()` 与 `getConfig()` 都返回 `readOnly` / `readOnlyReason`（`locked-by-other` / `lock-write-failed` / `lock-stale-unlink-failed` / `state-unreadable`），`getConfig()` 还返回 `readOnlyMessage`，状态消息里同步说明只读原因。
 - `refreshHistory({ limit, onProgress })` 按 createdAt 倒序重跑 state 里的视频，逐条通过共享队列调用 `processTitle({ refresh: true })`；重刷只覆盖笔记，内容与字幕抓取仍复用缓存。返回 `{ ok, total, done, failed, stateSaved, warnings }`，状态保存失败或单篇警告会汇总到 `warnings`；队满时返回 `code:"queue-full"`、实际完成数 `done` 与 `remaining`。
 - 写笔记前先把 `{ key, activeKey, title, subject, source, bvid, videoId, page, url, author, notePath, transcriptPath, createdAt, at }` 写入 `state.pendingVideos` 并落盘；首次落盘失败立即中止，不写笔记。启动后 `reconcilePendingState` 跨学科按 bvid+page / videoId+source 精确匹配（notePath 完全一致优先），唯一命中则从笔记回填 summary/question/answer/tags/concepts/quality/contentType/contentTypeLocked/contentTypeSource（锁定优先 user，否则按 genre=documentary 推 platform，其余 model）/review，合并同一路径的旧记录。其他路径只在确认文件缺失且身份唯一时重新关联，有原文件的各条记录继续保留。恢复后重建索引；扫描不完整或身份有歧义时保留 pending。`ready` 与 `reprobeVault()` 共用同一个恢复任务，首次权限不足时会在重新探测成功后补跑。
 - `state.pendingReviews[notePath] = { review, at }` 用于复习进度崩溃恢复；写入笔记前先落盘 pending，恢复时只有笔记里的 `review` 与 pending 完全一致才写回 state（format 5 读 seen-meta，format 4 读 frontmatter）。
+- `state.pendingCandidates` 是用户待确认候选（与崩溃恢复的 `pendingVideos` 不同）：按 `key` 索引，字段含 `key/activeKey/title/url/source/bvid/videoId/page/author/duration/subject/keywords/confidence/reason/metadataGate/createdAt/lastError`。上限 200，全部保留；自动检测遇到候选不再重复提交。`state.removed` 是已移出笔记的回收站 manifest，按原 `notePath` 索引（二期实现）。
+- `listPendingCandidates({ limit=20, offset=0 })` 返回 `{ items, count, offset, limit, hasMore }`，按 `createdAt` 倒序。`confirmPending(key)` 返回 202 语义的 `{ ok:true, queued:true, key }`；已有笔记时返回 409 `note-exists` 并删除冲突候选，候选成功后删除。`ignorePending(key)` 写 `seen.ignored:true` 后删除候选；候选仍在但 `findExistingNoteForCandidate` 命中（写笔记后 state 落盘失败等）时返回 `{ ok:true, alreadyResolved:true, reason:'generated', notePath }`，绝不改写为 ignored。两者错误码：404 候选不存在，409 只读/忙/已有笔记/pending 已满，429 队列满。
 - `rebuildKnowledgePages()` 按 state 重建索引、概念页、主题页、手册与总览；vault 被熔断时返回 `{ ok:false, blocked:true }`。
 - `resummarizeNote({ notePath })` 读 `资料/字幕/<笔记名>.md` 存档后按 `refresh:true` 重跑该篇；存档明确属于另一篇笔记时拒绝重整理。存档模式传 `archiveOnly:true` + `prefetchedContent`，不重新抓平台内容、不下载音频、不转写，只缺元数据时从原笔记/状态补齐。新笔记写 `contentSource: 'archive'`，并从原笔记的 `transcriptOrigin`（没有该字段时回退 `contentSource`）取原始来源写入 `transcriptOrigin`；质量分按它计算，来源统计用存档字数。已经是 `archive` 且没有记录原始来源的旧笔记无法还原，只标为「更早的字幕存档」。
 - 启动时严格读取状态。已有 `state.json` 无法读取或结构无效时，控制器返回 `readOnlyReason:"state-unreadable"`，保留原文件和知识库索引。维护命令严格读取状态后才允许写入。
 - 视频重生成沿用已登记的笔记路径和学科。多个不同路径对应同一视频时，按视频强制重生成请求返回 `duplicate-video`，指定笔记的存档重整与历史重刷仍可逐篇执行。
-- `scanBatch(inputs)` 和 `refreshHistory({ limit, onProgress })` 在批次结束后合并更新知识库。连续队列任务在空闲前合并重建。`POST /api/scan` 可传 `{ urls, force }`（一次最多 20 个），返回每个失败项目，单条 `{ url, force }` 保留。
+- `scanBatch(inputs)` 和 `refreshHistory({ limit, onProgress })` 在批次结束后合并更新知识库。连续队列任务在空闲前合并重建。`POST /api/scan` 可传 `{ urls, force, userConfirmed }`（一次最多 20 个），返回 saved/pending/skipped/manualOverride/failed 计数与 `failures/pendingItems/skippedItems/manualOverrideItems`；`manual-override-required` 不再计入普通 skipped，供前端逐条显示「仍要整理」。单条 `{ url, force, userConfirmed }` 保留。
 - `getSnapshot()` 的 `duplicateVideos` 列出同一平台身份下的多个笔记路径。
 - 服务的 mnemon 默认关闭，保存明确的开启偏好且本机可用时生效。`SEEN_DISABLE_MNEMON=1` 优先。
 - 服务保存模型设置后同步调用 `setModel({ provider, model })`，后续模型请求和状态快照立即采用新选择。模型和界面设置通过同目录临时文件原子替换，模型配置权限为 `0600`。
@@ -892,7 +931,7 @@ export async function rememberVideo({ config, title, subject, summary, keyPoints
 - `saved` 事件 payload 带 `contentType` / `contentTypeDisplay` / `contentTypeLocked`，面板据此立即显示类型，不用等快照重绘。
 - `askLibrary({ question })` 检索笔记并调用 `answerQuestion`，返回 `{ ok, question, answer, citations, sources }`；笔记库没有命中时返回说明文字而不是报错。
 - `renameTag({ from, to })` 合并主题标签：逐篇 `updateNoteTags` 成功后才改该篇 state 的 `video.tags` 并立即落盘，最后更新 `tagVocabulary` 与 `rebuildKnowledgePages`；类型/概念/学科标签拒绝合并。中途失败返回 `{ ok:false, partial:true, changed, remaining, retryable:true, warnings }`，已改的笔记与 state 保持一致，未处理的保持原样；HTTP `/api/tags/merge` 与 `/api/reviews` 对 `ok || partial` 返回 200 并原样带出 `partial` / `warnings`。
-- 事件类型：`foreground / stable / detected / fetching / progress / content / classified / transcript / summarizing / summarized / saved / skipped / refresh / error / status`。`stable` 的 payload 带 `queueSize`（含正在处理的那条），服务端在 `queueSize > 1` 且来源不是抖音时补发一条「已加入队列」通知。
+- 事件类型：`foreground / stable / detected / fetching / progress / content / classified / transcript / summarizing / summarized / saved / skipped / pending / pending-resolved / pending-failed / pending-full / refresh / error / status`。`stable` 的 payload 带 `queueSize`（含正在处理的那条）和 `automatic`；`detected/classified/progress` 带 `automatic`。自动识别时，服务端只在 `classified.decision === 'auto'` 后发「开始整理」；skip/pending 不发开始/排队通知。`skipped` 带可读 `reason`。
 
 - 配置、状态、日志、轮询、编排、工具注册都在这里。
 - 内部工具名：`course_map_status`、`course_map_scan`、`course_map_check`，由服务构造的 ctx.tools 注册表调用（对应 /api/status、/api/scan、/api/check），不是对外公开 API。

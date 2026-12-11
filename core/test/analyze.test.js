@@ -15,6 +15,8 @@ test('normalizeClassify', () => {
   assert.deepEqual(result.keywords, ['a', 'b'])
   assert.equal(normalizeClassify(null, 'x'), null)
   assert.equal(normalizeClassify({ isCourse: 'false', subject: '娱乐' }, 'x').isCourse, false)
+  assert.equal(normalizeClassify({ subject: '音乐' }, 'x').isCourse, null)
+  assert.equal(normalizeClassify({ isCourse: 'maybe', subject: '音乐' }, 'x').isCourse, null)
 })
 
 test('normalizeSummary', () => {

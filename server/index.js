@@ -239,11 +239,14 @@ engine.onEvent((event) => {
   broadcast(event)
   // 抖音的标签页标题是站点口号，真正标题在页面解析后才有：
   // 等 fetchDouyinContent 发出 metadata 事件再通知，避免通知里出现网站副标题。
-  if (event.type === 'detected' && event.data?.source !== 'douyin') notifyStarted(event.data)
+  if (event.type === 'detected' && event.data?.source !== 'douyin' && !event.data?.automatic) notifyStarted(event.data)
+  // 自动识别要等 gate 判为 auto 才通知；skip/pending 不发“开始整理”或“已加入队列”。
+  // 自动任务可能先转写后分类：不承诺“本地转写中”通知，避免转写完成后才提示。
+  if (event.type === 'classified' && event.data?.automatic && event.data?.decision === 'auto') notifyStarted(event.data)
   // 抖音前台标题是站点口号，排队通知等不到真实标题，留给真正开始时的「开始整理」通知。
-  if (event.type === 'stable' && event.data?.source !== 'douyin' && Number(event.data?.queueSize) > 1) notifyQueued(event.data)
-  if (event.type === 'progress' && event.data?.stage === 'metadata') notifyStarted(event.data)
-  if (event.type === 'progress' && event.data?.stage === 'transcribe') notifyTranscribing(event.data)
+  if (event.type === 'stable' && !event.data?.automatic && event.data?.source !== 'douyin' && Number(event.data?.queueSize) > 1) notifyQueued(event.data)
+  if (event.type === 'progress' && !event.data?.automatic && event.data?.stage === 'metadata') notifyStarted(event.data)
+  if (event.type === 'progress' && !event.data?.automatic && event.data?.stage === 'transcribe') notifyTranscribing(event.data)
   if (event.type === 'saved') {
     log('笔记已生成：' + event.data?.notePath)
     notifySaved(event.data)
@@ -536,6 +539,37 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { ok: true, message, ...data })
     }
 
+    if (pathname === '/api/pending' && req.method === 'GET') {
+      const url = new URL(req.url, 'http://127.0.0.1')
+      const limit = Number(url.searchParams.get('limit')) || 20
+      const offset = Number(url.searchParams.get('offset')) || 0
+      const page = engine.listPendingCandidates({ limit, offset })
+      return json(res, 200, { ok: true, ...page })
+    }
+
+    if (pathname === '/api/pending/confirm' && req.method === 'POST') {
+      const body = await readBody(req)
+      const key = String(body.key || '').trim()
+      if (!key) return json(res, 400, { ok: false, error: '缺少 key' })
+      const result = await engine.confirmPending(key)
+      const data = await snapshot()
+      const status = result.ok
+        ? (result.queued ? 202 : 200)
+        : result.code === 'candidate-not-found' ? 404
+          : result.code === 'queue-full' ? 429
+            : 409
+      return json(res, status, { ...data, result, ...(result.ok ? {} : { error: result.message }) })
+    }
+
+    if (pathname === '/api/pending/ignore' && req.method === 'POST') {
+      const body = await readBody(req)
+      const key = String(body.key || '').trim()
+      if (!key) return json(res, 400, { ok: false, error: '缺少 key' })
+      const result = await engine.ignorePending(key)
+      const data = await snapshot()
+      const status = result.ok ? 200 : result.code === 'candidate-not-found' ? 404 : 409
+      return json(res, status, { ...data, result, ...(result.ok ? {} : { error: result.message }) })
+    }
     if (pathname === '/api/scan' && req.method === 'POST') {
       const body = await readBody(req)
       if (body.urls !== undefined) {
@@ -543,13 +577,16 @@ const server = createServer(async (req, res) => {
           return json(res, 400, { error: '请提供至少一个视频链接' })
         }
         if (body.urls.length > 20) return json(res, 400, { error: '一次最多粘贴 20 个视频链接' })
-        const result = await engine.scanBatch(body.urls.map(url => ({ url: url.trim(), force: Boolean(body.force) })))
-        return json(res, result.ok ? 200 : 409, { ...await snapshot(), result })
+        const result = await engine.scanBatch(body.urls.map(url => ({ url: url.trim(), force: Boolean(body.force), userConfirmed: Boolean(body.userConfirmed) })))
+        const pendingFull = (result.failures || []).some(item => item?.code === 'pending-full')
+        const error = pendingFull ? '待确认已满 200 条：部分视频已处理，其余未加入待确认' : undefined
+        return json(res, result.ok && !pendingFull ? 200 : 409, { ...await snapshot(), result, ...(error ? { error } : {}) })
       }
-      const result = await engine.scan({ title: body.title, url: body.url, force: Boolean(body.force) })
+      const result = await engine.scan({ title: body.title, url: body.url, force: Boolean(body.force), userConfirmed: Boolean(body.userConfirmed) })
       const data = await snapshot()
       const status = result.ok ? 200
         : result.code === 'queue-full' ? 429
+        : result.code === 'pending-full' ? 409
         : ['duplicate-video', 'note-identity-mismatch'].includes(result.code) ? 409
         : (result.code === 'douyin-not-jingxuan' || result.code === 'unsupported-source' || result.code === 'youtube-shorts') ? 400
         : 500

@@ -238,6 +238,7 @@ textarea.url-input { display: block; resize: none; font: inherit; line-height: 1
 .live-card .card-head h2 { color: var(--live-ink); font-size: 19px; }
 .live-card .state { min-height: 26px; padding: 4px 9px; border-color: transparent; background: rgba(231, 241, 227, .1); color: var(--live-muted); font-size: 10.5px; }
 .live-card .state.running { background: rgba(166, 218, 166, .14); color: #d3f1d1; }
+.live-card .state.warning { background: rgba(225, 171, 81, .16); color: #ffe1aa; }
 .foreground { display: flex; gap: 12px; align-items: flex-start; padding: 0 0 19px; border-bottom: 1px solid var(--live-line); }
 .foreground.empty { align-items: center; }
 .foreground .empty-icon { display: grid; place-items: center; flex: 0 0 34px; width: 34px; height: 34px; border-radius: 10px; background: rgba(241, 155, 102, .15); color: #ffbb94; font-size: 17px; }
@@ -496,4 +497,25 @@ textarea.url-input { display: block; resize: none; font: inherit; line-height: 1
 .ask-citation { font-size: 12px; color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
 .ask-loading, .ask-error { margin: 0; font-size: 13px; color: var(--muted); }
 .ask-error { color: #b94a3a; }
+
+.pending-card .sub { margin: 4px 0 0; }
+.pending-list { display: grid; gap: 10px; margin-top: 12px; }
+.pending-item { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 12px; border: 1px solid var(--line, #d9d2c7); border-radius: 12px; background: rgba(255,255,255,.55); }
+.pending-info { min-width: 0; }
+.pending-title { font-weight: 650; line-height: 1.45; word-break: break-word; }
+.pending-meta { margin-top: 4px; font-size: 12px; color: var(--muted, #6f6a62); }
+.pending-link { color: inherit; text-underline-offset: 2px; }
+.pending-reason { margin-top: 5px; font-size: 12px; color: var(--ink, #2f2b26); opacity: .78; }
+.pending-error { margin-top: 5px; font-size: 12px; color: #9b3d2e; }
+.summary-list { margin: 8px 0 10px; padding-left: 20px; font-size: 13px; line-height: 1.6; }
+.batch-confirm-list { list-style: none; padding-left: 0; display: grid; gap: 8px; }
+.batch-confirm-item { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.batch-confirm-label { display: flex; align-items: flex-start; gap: 8px; min-width: 0; flex: 1; cursor: pointer; }
+.batch-confirm-text { word-break: break-word; }
+.batch-confirm-item .button { flex: 0 0 auto; min-height: 32px; padding: 0 10px; font-size: 12px; }
+.pending-actions { display: flex; flex-wrap: wrap; gap: 6px; flex: 0 0 auto; }
+.pending-actions .button { min-height: 37px; padding: 0 13px; font-size: 12px; }
+.pending-ignore { color: var(--muted, #6f6a62); }
+.pending-more { margin-top: 10px; }
+@media (max-width: 720px) { .pending-item { flex-direction: column; } .pending-actions { width: 100%; } }
 

@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 const serverEntry = resolve(dirname(fileURLToPath(import.meta.url)), '../../server/index.js')
 const fixtureKey = 'fixture-key-do-not-use'
 
-async function startFixture({ video = true, videoCount = 1, locked = false, release, envModel = false, damaged = false, mnemon = null } = {}) {
+async function startFixture({ video = true, videoCount = 1, locked = false, release, envModel = false, damaged = false, mnemon = null, pendingCandidates = null } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'seen-server-test-'))
   const vault = join(root, 'vault')
   const stateDir = join(root, 'state')
@@ -42,13 +42,16 @@ async function startFixture({ video = true, videoCount = 1, locked = false, rele
   if (!envModel) await writeFile(join(root, '.seen', 'llm.json'), JSON.stringify({
     provider: 'fixture', baseURL: modelBase + '/v1', model: 'fixture-model', apiKey: fixtureKey,
   }))
+  const initialState = {}
   if (video) {
     const videos = Array.from({ length: videoCount }, (_, index) => {
       const title = index ? '示例视频' + index : '示例视频'
       return { title, subject: '示例', source: 'bilibili', notePath: '视频笔记/笔记/示例/' + title + '.md', createdAt: Date.now() }
     })
-    await writeFile(join(stateDir, 'state.json'), JSON.stringify({ subjects: { 示例: { videos } } }))
+    initialState.subjects = { 示例: { videos } }
   }
+  if (pendingCandidates) initialState.pendingCandidates = pendingCandidates
+  if (Object.keys(initialState).length) await writeFile(join(stateDir, 'state.json'), JSON.stringify(initialState))
   if (damaged) {
     await writeFile(join(stateDir, 'state.json'), '{"subjects":')
     await mkdir(join(vault, '视频笔记'), { recursive: true })
@@ -345,9 +348,35 @@ test('批量链接接口返回每条失败原因，兼容原有单条扫描', as
   assert.equal(data.result.total, 2)
   assert.equal(data.result.failed, 2)
   assert.deepEqual(data.result.failures.map(item => item.code), ['unsupported-source', 'unsupported-source'])
+  assert.deepEqual(data.result.failures.map(item => item.title), ['示例一', '示例二'])
   assert.equal((await post(fixture.base, '/api/scan', { url: '示例' })).status, 400)
   const shorts = await post(fixture.base, '/api/scan', { url: 'https://www.youtube.com/shorts/abc123XYZ_-' })
   assert.equal(shorts.status, 400)
   assert.equal((await shorts.json()).result.code, 'youtube-shorts')
   assert.equal((await post(fixture.base, '/api/scan', { urls: [] })).status, 400)
+})
+
+test('待确认接口列出候选并处理忽略与错误码', async t => {
+  const key = 'youtube:ServerPending1'
+  const fixture = await startFixture({
+    video: false,
+    pendingCandidates: {
+      [key]: { key, title: '待确认测试', url: 'https://youtu.be/ServerPend1', source: 'youtube', videoId: 'ServerPend1', createdAt: 1 },
+    },
+  })
+  t.after(() => fixture.stop())
+  const listed = await fetch(fixture.base + '/api/pending')
+  assert.equal(listed.status, 200)
+  const list = await listed.json()
+  assert.equal(list.count, 1)
+  assert.equal(list.items[0].title, '待确认测试')
+  assert.equal((await post(fixture.base, '/api/pending/confirm', {})).status, 400)
+  assert.equal((await post(fixture.base, '/api/pending/confirm', { key: 'missing' })).status, 404)
+  assert.equal((await post(fixture.base, '/api/pending/ignore', {})).status, 400)
+  assert.equal((await post(fixture.base, '/api/pending/ignore', { key: 'missing' })).status, 404)
+  const ignored = await post(fixture.base, '/api/pending/ignore', { key })
+  assert.equal(ignored.status, 200)
+  assert.equal((await ignored.json()).result.ignored, true)
+  const after = await (await fetch(fixture.base + '/api/pending')).json()
+  assert.equal(after.count, 0)
 })

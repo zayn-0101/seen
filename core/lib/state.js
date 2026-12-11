@@ -6,7 +6,7 @@
  */
 
 import { mkdirSync, readFileSync, statSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { dirname } from 'node:path'
 import { alignSubject } from './subject.js'
 
@@ -29,6 +29,10 @@ export function defaultState() {
     // 崩溃恢复：先落盘的「正在写笔记」与「正在写复习」意图，启动时按身份核对后补状态
     pendingVideos: {},
     pendingReviews: {},
+    // 用户待确认候选；与 pendingVideos（崩溃恢复）不是一回事
+    pendingCandidates: {},
+    // 已移出笔记的回收站 manifest，按原 notePath 索引
+    removed: {},
   }
 }
 
@@ -49,6 +53,48 @@ function normalizeTagVocabulary(value) {
   return result
 }
 
+function normalizePendingCandidates(value) {
+  if (!isPlainObject(value)) return {}
+  const result = {}
+  for (const [key, candidate] of Object.entries(value)) {
+    if (!isPlainObject(candidate)) continue
+    const id = String(key || candidate.key || '').trim()
+    if (!id || id === '__proto__' || id === 'constructor' || id === 'prototype') continue
+    const title = typeof candidate.title === 'string' ? candidate.title.trim() : ''
+    if (!title) continue
+    const createdAt = Number(candidate.createdAt)
+    result[id] = {
+      ...candidate,
+      key: id,
+      activeKey: String(candidate.activeKey || id),
+      title,
+      url: typeof candidate.url === 'string' ? candidate.url : '',
+      source: typeof candidate.source === 'string' ? candidate.source : '',
+      bvid: candidate.bvid == null ? null : String(candidate.bvid),
+      videoId: candidate.videoId == null ? null : String(candidate.videoId),
+      page: Number.isInteger(Number(candidate.page)) && Number(candidate.page) > 0 ? Number(candidate.page) : 1,
+      confidence: Number.isFinite(Number(candidate.confidence)) ? Number(candidate.confidence) : null,
+      gateReason: typeof candidate.gateReason === 'string' ? candidate.gateReason : '',
+      createdAt: Number.isFinite(createdAt) ? createdAt : 0,
+    }
+  }
+  // 200 只是新增候选的硬上限，不在读取时静默删除旧状态；
+  // 否则手工/旧版本留下的候选会直接消失，用户再也看不到。
+  return result
+}
+
+function normalizeRemoved(value) {
+  if (!isPlainObject(value)) return {}
+  const result = {}
+  for (const [notePath, item] of Object.entries(value)) {
+    if (!isPlainObject(item)) continue
+    const path = String(notePath || item.notePath || '').trim()
+    if (!path || path === '__proto__' || path === 'constructor' || path === 'prototype') continue
+    result[path] = { ...item, notePath: path }
+  }
+  return result
+}
+
 /** 把任意输入合并到默认状态结构上，并清洗字段类型 */
 function mergeState(input) {
   const base = defaultState()
@@ -61,6 +107,8 @@ function mergeState(input) {
   merged.tagVocabulary = normalizeTagVocabulary(input.tagVocabulary)
   merged.pendingVideos = isPlainObject(input.pendingVideos) ? { ...input.pendingVideos } : {}
   merged.pendingReviews = isPlainObject(input.pendingReviews) ? { ...input.pendingReviews } : {}
+  merged.pendingCandidates = normalizePendingCandidates(input.pendingCandidates)
+  merged.removed = normalizeRemoved(input.removed)
   merged.lastTitle = typeof input.lastTitle === 'string' ? input.lastTitle : ''
   merged.lastRunAt = normalizeNumber(input.lastRunAt, 0)
   merged.stats = { ...base.stats, ...(isPlainObject(input.stats) ? input.stats : {}) }
@@ -184,8 +232,32 @@ export function restoreStateBackup(statePath, slot) {
   return { path, preservedPath }
 }
 
-/** 生成去重键：优先 bvid / 平台视频 ID，否则标题小写去空白/标点 */
-export function seenKey({ bvid, videoId, source, title, page } = {}) {
+const URL_TRACKING_PARAMS = new Set([
+  'spm_id_from', 'vd_source', 'share_source', 'share_medium', 'share_plat', 'share_tag', 'share_times',
+  'from_source', 'from_spmid', 'buvid', 'unique_k', 'csource', 'timestamp', 'bbid', 'ts',
+])
+
+/** 规范化 URL 用于去重键：去 hash 和跟踪参数，小写主机，保留身份参数（如 p）。 */
+function normalizeSeenUrl(raw) {
+  const text = String(raw ?? '').trim()
+  if (!text) return ''
+  let parsed
+  try {
+    parsed = new URL(text)
+  } catch {
+    return text
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return text
+  parsed.hash = ''
+  parsed.hostname = parsed.hostname.toLowerCase()
+  for (const key of [...parsed.searchParams.keys()]) {
+    if (URL_TRACKING_PARAMS.has(key) || key.startsWith('utm_')) parsed.searchParams.delete(key)
+  }
+  return parsed.toString()
+}
+
+/** 生成去重键：优先 bvid / 平台视频 ID，其次规范化 URL，最后标题小写去空白/标点。 */
+export function seenKey({ bvid, videoId, source, title, page, url } = {}) {
   if (bvid !== null && bvid !== undefined && String(bvid).trim() !== '') {
     const pageNum = Number(page)
     return 'bvid:' + String(bvid).trim() + (Number.isInteger(pageNum) && pageNum > 1 ? ':p' + pageNum : '')
@@ -193,6 +265,8 @@ export function seenKey({ bvid, videoId, source, title, page } = {}) {
   if (videoId !== null && videoId !== undefined && String(videoId).trim() !== '') {
     return String(source || 'video') + ':' + String(videoId).trim()
   }
+  const normalizedUrl = normalizeSeenUrl(url)
+  if (normalizedUrl) return 'url:' + createHash('sha1').update(normalizedUrl).digest('hex').slice(0, 16)
   const normalized = String(title ?? '')
     .normalize('NFC')
     .toLowerCase()
@@ -219,10 +293,16 @@ export function pruneSeen(state, max = 1000) {
   const limit = Number.isFinite(max) && max >= 0 ? Math.floor(max) : 1000
   const keys = Object.keys(state.seen)
   if (keys.length <= limit) return
+  const protectedKeys = keys.filter((key) => {
+    const entry = state.seen[key]
+    return Boolean(isPlainObject(entry) && (entry.ignored === true || entry.removed === true))
+  })
+  const removableKeys = keys.filter((key) => !protectedKeys.includes(key))
   const timeOf = (entry) => (isPlainObject(entry) && typeof entry.at === 'number' && Number.isFinite(entry.at) ? entry.at : 0)
-  keys.sort((a, b) => timeOf(state.seen[a]) - timeOf(state.seen[b]))
-  for (let index = 0; index < keys.length - limit; index += 1) {
-    delete state.seen[keys[index]]
+  removableKeys.sort((a, b) => timeOf(state.seen[a]) - timeOf(state.seen[b]))
+  const overflow = Math.max(0, keys.length - limit)
+  for (let index = 0; index < Math.min(overflow, removableKeys.length); index += 1) {
+    delete state.seen[removableKeys[index]]
   }
 }
 

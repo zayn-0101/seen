@@ -33,6 +33,18 @@ test('seenKey prefers bvid and normalizes title', () => {
   assert.equal(seenKey({ title: '机器学习' }), 'title:机器学习')
 })
 
+test('seenKey falls back to URL for unresolved short links', () => {
+  const first = seenKey({ title: '', url: 'https://b23.tv/abc123' })
+  const second = seenKey({ title: '', url: 'https://b23.tv/xyz789' })
+  assert.match(first, /^url:[0-9a-f]{16}$/)
+  assert.notEqual(first, second)
+  // 分享追踪参数不应该把同一个视频拆成两个 key。
+  assert.equal(
+    seenKey({ title: '', url: 'https://www.bilibili.com/video/BV1xx?spm_id_from=333.999&vd_source=abc' }),
+    seenKey({ title: '', url: 'https://www.bilibili.com/video/BV1xx' })
+  )
+})
+
 test('subject resolution and failure cooldown', () => {
   assert.equal(resolveSubjectName('机器学习', ['机器学习', '前端开发']), '机器学习')
   assert.equal(resolveSubjectName('机器学习基础', ['机器学习']), '机器学习')
@@ -137,4 +149,46 @@ test('状态备份轮换两份已提交的内容，恢复时原样留存损坏�
   const restored = restoreStateBackup(file, 'latest')
   assert.deepEqual(readFileSync(restored.preservedPath), broken)
   assert.equal(loadState(file, { strict: true }).lastTitle, '第二份已提交状态')
+})
+test('pending candidates are normalized and ignored/removed survive pruneSeen', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'seen-state-pending-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'state.json')
+  writeFileSync(file, JSON.stringify({
+    pendingCandidates: {
+      good: { title: ' 待确认 ', source: 'youtube', page: '2', confidence: '0.5', createdAt: 123 },
+      bad: { title: '' },
+      nope: 'not-an-object',
+    },
+    seen: {
+      keepIgnored: { at: 1, ignored: true },
+      keepRemoved: { at: 2, removed: true },
+      dropOld: { at: 3 },
+      dropNew: { at: 4 },
+    },
+  }))
+  const state = loadState(file, { strict: true })
+  assert.equal(Object.keys(state.pendingCandidates).length, 1)
+  assert.equal(state.pendingCandidates.good.title, '待确认')
+  assert.equal(state.pendingCandidates.good.page, 2)
+  assert.equal(state.pendingCandidates.good.confidence, 0.5)
+  pruneSeen(state, 2)
+  assert.ok(state.seen.keepIgnored)
+  assert.ok(state.seen.keepRemoved)
+})
+
+test('old state with more than 200 pending candidates is preserved on load', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'seen-state-pending-overflow-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'state.json')
+  const pendingCandidates = {}
+  for (let i = 0; i < 250; i += 1) {
+    const key = 'youtube:Old' + String(i).padStart(4, '0')
+    pendingCandidates[key] = { key, title: '旧候选 ' + i, source: 'youtube', createdAt: i }
+  }
+  writeFileSync(file, JSON.stringify({ pendingCandidates }))
+  const state = loadState(file, { strict: true })
+  assert.equal(Object.keys(state.pendingCandidates).length, 250)
+  assert.ok(state.pendingCandidates['youtube:Old0000'])
+  assert.ok(state.pendingCandidates['youtube:Old0249'])
 })

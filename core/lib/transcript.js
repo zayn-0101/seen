@@ -326,7 +326,7 @@ async function downloadBilibiliAudio({ url, config = {}, onProgress } = {}) {
  * 每一步的失败原因都放进 detail/attempts，避免再次出现“瞬间返回空、日志里什么都没有”。
  * @returns {Promise<{ text: string, timed: string, source: string, detail: string, attempts?: string[] }>}
  */
-export async function fetchTranscript({ bvid, cid, page = 1, url, title = '', author = '', duration = 0, config = {}, cookieHeader = '', force = false, onProgress, aid = null, subtitleEntries = [] } = {}) {
+export async function fetchTranscript({ bvid, cid, page = 1, url, title = '', author = '', duration = 0, config = {}, cookieHeader = '', force = false, allowWhisper = true, onProgress, aid = null, subtitleEntries = [] } = {}) {
   const attempts = []
   try {
     if (!force) {
@@ -365,6 +365,7 @@ export async function fetchTranscript({ bvid, cid, page = 1, url, title = '', au
     attempts.push('字幕尝试失败：' + (error?.message || error))
   }
   if (config.fetchTranscript === false) return { text: '', timed: '', source: '', detail: '已关闭转写', attempts }
+  if (allowWhisper === false) return { text: '', timed: '', source: '', detail: 'review 模式不自动 Whisper；没有现成字幕', attempts }
 
   // 3) 音频 + 本地 Whisper。
   try {

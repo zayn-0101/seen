@@ -918,3 +918,20 @@
 - 安装：`/Applications/Seen.app` 版本 0.5.25，旧版备份 `~/.seen/install-backups/Seen.app.20261208-134728`；重启后主进程 PID 35429 / 服务 35441；`POST /api/check` 13 项全 ok，foreground 为「前台检测可用（原生 AX，当前前台：微信）」；快照来源 `ax-snapshot`。
 - GitHub Release：<https://github.com/zayn-0101/seen/releases/tag/v0.5.25>，资产 `Seen-v0.5.25.dmg` 已上传（state uploaded，digest `sha256:e51397b2d711333043b25e42627ad01469343808b22ed8780c58161c5dd6c892`，size 89,305,900，与本地一致），已确认为 Latest。
 - 已知限制：medium 修正（如 `古代日本朝 安南→古代日本朝鲜 安南`）默认不应用；带时间轴字幕的修正若跨行可能命不中；接地规则仍可能丢弃少数合法但未在字幕中逐字出现的短词。
+
+## 2026-12-11 非知识视频 gate 一期实现（未发布）
+
+- 背景：自动轮询会把 YouTube 唱歌视频等非知识内容写成笔记；三方对抗审计后确定「平台元数据 gate + 模型三态 + 待确认 + 菜单栏可见」一期方案。
+- 新增 `core/lib/note-gate.js`：YouTube Music、B 站音乐/娱乐/鬼畜叶子分区（tid/tname 双轨）在无中英知识标记时硬跳过；有标记进入 review。B 站 `96`（星海）和 `217`（动物圈父区）不按娱乐处理；补 `71/262/263/264/266/267`；`127`（鬼畜教程演示）和 `244`（音乐教学）始终 review。`classifyNoteDecision` 只把 isCourse=true 视为知识，false 跳过，null/缺失进 pending；不设 confidence 阈值。
+- B 站：`fetchContent` 透传叶子 `categoryId`，在抓字幕/弹幕/评论前执行 gate；自动模式 skip 时返回 metadata-only content，不写笔记。view 取不到分区时回退 search 的 category/categoryId（searchVideo 解析 `typeid`/`typename`），两者都缺时按 review 并记 `gate.category.missing`，不再静默 allow；手动/force/confirmed 不被 gate 截断；`confirmed` 走 `automatic && !force && !confirmed` 三条件。
+- YouTube：`YOUTUBE_CACHE_VERSION=3`，缓存保存 categories/knowledgeGate；缓存命中也重新跑 gate，旧 v2 缓存重取元数据；review 不自动 Whisper、不写完整缓存；confirmed 且缓存缺 transcript 时重取元数据。review 是单次带字幕证据分类，不实现“先分类再抓字幕后二次分类”。
+- 分类：`normalizeClassify` 的 isCourse 改为 true/false/null，缺失不再默认 true；`buildClassifyPrompt` 注入 categories 与最多 1500 字字幕片段，并标注为素材而非指令。
+- pending：state 增加 `pendingCandidates`（200 是新增硬上限，旧状态超过 200 全部保留，不静默删除）与 `removed` 占位；候选按 key/activeKey/observedKey 三键，写笔记成功、忽略、跳过时清理。短链没有 bvid/videoId 时 seenKey 回退规范化 URL，抓取后 bvid 复查不再静默跳过 `userConfirmed` 的手动确认（有笔记返回 note-exists，忽略/移出允许继续；命中时写 URL 别名，避免下一轮重复抓取）。启动 reconcile 清理与 seen/subjects 冲突的候选并重建 `pendingFullKeys`/`pendingFullAtBoot`；达到 200 后只按已登记的候选 key 抑制重复轮询，新视频仍会正常抓取和分类：明确知识视频照常生成笔记，只有需要新增候选时才返回 `pending-full`，同一 key 下一次轮询起以 `pending-full-suppressed` 抑制。手动/确认路径仍可触发 `pending-full`。`getSnapshot` 返回第一页 20 条 + `pendingCount` + `pendingHasMore`。
+- state 是笔记存在性的权威来源：`findExistingNoteForCandidate` 不读 vault；笔记被外部删除时由 `npm run self-check` 报 `state-note-missing` 提示修复，不在 gate 中同步扫描 vault。
+- 面板：新增「待确认」卡片，支持整理/以后都不自动整理、加载更多、processing 状态；时间线显示跳过原因。手动 scan 命中 ignored/isCourse:false 时显示「仍要整理」按钮，二次调用带 `userConfirmed`；手动 scan 命中 pending 直接按已确认继续；批量结果分开显示笔记/待确认/跳过/失败四类；批量命中手动 override 时逐条显示标题与 checkbox，默认不勾选，可单条确认或只整理勾选项。菜单栏 status 增加 `pendingCount`，badge 显示待确认数量，状态卡可点击打开面板。
+- 通知：自动任务等 `classified.decision=auto` 后才发「开始整理」；skip/pending 不发开始/排队通知。自动任务不承诺「本地转写中」通知（B 站图文抓取拿不到可对齐的转写键，YouTube/抖音转写又早于分类），手动 scan/force/refresh/archiveOnly 仍即时发转写通知。
+- 手动路径：seen 命中 isCourse:false/ignored/removed 且非 userConfirmed 时返回 `manual-override-required`；确认后用 userConfirmed 重跑。confirm 通过 202 入队，失败保留候选并记录 lastError；已有笔记时返回 409 note-exists + notePath，前端用返回快照刷新；ignore 候选不存在但已有 notePath 时返回 200 alreadyResolved/generated；ignore/confirm 都先 save 成功再发 resolved，失败恢复候选。
+- 验证：`cd core && node --test` **509 tests / 509 pass**；`npm run check` **136 个文件通过**；`npm run self-check` **63 篇错误 0 警告 0**，索引 992 条双链 / 手册 12 篇；`cd menubar && ./build.sh` 通过。
+- 新增测试：`core/test/note-gate.test.js`（20 项，含 96/217 allow、新补娱乐叶子 skip、127/244 review、category marker、未知分区 review、空 tname 叶子 tid）、`core/test/pending-gate.test.js`（9 项：自动 pending/confirm/ignore/手动确认/忽略后二次确认/手动 override 重新分类/200 上限与重复抑制/重启满 200 抑制/满 200 时明确知识视频仍生成）、`core/test/b23-postfetch.test.js`（b23 抓取后 manual-override-required、userConfirmed 继续、URL 别名去重）、`core/test/bilibili-skip.test.js`（B 站自动 skip 不抓评论/播放器）、`core/test/bilibili-search.test.js`（search typeid/typename）、`core/test/server-integration.test.js`（批量标题回退、/api/pending 列表与错误码）、`core/test/reconcile-pending.test.js`（崩溃恢复）；state、analyze、youtube 测试补充 URL seenKey、旧 pending >200 保留、isCourse null、categories 与 cache v3。
+- 浏览器 UI 手工验收（临时服务，端口 4781）：将已忽略的 `youtu.be/IgnoredUI01` 手动粘贴后，页面返回「需要确认」并显示「仍要整理」按钮；截图 `/tmp/seen-manual-override-ui.png`。
+- 未完成：移出笔记/回收站/恢复/相关链接（二期）；真实 B 站/YouTube 端到端样本；未提交、未发版，`package.json` 仍为 0.5.25。

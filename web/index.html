@@ -117,6 +117,14 @@
             <div class="timeline"><div class="timeline-head"><span>最近活动</span><span id="lastPoll">尚未轮询</span></div><ol id="events" class="events"></ol></div>
           </section>
 
+          <section id="pendingCard" class="live-card pending-card" aria-labelledby="pendingTitle" hidden>
+            <div class="card-head">
+              <div><p class="section-kicker">NEEDS A DECISION</p><h2 id="pendingTitle">待确认</h2><p class="sub">系统不确定是不是知识视频；确认后才写笔记。</p></div>
+              <span id="pendingCount" class="state stopped">0 个</span>
+            </div>
+            <div id="pendingList" class="pending-list"></div>
+            <button id="pendingMore" type="button" class="button ghost pending-more" hidden>加载更多</button>
+          </section>
           <section id="failuresCard" class="live-card" aria-labelledby="failuresTitle" hidden>
             <div class="card-head">
               <div><p class="section-kicker">FAILED</p><h2 id="failuresTitle">失败记录</h2></div>

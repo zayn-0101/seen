@@ -14,6 +14,7 @@
  */
 
 import { normalizePublishedAt } from './dates.js'
+import { metadataNoteGate, METADATA_GATE } from './note-gate.js'
 
 export const BILI_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
@@ -542,7 +543,7 @@ function parseTags(value) {
 
 /**
  * 按标题搜索 B 站视频；相似度 < 0.5 返回 null。
- * 返回 { bvid, aid, title, desc, tags }。
+ * 返回 { bvid, aid, title, desc, tags, category, categoryId }。
  */
 export async function searchVideo(title) {
   const keyword = String(title ?? '').trim()
@@ -577,6 +578,9 @@ export async function searchVideo(title) {
     title: stripHtml(best.title),
     desc: stripHtml(best.description ?? best.desc ?? ''),
     tags: parseTags(best.tag ?? best.tags),
+    // 搜索接口没有 view 时也要保留分区，否则知识 gate 会把未知分区当成 allow。
+    categoryId: toNumber(best.typeid),
+    category: String(best.typename ?? '').trim(),
   }
 }
 
@@ -848,6 +852,8 @@ function emptyContent(overrides = {}) {
     owner: '',
     genre: '',
     category: '',
+    categoryId: null,
+    knowledgeGate: '',
     stat: {},
     transcript: '',
     transcriptSource: '',
@@ -868,7 +874,7 @@ function emptyContent(overrides = {}) {
  */
 export async function fetchContent(input = {}) {
   const options = input && typeof input === 'object' ? input : { ref: input }
-  const { ref, title, fetchContent: withContent = true, cookieHeader = '', commentLimit = 20 } = options
+  const { ref, title, fetchContent: withContent = true, cookieHeader = '', commentLimit = 20, automatic = false, force = false, confirmed = false } = options
   const refText = typeof ref === 'string' ? ref.trim() : ''
   const titleText = typeof title === 'string' ? title.trim() : ''
 
@@ -920,6 +926,7 @@ export async function fetchContent(input = {}) {
         tags: search?.tags || [],
         genre: bangumi?.genre || '',
         category: bangumi?.category || search?.category || '',
+        categoryId: bangumi?.categoryId ?? search?.categoryId ?? null,
       })
     }
 
@@ -936,6 +943,7 @@ export async function fetchContent(input = {}) {
         tags: search?.tags || [],
         genre: bangumi?.genre || '',
         category: bangumi?.category || search?.category || '',
+        categoryId: bangumi?.categoryId ?? search?.categoryId ?? null,
         duration: bangumi?.duration || 0,
         publishedAt: bangumi?.publishedAt || '',
         stat: bangumi?.stat && typeof bangumi.stat === 'object' ? bangumi.stat : {},
@@ -958,6 +966,46 @@ export async function fetchContent(input = {}) {
       ? view.stat
       : (bangumi?.stat && typeof bangumi.stat === 'object' ? bangumi.stat : {})
 
+    const fetchedTags = search?.tags?.length ? search.tags : await fetchTags(bvid).catch(() => [])
+    const tags = fetchedTags.length ? fetchedTags : []
+    const category = view?.category || bangumi?.category || search?.category || ''
+    const categoryId = view?.categoryId ?? bangumi?.categoryId ?? search?.categoryId ?? null
+    if (!category && categoryId === null) {
+      logger.log('gate.category.missing bvid=' + JSON.stringify(bvid) + ' title=' + JSON.stringify(displayTitle))
+    }
+    const finalTitle = buildBiliDisplayTitle({ seriesTitle: view?.title || bangumi?.showTitle || displayTitle, part, page: p })
+    const metadataGate = metadataNoteGate({
+      source: 'bilibili',
+      categoryId,
+      category,
+      title: finalTitle,
+      desc,
+      tags,
+    })
+    if (automatic && !force && !confirmed && metadataGate.decision === METADATA_GATE.SKIP) {
+      return emptyContent({
+        matched: true,
+        bvid,
+        aid,
+        cid,
+        page: p,
+        part,
+        url: resolvedUrl || canonicalVideoUrl(bvid, p),
+        duration: Number(view?.duration) || bangumi?.duration || 0,
+        publishedAt: bangumi?.publishedAt || view?.publishedAt || '',
+        title: finalTitle,
+        desc,
+        tags,
+        owner,
+        genre: bangumi?.genre || '',
+        category,
+        categoryId,
+        stat,
+        knowledgeGate: metadataGate.decision,
+        fetchStats: { desc: desc.length, tags: tags.length, transcript: 0, danmaku: 0, comments: 0, totalDanmaku: Number(stat?.danmaku) || 0, totalComments: Number(stat?.reply) || 0 },
+      })
+    }
+
     let playerInfo = { needLoginSubtitle: false, subtitles: [], viewPoints: [] }
     try {
       playerInfo = await fetchPlayerInfo(bvid, cid, { cookieHeader })
@@ -977,15 +1025,13 @@ export async function fetchContent(input = {}) {
     const pickedSubtitle = pickSubtitleEntry(subtitleEntries, { aid, cid })
     const pickedSubtitleSource = pickedSubtitle ? subtitleSourceFromEntry(pickedSubtitle) : ''
 
-    const [fetchedTags, transcript, danmaku, comments] = await Promise.all([
-      search?.tags?.length ? Promise.resolve(search.tags) : fetchTags(bvid).catch(() => []),
+    const [transcript, danmaku, comments] = await Promise.all([
       // 优先 wbi/v2 的 AI 字幕；pickSubtitleEntry 会校验 AI 字幕 URL 的 aid+cid，
       // 避免 player/v2 在部分登录态下返回“最近观看视频”的字幕。
       fetchSubtitle(view, { entries: subtitleEntries, aid, cid, cookieHeader }).catch(() => ''),
       cid ? fetchDanmaku(cid).catch(() => []) : Promise.resolve([]),
       aid ? fetchComments(aid, { limit: commentLimit, cookieHeader }).catch(() => []) : Promise.resolve([]),
     ])
-    const tags = fetchedTags.length ? fetchedTags : []
     const transcriptSource = transcript ? (pickedSubtitleSource || 'up-subtitle') : ''
 
     return emptyContent({
@@ -998,12 +1044,14 @@ export async function fetchContent(input = {}) {
       url: resolvedUrl || canonicalVideoUrl(bvid, p),
       duration: Number(view?.duration) || bangumi?.duration || 0,
       publishedAt: bangumi?.publishedAt || view?.publishedAt || '',
-      title: buildBiliDisplayTitle({ seriesTitle: view?.title || bangumi?.showTitle || displayTitle, part, page: p }),
+      title: finalTitle,
       desc,
       tags,
       owner,
       genre: bangumi?.genre || '',
-      category: view?.category || bangumi?.category || '',
+      category,
+      categoryId,
+      knowledgeGate: metadataGate.decision,
       stat,
       transcript,
       transcriptSource,

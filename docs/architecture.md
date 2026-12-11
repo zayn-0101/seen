@@ -17,14 +17,14 @@
   → 推入共享串行队列（process-queue.js，按 bvid/videoId/source/title/page 去重，最多 8 条；前面有任务时服务端补发「已加入队列」通知，抖音除外）
   → processTitle()（自动识别、手动扫描、失败重试、重刷历史、字幕重整共用队列，一次只跑一条）
       → session.getBilibiliCookieHeader()（yt-dlp 将浏览器 Cookie 写入临时文件，读取后清理）
-      → fetchContent()：
-          → URL/BV/番剧 ep 直取 view（title/desc/tags/pages/cid/subtitle）
-          → 无 URL 时 searchVideo(title) + 相似度 ≥0.5
-          → fetchPlayerInfo()：优先 /x/player/wbi/v2 取 AI 字幕列表 + view_points 章节
-          → 并发抓弹幕（≤150）与评论（登录态最多 100，默认 50）
-      → transcript.fetchTranscript()：播放器字幕（校验 AI 字幕 URL 的 aid+cid）→ yt-dlp SRT → 下载音频 + 本地 Whisper 转写
-      → classify()：LLM JSON → {isCourse, subject, title, keywords}
-      → 非课程：markSeen，静默
+      → fetchContent() / fetchYoutubeContent()：
+          → 先取元数据（标题/简介/标签/分区/categories）
+          → 自动模式先跑 metadataNoteGate()：YouTube Music、B 站音乐/娱乐/鬼畜叶子分区无知识标记 → 返回 knowledgeGate=skip，不抓字幕；有标记 → review
+          → 非 skip 才抓字幕/弹幕/评论
+      → transcript.fetchTranscript()：播放器字幕（校验 AI 字幕 URL 的 aid+cid）→ yt-dlp SRT → 下载音频 + 本地 Whisper 转写；review 时 allowWhisper=false
+      → classify()：LLM JSON → {isCourse, subject, title, keywords, confidence}；isCourse 可为 null
+      → classifyNoteDecision()：auto / skip / pending；pending 写入 state.pendingCandidates 并结束，不写笔记
+      → 非知识：markSeen，静默
       → proofreadTranscript()：只对 AI 字幕/Whisper/自动字幕，按块校对专名与术语；缓存到 stateDir/proofread，失败块保留原文；原始字幕存档仍写原文
       → summarize()：LLM JSON → {summary, question, answer, keyPoints, reviewCards, concepts, numbers, template, quotes, terms, resources, contentType, typeConfidence, typeReason, contentTypeSource, structureEvidence, tags, discussion, mnemonSummary}
       → groundSummary()：概念/术语/资源/原话/关键数字必须能在标题、简介或校对后字幕中找到依据，否则丢弃并记录 dropped

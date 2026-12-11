@@ -26,13 +26,14 @@ renameTag({ from, to }) / getStatus() / getSnapshot() / getHistory() / getConfig
 onEvent(fn) / isReadOnly() / isStarted()
 ```
 
-事件类型：`foreground / stable / detected / fetching / progress / content / classified / transcript / summarizing / summarized / saved / skipped / refresh / error / status`。
+事件类型：`foreground / stable / detected / fetching / progress / content / classified / transcript / summarizing / summarized / saved / skipped / pending / pending-resolved / pending-failed / pending-full / refresh / error / status`。
 
 ## 主要模块（节选）
 
 | 目录 | 职责 |
 |---|---|
-| `lib/index.js` | 编排：轮询、去重、分类、总结、写入 |
+| `lib/index.js` | 编排：轮询、去重、分类、gate、待确认、总结、写入 |
+| `lib/note-gate.js` | 平台娱乐分区 gate 与知识/娱乐/不确定三态判定 |
 | `lib/source.js` `douyin.js` `bilibili.js` `youtube.js` | 平台识别与内容抓取 |
 | `lib/transcript.js` | 字幕获取、SRT 解析、时间轴 |
 | `lib/proofread.js` | 自动字幕专名校对：分块、置信度、缓存、失败回退原文 |

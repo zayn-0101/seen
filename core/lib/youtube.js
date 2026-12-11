@@ -19,10 +19,11 @@ import { buildTimedTranscript, parseSrtSegments } from './transcript.js'
 import { normalizePublishedAt } from './dates.js'
 import { ensureFfmpeg, ensureWhisperModel, estimateTranscribeMinutes, findFfmpeg, transcribeAudio } from './whisper.js'
 import { extractYoutubeId, sourceLabel } from './source.js'
+import { metadataNoteGate, METADATA_GATE } from './note-gate.js'
 
 const execFileP = promisify(execFile)
 const CACHE_DIR = join(homedir(), '.seen', 'cache', 'youtube')
-const YOUTUBE_CACHE_VERSION = 2
+const YOUTUBE_CACHE_VERSION = 3
 const META_TIMEOUT_MS = 120000
 const SUB_TIMEOUT_MS = 120000
 const MEDIA_TIMEOUT_MS = 600000
@@ -36,13 +37,17 @@ const AUTO_LANGS = ['zh-Hans', 'zh-CN', 'zh', 'zh-TW', 'zh-Hant', 'zh-HK', 'en',
 // 默认 client 取媒体直链常被 403，tv / web_embedded 明显更宽松。
 const MEDIA_CLIENT_ARGS = ['--extractor-args', 'youtube:player_client=tv,web_embedded']
 
-function cachePath(id) {
-  return join(CACHE_DIR, String(id) + '.json')
+function cacheRoot(config = {}) {
+  return String(config.youtubeCacheDir || CACHE_DIR)
+}
+
+function cachePath(id, config = {}) {
+  return join(cacheRoot(config), String(id) + '.json')
 }
 
 function readCache(id, config = {}) {
   try {
-    const file = cachePath(id)
+    const file = cachePath(id, config)
     if (!existsSync(file)) return null
     const days = Number(config.youtubeCacheDays ?? 30)
     const maxAge = (Number.isFinite(days) && days > 0 ? days : 30) * 24 * 60 * 60 * 1000
@@ -54,10 +59,10 @@ function readCache(id, config = {}) {
   } catch { return null }
 }
 
-function writeCache(id, content) {
+function writeCache(id, content, config = {}) {
   try {
-    mkdirSync(CACHE_DIR, { recursive: true })
-    writeFileSync(cachePath(id), JSON.stringify({ version: YOUTUBE_CACHE_VERSION, content, savedAt: new Date().toISOString() }, null, 2), 'utf8')
+    mkdirSync(cacheRoot(config), { recursive: true })
+    writeFileSync(cachePath(id, config), JSON.stringify({ version: YOUTUBE_CACHE_VERSION, content, savedAt: new Date().toISOString() }, null, 2), 'utf8')
   } catch { /* 缓存失败不影响主流程 */ }
 }
 
@@ -98,6 +103,7 @@ export function parseYoutubeJson(raw) {
     publishedAt: normalizePublishedAt(data.upload_date || data.release_date || data.timestamp),
     desc: String(data.description || '').trim(),
     tags: Array.isArray(data.tags) ? data.tags.map(String).filter(Boolean) : [],
+    categories: Array.isArray(data.categories) ? data.categories.map(String).filter(Boolean) : [],
     isLive: Boolean(data.is_live),
     thumbnail: String(data.thumbnail || ''),
     chapters: buildYoutubeChapters(data.chapters),
@@ -293,6 +299,8 @@ export function buildYoutubeContent({ meta = {}, id, url, transcript = '', timed
     owner: String(meta.author || '').trim(),
     desc,
     tags,
+    categories: Array.isArray(meta.categories) ? meta.categories : [],
+    knowledgeGate: String(meta.knowledgeGate || ''),
     duration: Number(meta.duration) || 0,
     publishedAt: String(meta.publishedAt || ''),
     chapters,
@@ -319,7 +327,7 @@ export function buildYoutubeContent({ meta = {}, id, url, transcript = '', timed
  * 抓取 YouTube 视频内容。
  * @param {{ url?: string, title?: string, config?: object, force?: boolean, onProgress?: Function }} input
  */
-export async function fetchYoutubeContent({ url = '', title = '', config = {}, force = false, onProgress } = {}) {
+export async function fetchYoutubeContent({ url = '', title = '', config = {}, force = false, automatic = false, confirmed = false, onProgress } = {}) {
   const id = extractYoutubeId(url)
   if (!id) throw new Error('无法从链接中识别 YouTube 视频 ID')
   let staleCache = null
@@ -329,7 +337,20 @@ export async function fetchYoutubeContent({ url = '', title = '', config = {}, f
       const content = hit.content
       // 旧缓存没有 timedTranscript 字段时重建一次，否则无章节视频切不出逻辑段
       const complete = hit.version >= YOUTUBE_CACHE_VERSION && typeof content.timedTranscript === 'string'
-      if (complete) {
+      if (complete && confirmed && !content.transcript) {
+        staleCache = content
+      } else if (complete) {
+        const cachedGate = metadataNoteGate({
+          source: 'youtube',
+          categories: content.categories,
+          title: content.title,
+          desc: content.desc,
+          tags: content.tags,
+        })
+        if (automatic && !force && !confirmed && cachedGate.decision === METADATA_GATE.SKIP) {
+          if (onProgress) onProgress({ stage: 'cache', message: '命中 YouTube 缓存（元数据判定跳过）', videoId: id })
+          return { ...content, knowledgeGate: cachedGate.decision }
+        }
         if (onProgress) onProgress({ stage: 'cache', message: '命中 YouTube 缓存', videoId: id })
         return content
       }
@@ -347,11 +368,25 @@ export async function fetchYoutubeContent({ url = '', title = '', config = {}, f
   } catch (error) {
     if (staleCache) {
       if (onProgress) onProgress({ stage: 'cache', message: 'YouTube 信息刷新失败，沿用旧缓存', videoId: id })
-      return staleCache
+      // 旧缓存没有 categories，不能当成 allow；交给上层按 review 再判断。
+      return { ...staleCache, knowledgeGate: METADATA_GATE.REVIEW }
     }
     throw error
   }
   if (meta.isLive) throw new Error('该 YouTube 视频正在直播，暂不处理')
+
+  const metadataGate = metadataNoteGate({
+    source: 'youtube',
+    categories: meta.categories,
+    title: meta.title,
+    desc: meta.desc,
+    tags: meta.tags,
+  })
+  meta.knowledgeGate = metadataGate.decision
+  if (automatic && !force && !confirmed && metadataGate.decision === METADATA_GATE.SKIP) {
+    return buildYoutubeContent({ meta, id, url: watchUrl })
+  }
+  const reviewMode = automatic && !confirmed && metadataGate.decision === METADATA_GATE.REVIEW
 
   let transcript = ''
   let timedTranscript = ''
@@ -384,7 +419,7 @@ export async function fetchYoutubeContent({ url = '', title = '', config = {}, f
     if (onProgress) onProgress({ stage: 'cache', message: '字幕刷新失败，沿用旧转写', videoId: id })
   }
 
-  if (!transcript && config.fetchTranscript !== false) {
+  if (!transcript && config.fetchTranscript !== false && !reviewMode) {
     try {
       const modelReady = await ensureWhisperModel(config)
       if (!modelReady.ok) throw new Error(modelReady.error || '未找到可用的 Whisper 模型')
@@ -440,6 +475,7 @@ export async function fetchYoutubeContent({ url = '', title = '', config = {}, f
   }
 
   const content = buildYoutubeContent({ meta, id, url: watchUrl, transcript, timedTranscript, transcriptSource })
-  writeCache(id, content)
+  // review/no-Whisper 不写完整缓存；skip 分支已在上面直接 return。
+  if (!reviewMode) writeCache(id, content, config)
   return content
 }

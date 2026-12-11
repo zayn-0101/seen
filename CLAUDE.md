@@ -87,6 +87,7 @@ node server/index.js            # 独立服务，默认 http://127.0.0.1:4780
 - 服务启动时 Magpie 可能还没就绪：模型解析会重试几次；仍没有模型就先用 null 启动（面板提示「模型未配置」），不能让空字符串让 resolveConfig 抛错退出。
 - macOS 通知分四个主节点（开始整理 / 本地转写含预计耗时 / 笔记已生成 / 处理失败），队列前面还有任务时额外补一条「已加入队列」（仅非抖音：抖音前台标题是站点口号，等开始整理时才有真实标题）；中间步骤只在面板显示。通知标题固定是视频标题，副标题是「拾影 · 平台 · 阶段」，平台不再单独占一行；抖音标签页标题是站点口号，所以「开始整理」等 `onProgress` 的 metadata 事件拿到真实标题后再发。菜单栏应用运行时由 app 自己的 `UNUserNotificationCenter` 投递（服务端通过 SSE `notification` 事件转发，并设 `SEEN_DISABLE_NOTIFY=1` 关闭 osascript 兜底）；独立运行服务时仍用 osascript，`SEEN_DISABLE_NOTIFY=1` 可关。
 - 自动识别、手动扫描、失败重试、历史重刷与字幕重整共用串行队列，最多等待 8 条。自动识别按视频去重。停止轮询会清空等待中的自动任务，已提交的手动操作继续执行。
+- 非知识视频 gate（format 5 一期）：自动识别先按平台元数据判断。YouTube `categories` 含 `Music`、B 站叶子 `categoryId`/`tname` 命中音乐/娱乐/鬼畜分区时，若标题/简介/标签没有中英知识标记（教学、讲解、乐理、theory、tutorial 等）则直接 skip，不抓字幕/弹幕/评论、不写笔记；有标记则进入 review。`core/lib/note-gate.js` 的 `classifyNoteDecision` 把分类结果分为 auto/skip/pending：`isCourse=true` 才 auto；`false` skip；`null`/缺失 pending；confidence 只记录，不设阈值。pending 候选存 state.pendingCandidates（独立于 pendingVideos/pendingReviews），上限 200，面板第一页 20 条、`pendingCount`/`pendingHasMore` 进快照；菜单栏显示待确认数量。自动任务只在 `classified.decision=auto` 后发「开始整理」，skip/pending 不发通知。手动 scan 命中 ignored/isCourse:false/removed 先返回 `manual-override-required`，用户确认后再用 `userConfirmed` 重跑；confirm 用 202 入队，成功后清候选。移出笔记、回收站与恢复属于二期，尚未实现。
 - B 站番剧 ep 单集没有 BV 号：自动识别阶段先经 PGC 接口解析为 bvid（成功缓存 10 分钟、失败缓存 60 秒）再按视频去重；`ss` 季页面不处理，解析失败时仍可由 fetchContent 兜底。
 - 写入型维护命令复用与服务相同的 `instance.lock`。取得锁后再读状态或笔记，预演可以在服务运行时执行。状态保存保留最近两份已确认的快照，恢复命令默认预览。
 - 重生成、历史重刷与字幕重整沿用已有笔记的学科和路径。历史重复项可以按视频身份查看，链接处理由用户决定。
@@ -124,7 +125,7 @@ node server/index.js            # 独立服务，默认 http://127.0.0.1:4780
 - YouTube Shorts（`youtube.com/shorts/<id>`）不处理：前台识别直接跳过，手动粘贴返回 `youtube-shorts`；历史重刷和存档重整仍允许维护已有笔记。`youtu.be` 和 `watch?v=` 无法仅凭 URL 区分 Shorts，这类链接仍按普通视频处理。
 - 抖音精选依赖无头 Chrome（解析 SSR `RENDER_DATA`，带 UA/中文 locale/反自动化参数，首次失败等 800ms 重试一次，验证页与作品不存在分别给明确提示）、ffmpeg、whisper-cli 和本地模型；不保存抖音 Cookie；只取评论/弹幕总数，不抓正文。只处理 `/jingxuan` 精选页；普通 `/video/<id>` 在自动检测与手动粘贴时都拒绝，历史重刷（refresh）例外。
 - YouTube 走本机 yt-dlp：`-J` 取元数据；字幕按「人工优先自动」且先原声语言（`parseYoutubeJson` 的 `language`，自动字幕先找 `<lang>-orig`），再按中英日韩兜底；都没有则下载音频本地转写（下载音频必须加 `--extractor-args "youtube:player_client=tv,web_embedded"`，默认 client 常 403）；不读取浏览器 Cookie，不用 YouTube Data API。
-- YouTube 自动字幕接口限制严格（实测多为 429），实际常落到本地转写；结果缓存 `~/.seen/cache/youtube/<id>.json`（`youtubeCacheDays`，默认 30 天，缓存带 version 2，缺 `timedTranscript` 的旧缓存会重建并沿用旧转写）。抖音缓存同样 30 天（`douyinCacheDays`）。
+- YouTube 自动字幕接口限制严格（实测多为 429），实际常落到本地转写；结果缓存 `~/.seen/cache/youtube/<id>.json`（`youtubeCacheDays`，默认 30 天，缓存带 version 3 与 `categories`；version 2 旧缓存会重取元数据，缺 `timedTranscript` 的旧缓存会重建并沿用旧转写）。非知识 gate 在缓存命中时也会用缓存的 `categories` + 标题/简介/标签重算；旧缓存缺 `categories` 时不能当成 allow。抖音缓存同样 30 天（`douyinCacheDays`）。
 - 外部工具统一策略：「配置 → PATH → `~/.seen/bin` → 常见路径」，系统已装的优先、不会被覆盖：
   - yt-dlp：GitHub releases 官方二进制（37MB），fetch 失败回退 curl；官方失败按 `SEEN_GH_MIRROR`（默认 ghproxy.net / gh-proxy.com）镜像重试；下载后必须用官方 `SHA2-256SUMS` 校验，任何来源取不到校验值或校验不通都中止；
   - ffmpeg：ffmpeg-static 静态二进制（45MB，固定 `b6.1.1`），同样官方 → 镜像；下载后必须匹配内置 SHA256，不匹配中止；

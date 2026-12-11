@@ -31,6 +31,9 @@ CLAUDE.local.md
 .idea/
 *.swp
 
+# AgentTeams 本地运行状态
+.agent-teams/
+
 # 浏览器自动化截图
 .playwright-mcp/
 

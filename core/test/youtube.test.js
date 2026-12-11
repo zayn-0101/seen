@@ -1,8 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   buildYoutubeChapters,
   buildYoutubeContent,
+  fetchYoutubeContent,
   parseYoutubeJson,
   pickYoutubeSubtitle,
   youtubeWatchUrl,
@@ -18,6 +22,7 @@ const META_JSON = JSON.stringify({
   upload_date: '20231118',
   description: 'This is the first video in a series.',
   tags: ['neural network', 'deep learning'],
+  categories: ['Education'],
   thumbnail: 'https://i.ytimg.com/vi/aircAruvnKk/maxresdefault.jpg',
   chapters: [
     { start_time: 67, title: 'Series preview' },
@@ -68,6 +73,7 @@ test('parseYoutubeJson normalises yt-dlp output', () => {
   assert.equal(meta.duration, 1120)
   assert.equal(meta.publishedAt, '2023-11-18')
   assert.equal(meta.tags.length, 2)
+  assert.deepEqual(meta.categories, ['Education'])
   assert.equal(meta.thumbnail, 'https://i.ytimg.com/vi/aircAruvnKk/maxresdefault.jpg')
   assert.deepEqual(meta.chapters, [
     { from: 0, content: 'Introduction example' },
@@ -120,6 +126,7 @@ test('buildYoutubeContent mirrors the fetchContent shape', () => {
   assert.equal(full.bvid, null)
   assert.equal(full.url, 'https://www.youtube.com/watch?v=aircAruvnKk')
   assert.equal(full.author, '3Blue1Brown')
+  assert.deepEqual(full.categories, ['Education'])
   assert.equal(full.publishedAt, '2023-11-18')
   assert.equal(full.transcript, '字幕内容')
   assert.equal(full.transcriptSource, 'youtube-subtitle')
@@ -189,4 +196,31 @@ test('buildTimeLink supports bilibili and youtube only', () => {
   assert.equal(buildTimeLink('https://www.bilibili.com/video/BV1xx', 'youtube', 5), '')
   assert.equal(buildTimeLink('https://www.youtube.com/watch?v=abc', 'douyin', 5), '')
   assert.equal(buildTimeLink('', 'youtube', 5), '')
+})
+
+test('YouTube cache v3 with Music category still skips automatic mode', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'seen-youtube-cache-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const id = 'MusicCach01'
+  writeFileSync(join(dir, id + '.json'), JSON.stringify({
+    version: 3,
+    content: {
+      source: 'youtube',
+      videoId: id,
+      title: 'Official MV',
+      desc: 'New single',
+      tags: [],
+      categories: ['Music'],
+      url: youtubeWatchUrl(id),
+      transcript: '',
+      timedTranscript: '',
+    },
+  }))
+  const result = await fetchYoutubeContent({
+    url: youtubeWatchUrl(id),
+    config: { youtubeCacheDir: dir, fetchTranscript: false },
+    automatic: true,
+  })
+  assert.equal(result.knowledgeGate, 'skip')
+  assert.equal(result.transcript, '')
 })
