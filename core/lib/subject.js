@@ -2,13 +2,13 @@
  * seen-core · 学科名归一化
  *
  * 学科要「粗」：细分方向由 concepts / keywords 承载，不靠新建学科表达。
- * 判定顺序：精确一致 → 包含关系 → 共享连续汉字 → 数量封顶。
+ * 判定顺序：已确认的别名 → 精确一致 → 显式数量限制。
  * 纯函数、零依赖，可直接被 node:test import。
  */
 
 import { normalizeSubjectName } from './config.js'
 
-const DEFAULT_MAX_SUBJECTS = 12
+const DEFAULT_MAX_SUBJECTS = Infinity
 
 /** 比较用的紧凑形式：去掉所有空白。 */
 function compact(value) {
@@ -52,28 +52,13 @@ export function alignSubject(name, existingSubjects = [], options = {}) {
     return { subject: '未分类', merged: false, reason: 'invalid' }
   }
 
-  // 1. 完全一致
+  // 明确设置的别名优先于旧学科留下的空分组。
+  const alias = Object.hasOwn(options.aliases || {}, incoming) && options.aliases[incoming]
+  if (alias) return { subject: alias, merged: true, reason: 'alias' }
   const exact = list.find((item) => compact(item) === incoming)
   if (exact) return { subject: exact, merged: true, reason: 'exact' }
 
-  // 2. 包含关系（长度差不超过 2），保留更宽泛的那个
-  let contained = null
-  for (const item of list) {
-    const target = compact(item)
-    if (!(incoming.includes(target) || target.includes(incoming))) continue
-    if (Math.abs([...target].length - [...incoming].length) > 2) continue
-    const shorter = [...target].length <= [...incoming].length ? item : incoming
-    if (!contained || [...compact(shorter)].length < [...compact(contained)].length) contained = shorter
-  }
-  if (contained) return { subject: contained, merged: true, reason: 'contain' }
-
-  // 3. 共享至少两个连续字符且长度接近
-  for (const item of list) {
-    if (Math.abs([...compact(item)].length - [...incoming].length) > 2) continue
-    if (sharedHanziRun(item, incoming) >= 2) {
-      return { subject: item, merged: true, reason: 'shared-run' }
-    }
-  }
+  const suggestion = list.find(item => sharedHanziRun(item,incoming) >= 2)
 
   // 4. 学科数量封顶：不再新增。不能把无关主题硬塞进已有学科，
   // 否则会污染该学科的学习手册；宁可暂时归入「未分类」。
@@ -81,5 +66,5 @@ export function alignSubject(name, existingSubjects = [], options = {}) {
     return { subject: '未分类', merged: false, reason: 'cap' }
   }
 
-  return { subject: incoming, merged: false, reason: 'new' }
+  return { subject: incoming, merged: false, reason: 'new', ...(suggestion ? { suggestion } : {}) }
 }

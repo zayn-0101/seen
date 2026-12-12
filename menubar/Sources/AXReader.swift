@@ -5,7 +5,7 @@ import ApplicationServices
 /// 原生 AX 读取：不经过 System Events，TCC 归属 Seen 自己。
 enum AXReader {
     /// 读当前前台窗口，返回可 JSON 序列化的结果。
-    static func frontResult() -> [String: Any] {
+    static func frontResult(allowed: Set<String>? = nil) -> [String: Any] {
         var result: [String: Any] = [:]
         result["trusted"] = AXIsProcessTrusted()
         let app: AXUIElement
@@ -31,6 +31,9 @@ enum AXReader {
             result["app"] = stringAttribute(app, kAXTitleAttribute) ?? ""
         }
 
+        if let allowed, !allowed.contains((result["app"] as? String ?? "").lowercased()) {
+            return ["ok": true, "trusted": AXIsProcessTrusted(), "app": "", "title": "", "url": ""]
+        }
         var windowRef: CFTypeRef?
         let windowError = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &windowRef)
         if windowError == .success, let windowRef {
@@ -66,8 +69,8 @@ enum AXReader {
     }
 
     /// 菜单栏应用自己每秒写一次前台快照，服务端只读文件，避免内嵌 node 的 TCC 归属问题。
-    static func writeSnapshot(to path: String) {
-        var result = frontResult()
+    static func writeSnapshot(to path: String, allowed: Set<String>) {
+        var result = frontResult(allowed: allowed)
         result["updatedAt"] = Int(Date().timeIntervalSince1970 * 1000)
         do {
             let data = try JSONSerialization.data(withJSONObject: result, options: [])

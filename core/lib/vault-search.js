@@ -84,7 +84,7 @@ export async function listMarkdownFiles(args = {}) {
   return (await listMarkdownFilesDetailed(args)).files
 }
 
-function splitTerms(query) {
+export function splitTerms(query) {
   const text = String(query ?? '').trim().toLowerCase()
   if (!text) return []
   const spaced = text.split(/\s+/).map((term) => term.trim()).filter(Boolean)
@@ -131,7 +131,7 @@ function kindOf(relPath) {
   return '视频笔记'
 }
 
-async function search(vaultPath, noteRoot, terms, limit) {
+async function search(vaultPath, noteRoot, terms, limit, { kinds, exclude, include, transform }) {
   const rootRel = normalizeRoot(noteRoot)
   const files = []
   const stats = { truncated: false, skipped: 0 }
@@ -145,6 +145,9 @@ async function search(vaultPath, noteRoot, terms, limit) {
   const results = []
   for (const relPath of files) {
     const fullRel = rootRel + '/' + relPath
+    const kind = kindOf(relPath)
+    if (exclude?.has(fullRel) || (kinds && !kinds.includes(kind))) continue
+    if (include && !include(fullRel, kind)) continue
     let content = ''
     try {
       const info = await safeStat({ vaultPath, relPath: fullRel })
@@ -160,6 +163,7 @@ async function search(vaultPath, noteRoot, terms, limit) {
       }
       throw error
     }
+    if (transform) content = transform(content, kind)
     const name = basename(relPath, '.md')
     const lowerName = name.toLowerCase()
     const lowerContent = content.toLowerCase()
@@ -176,7 +180,7 @@ async function search(vaultPath, noteRoot, terms, limit) {
       }
     }
     if (score === 0) continue
-    results.push({ title: name, relPath, snippet: firstSnippet, score, kind: kindOf(relPath), match: nameHit ? 'title' : 'content' })
+    results.push({ title: name, relPath, snippet: firstSnippet, score, kind, match: nameHit ? 'title' : 'content' })
   }
 
   results.sort((a, b) => b.score - a.score || a.title.localeCompare(b.title))
@@ -193,17 +197,17 @@ async function search(vaultPath, noteRoot, terms, limit) {
  * 搜索笔记库，并返回扫描统计（是否因上限截断、跳过多少文件）。
  * @returns {Promise<{ results: object[], scanned: number, skipped: number, truncated: boolean }>}
  */
-export async function searchVaultDetailed({ vaultPath, noteRoot, query, limit = 20 } = {}) {
+export async function searchVaultDetailed({ vaultPath, noteRoot, query, limit = 20, ...options } = {}) {
   const terms = splitTerms(query)
   if (!vaultPath || terms.length === 0) return { results: [], scanned: 0, skipped: 0, truncated: false }
-  return runVaultTask(() => search(vaultPath, noteRoot, terms, limit))
+  return runVaultTask(() => search(vaultPath, noteRoot, terms, limit, options))
 }
 
 /**
  * 搜索笔记库。
  * @returns {Promise<{ title: string, relPath: string, snippet: string, score: number }[]>}
  */
-export async function searchVault({ vaultPath, noteRoot, query, limit = 20 } = {}) {
-  const detailed = await searchVaultDetailed({ vaultPath, noteRoot, query, limit })
+export async function searchVault(options = {}) {
+  const detailed = await searchVaultDetailed(options)
   return detailed.results
 }

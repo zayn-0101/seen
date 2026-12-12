@@ -12,6 +12,16 @@ struct ServiceStatus {
     var vaultPath: String?
     var noteRoot: String?
     var subjects: [(name: String, videos: Int)] = []
+    var todayTitle = ""
+    var todayPath = ""
+    var todayHint = false
+    var capture = true
+    var captureApps = Set<String>()
+    var cardCount: Int?
+    var cardLabel: String {
+        guard let count = cardCount, count > 0 else { return "轻复习" }
+        return "轻复习 · \(count) 题"
+    }
     var pendingCount = 0
     var llmConfigured = true
 }
@@ -76,6 +86,15 @@ enum API {
         }
     }
 
+    static func nextTopic(_ path: String) async throws {
+        let body = try JSONSerialization.data(withJSONObject: ["action": "next", "notePath": path])
+        let req = request(path: "/api/today/feedback", method: "POST", body: body)
+        let (_, response) = try await URLSession.shared.data(for: req)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            throw ServiceError.badResponse("今日内容已更新")
+        }
+    }
+
     static func review() async throws -> [String: Any] {
         var req = request(path: "/api/review", method: "POST", body: Data("{}".utf8))
         req.timeoutInterval = 30
@@ -107,6 +126,16 @@ enum API {
               let status = root["status"] as? [String: Any],
               let ok = status["ok"] as? Bool else {
             throw ServiceError.badResponse("缺少有效的 status.ok 字段")
+        }
+        if let today = status["today"] as? [String: Any] {
+            result.todayTitle = today["title"] as? String ?? ""
+            result.todayHint = today["hint"] as? Bool ?? false
+            result.todayPath = today["notePath"] as? String ?? ""
+            result.cardCount = today["cardCount"] as? Int
+            result.capture = today["capture"] as? Bool ?? true
+        }
+        if let names = status["captureApps"] as? [String] {
+            result.captureApps = Set(names.map { $0.lowercased() })
         }
         result.ok = ok
         result.polling = status["polling"] as? Bool ?? false

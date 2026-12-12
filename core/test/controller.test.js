@@ -147,7 +147,7 @@ test('状态保存失败时在写笔记前中止并带警告', async () => {
     ctx.llm.stream = async function* ({ system }) {
       const response = system.includes('分类助手')
         ? { isCourse: true, subject: '示例', title: '测试视频', keywords: [] }
-        : { summary: '示例摘要', keyPoints: [] }
+        : { summary: '示例摘要', keyPoints: [{title:'示例主题',points:['已核对的示例要点']}] }
       yield { type: 'text-delta', text: JSON.stringify(response) }
     }
     const api = apply(ctx, {
@@ -182,7 +182,7 @@ test('重刷历史视频保留最初的创建时间与复习进度', async () =>
     ctx.llm.stream = async function* ({ system }) {
       const result = system.includes('分类助手')
         ? { isCourse: true, subject: '示例', title: '测试视频', keywords: ['测试'] }
-        : { summary: '一条示例摘要', keyPoints: [] }
+        : { summary: '一条示例摘要', keyPoints: [{title:'示例主题',points:['已核对的示例要点']}] }
       yield { type: 'text-delta', text: JSON.stringify(result) }
     }
     const api = apply(ctx, {
@@ -267,7 +267,7 @@ test('重整理优先使用状态中记录的同名字幕副本', async () => {
     ctx.llm.stream = async function* ({ system }) {
       const response = system.includes('分类助手')
         ? { isCourse: true, subject: '学科乙', title: '同名视频', keywords: [] }
-        : { summary: '示例摘要', keyPoints: [] }
+        : { summary: '示例摘要', keyPoints: [{title:'示例主题',points:['已核对的示例要点']}] }
       yield { type: 'text-delta', text: JSON.stringify(response) }
     }
     const api = apply(ctx, {
@@ -317,7 +317,7 @@ type: "video"
     ctx.llm.stream = async function* ({ system }) {
       const response = system.includes('分类助手')
         ? { isCourse: true, subject: '学科甲', title: '旧视频', keywords: [] }
-        : { summary: '示例摘要', keyPoints: [] }
+        : { summary: '示例摘要', keyPoints: [{title:'示例主题',points:['已核对的示例要点']}] }
       yield { type: 'text-delta', text: JSON.stringify(response) }
     }
     const api = apply(ctx, {
@@ -370,7 +370,7 @@ type: "video"
         ? { isCourse: true, subject: '学科甲', title: '人工字幕视频', keywords: [] }
         : {
             summary: '示例摘要',
-            keyPoints: Array.from({ length: 6 }, (_, index) => ({ title: '主题' + index, points: ['要点'] })),
+            keyPoints: Array.from({ length: 6 }, (_, index) => ({ title: '主题' + '甲乙丙丁戊己'[index], points: ['要点'] })),
             concepts: Array.from({ length: 4 }, (_, index) => ({ name: '概念' + index, brief: '说明' })),
           }
       yield { type: 'text-delta', text: JSON.stringify(response) }
@@ -426,7 +426,7 @@ type: "video"
     ctx.llm.stream = async function* ({ system }) {
       const response = system.includes('分类助手')
         ? { isCourse: true, subject: '学科甲', title: '多P视频 - P2 第二集', keywords: [] }
-        : { summary: '示例摘要', keyPoints: [] }
+        : { summary: '示例摘要', keyPoints: [{title:'示例主题',points:['已核对的示例要点']}] }
       yield { type: 'text-delta', text: JSON.stringify(response) }
     }
     const api = apply(ctx, {
@@ -793,7 +793,7 @@ test('重整理时状态指向别的笔记同名存档，改用属于本篇的�
     ctx.llm.stream = async function* ({ system }) {
       const response = system.includes('分类助手')
         ? { isCourse: true, subject: '学科乙', title: '同名视频', keywords: [] }
-        : { summary: '示例摘要', keyPoints: [] }
+        : { summary: '示例摘要', keyPoints: [{title:'示例主题',points:['已核对的示例要点']}] }
       yield { type: 'text-delta', text: JSON.stringify(response) }
     }
     const api = apply(ctx, {
@@ -906,7 +906,7 @@ test('批量视频与历史重刷每批各重建一次索引，只更新受影�
   ctx.llm.stream = async function* ({ system }) {
     const response = system.includes('分类助手')
       ? { isCourse: true, subject: '课程示例', title: '视频 ' + ++title }
-      : { summary: '学习摘要' }
+      : { summary: '学习摘要',keyPoints:['示例主题'] }
     yield { type: 'text-delta', text: JSON.stringify(response) }
   }
   const api = apply(ctx, { vaultPath, stateDir, autoStart: false, exposeController: true, fetchContent: false,

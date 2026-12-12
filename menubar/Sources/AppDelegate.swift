@@ -53,6 +53,21 @@ final class AppModel: ObservableObject {
         NSWorkspace.shared.open(API.base)
     }
 
+    func page(_ name: String) {
+        if let url = URL(string: "/#" + name, relativeTo: API.base)?.absoluteURL {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func nextTopic() {
+        guard let path = status?.todayPath, !path.isEmpty else { return }
+        Task {
+            do { try await API.nextTopic(path) }
+            catch { await MainActor.run { self.note = error.localizedDescription } }
+            await refresh()
+        }
+    }
+
     func openSettings() {
         if let url = URL(string: "/#settings", relativeTo: API.base)?.absoluteURL {
             NSWorkspace.shared.open(url)
@@ -193,7 +208,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 通知由应用自己的 bundle 投递；服务端只通过 SSE 发 notification 事件。
         Notifier.shared.prepare()
-        EventStream.shared.onEvent = { event in
+        EventStream.shared.onEvent = { [weak self] event in
+            if let type = event["type"] as? String, type == "status" || type == "preferences" {
+                DispatchQueue.main.async { [weak self] in
+                    self?.model.status?.capture = false
+                    Task { await self?.model.refresh() }
+                }
+                return
+            }
             guard let type = event["type"] as? String, type == "notification",
                   let data = event["data"] as? [String: Any],
                   let body = data["body"] as? String else { return }
@@ -235,9 +257,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 前台窗口快照由菜单栏应用自己写（TCC 归属 Seen），服务端只读文件，
         // 避免内嵌 node 子进程被 macOS 当成另一个未授权程序。
         let axSnapshotPath = NSHomeDirectory() + "/.seen/state/foreground.json"
-        AXReader.writeSnapshot(to: axSnapshotPath)
-        axTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
-            AXReader.writeSnapshot(to: axSnapshotPath)
+        axTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.statusItem.button?.title = self.model.status?.todayHint == true ? "·" : ""
+            self.statusItem.button?.imagePosition = .imageLeading
+            self.statusItem.length = self.model.status?.todayHint == true ? 32 : NSStatusItem.squareLength
+            guard let status = self.model.status, status.polling, status.capture, !status.readOnly else { return }
+            AXReader.writeSnapshot(to: axSnapshotPath, allowed: status.captureApps)
         }
     }
 

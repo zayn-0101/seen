@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { once } from 'node:events'
 import { fileURLToPath } from 'node:url'
+import { renderVideoNoteV5 } from '../lib/render.js'
 
 const serverEntry = resolve(dirname(fileURLToPath(import.meta.url)), '../../server/index.js')
 const fixtureKey = 'fixture-key-do-not-use'
@@ -198,7 +199,10 @@ test('保存模型后，状态与下一次真实问答使用同一模型，同�
   t.after(() => f.stop())
   const dir = join(f.vault, '视频笔记/笔记/示例')
   await mkdir(dir, { recursive: true })
-  await writeFile(join(dir, '示例视频.md'), '# 示例视频\n\n示例正文。')
+  await writeFile(join(dir, '示例视频.md'), renderVideoNoteV5({
+    title: '示例视频', subject: '示例', source: 'bilibili', summary: '示例正文。', contentQuality: 'full',
+  }))
+  await writeFile(join(dir, '示例视频的个人随笔.md'), '这篇随笔没有登记为视频笔记。')
   const before = await (await fetch(f.base + '/api/llm')).json()
   assert.equal(before.source, 'env')
   const saved = await post(f.base, '/api/llm', { provider: 'custom', baseURL: f.modelBase + '/v1', model: 'second-model', apiKey: '' })
@@ -209,7 +213,7 @@ test('保存模型后，状态与下一次真实问答使用同一模型，同�
   const ask = await post(f.base, '/api/ask', { question: '示例视频' })
   const result = await ask.json()
   assert.equal(result.ok, true)
-  assert.ok(result.sources.length)
+  assert.deepEqual(result.sources.map(item => item.notePath), ['视频笔记/笔记/示例/示例视频.md'])
   const outgoing = f.modelRequests.find(row => row.stream === true)
   assert.equal(outgoing?.model, 'second-model')
   assert.equal(outgoing.authorization, 'Bearer ' + fixtureKey)
@@ -379,4 +383,32 @@ test('待确认接口列出候选并处理忽略与错误码', async t => {
   assert.equal((await ignored.json()).result.ignored, true)
   const after = await (await fetch(fixture.base + '/api/pending')).json()
   assert.equal(after.count, 0)
+})
+
+test('个人学习接口使用本地权限和版本检查，读取不触发模型', async t => {
+  const f = await startFixture()
+  t.after(() => f.stop())
+  for (const path of ['/api/today','/api/reviews?scope=card','/api/preferences','/api/recaps?period=month','/api/explore','/api/maintenance/issues']) {
+    const response = await fetch(f.base + path)
+    assert.equal(response.status, 200, path)
+    assert.equal((await response.json()).ok, true)
+  }
+  const preferences = {mode:'manual',authors:[],muted:['saved']}
+  assert.equal((await post(f.base, '/api/preferences', preferences, {Origin:'https://external.example'})).status,403)
+  assert.equal((await post(f.base, '/api/preferences', {...preferences, mode:'authors'})).status,409)
+  assert.equal((await post(f.base, '/api/preferences', preferences)).status,200)
+  const compact = await (await fetch(f.base + '/api/status?view=menubar')).json()
+  assert.equal(compact.status.today.capture,false)
+  assert.ok(compact.status.captureApps.includes('safari'))
+  assert.equal((await post(f.base,'/api/notes/reflection',{notePath:'未登记.md',text:'补充'})).status,409)
+  assert.equal((await post(f.base,'/api/reviews',{notePath:'未登记.md',cardId:'无效',rating:'easy'})).status,409)
+  // 服务启动时会查询一次可用模型清单，不应有内容生成请求。
+  assert.deepEqual(f.modelRequests.map(r=>r.path),['/v1/models'])
+
+  const readonly = await startFixture({locked:true})
+  t.after(() => readonly.stop())
+  for(const path of ['/api/notes/remove','/api/reviews','/api/notes/subject-merge','/api/preferences','/api/recaps','/api/maintenance/repair']) {
+    assert.equal((await post(readonly.base,path,{})).status,409,path)
+  }
+  assert.deepEqual(readonly.modelRequests.map(r=>r.path),['/v1/models'])
 })

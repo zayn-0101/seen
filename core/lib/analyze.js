@@ -640,7 +640,7 @@ export function buildClassifyPrompt({ title, desc, tags, categories, transcriptS
     '{"isCourse":true,"subject":"学科名","title":"清洗后的视频标题","keywords":["关键词1","关键词2","关键词3"],"confidence":0.9}',
     '',
     '规则：',
-    '1. isCourse：有知识含量的课程、教程、教学、科普、纪录片、知识分享、技能讲解、历史/文化/科技解读等为 true；纯音乐、唱歌/MV/歌词、搞笑段子、无解说游戏实况、直播闲聊、新闻播报、普通网页/搜索页/社交页/邮箱/工作软件等为 false。不确定时输出 null，不要猜 true。',
+    '1. isCourse：有知识含量的课程、教程、教学、科普、纪录片、知识分享、技能讲解、历史/文化/科技解读、旅行见闻、人物经历、生活经验、访谈、游戏机制、音乐影视赏析中有具体收获或新视角的内容等为 true；纯音乐、唱歌/MV/歌词、搞笑段子、无解说游戏实况、直播闲聊、新闻播报、普通网页/搜索页/社交页/邮箱/工作软件等为 false。不确定时输出 null，不要猜 true。',
     '   如果给了字幕片段，且字幕只是歌词、演唱或演奏、没有讲解，isCourse 必须是 false。',
     '2. subject：学科名使用中文，2~4 个汉字的宽泛领域，例如「物理学」「计算机」「历史」「写作」「医学」。不要用细分方向（「量子力学」「React」「梯度下降」这类放到 keywords 里）。若视频属于【已有学科列表】中的某一学科，subject 必须与该学科名称完全一致，一个字都不能改；否则给出宽泛的新领域名。',
     '3. title：只保留视频标题本身，去掉浏览器和平台后缀；不要补简介、副标题、系列说明或总结，原标题已经是完整短标题时原样返回。',
@@ -1057,7 +1057,7 @@ export function buildSummarizePrompt({ title, subject, keywords, content, transc
     ? '"structureEvidence":{"' + STRUCTURE_EVIDENCE_KEYS[0] + '":{"present":true,"evidence":"持续跟拍人物与事件"},"interviewQA":{"present":false,"evidence":""}},'
     : ''
   return [
-    '请为以下视频课程生成结构化知识总结。',
+    '请为以下视频生成个人知识笔记。开头一句抓住最值得记住的收获。历史按时间和因果，旅行侧重地理文化和当地生活，访谈侧重经历与决策，科普侧重机制和证据，教程侧重步骤，观点注明作者判断和前提。材料不足的栏目留空。',
     '',
     '【视频信息】',
     '标题：' + cleanText(title),
@@ -1103,7 +1103,7 @@ export function buildSummarizePrompt({ title, subject, keywords, content, transc
     '15. quotes：从字幕原文里摘 1~3 句最有代表性的原话，每句不超过 80 字，不改写、不拼接；带时间就写 time。没有字幕就给空数组。',
     '16. terms：3~8 个本视频真正出现的专业术语或关键词，name 2~12 个字，definition 一句话解释（不超过 80 字）；没有就给空数组。',
     '17. resources：只列视频里明确提到的书、文章、工具、网站、课程等，name 写名称，note 写一句说明；不要编 URL，没有就给空数组。',
-    '18. reviewCards：给 3~5 组真正可复习的问题与答案，问题必须以问号结尾，答案不超过 60 个汉字；覆盖视频最值得记住的结论，不要用「标题 + 第一条要点」凑数；没有足够内容可少给，但不要编造。',
+    '18. reviewCards：优先原理、因果、概念区分、应用和误解，材料不足时可以不给。给 1~5 组真正可复习的问题与答案，问题必须以问号结尾，答案不超过 60 个汉字；覆盖视频最值得记住的结论，不要用「标题 + 第一条要点」凑数；没有足够内容可少给，但不要编造。',
     ...(typeClassifier === 'evidence' ? [
       '19. structureEvidence：逐项判断下面 8 种结构是否存在，每项写成 {"present":true,"evidence":"不超过40字的依据"}；不存在写 {"present":false,"evidence":""}。8 项：' + STRUCTURE_EVIDENCE_KEYS.join('、') + '。present 必须同时有 evidence，不能只写 true。',
       '20. 当 structureEvidence 里有任一项 present=true 时，contentType 只作参考，程序会用结构证据重新判定；没有结构证据时才沿用 contentType。'
@@ -1248,6 +1248,7 @@ export async function summarize(ctx, config, input = {}) {
     )
   }
   const finalResult = result || buildDigestFallback(fallbackTitle, transcriptDigest || materialTranscript)
+  if (!result) finalResult.fallback = true
   const decision = decideContentType({
     lockedContentType,
     genre: content?.genre || '',

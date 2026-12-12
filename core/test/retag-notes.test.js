@@ -36,7 +36,10 @@ globalThis.fetch = async () => Response.json({ choices: [{message: {content: pro
   })
 
   assert.equal(run(['--apply', '--limit', '错误']).status, 2)
-  assert.equal(run([]).status, 0)
+  const offline = run([], '{}')
+  assert.equal(offline.status, 0, offline.stdout)
+  assert.match(offline.stdout, /离线/)
+  assert.equal(run(['--online'], '{}').status, 1)
   assert.equal(run(['--apply'], '{}').status, 1)
   assert.equal(await readFile(note, 'utf8'), original)
   assert.equal(await readFile(stateFile, 'utf8'), initialState)

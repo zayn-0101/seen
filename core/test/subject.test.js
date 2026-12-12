@@ -15,14 +15,14 @@ test('alignSubject keeps exact match', () => {
   assert.equal(r.merged, true)
 })
 
-test('alignSubject collapses narrower name into broader one', () => {
+test('alignSubject suggests broader name without silently merging', () => {
   const r = alignSubject('量子力学', ['力学', '历史'])
-  assert.equal(r.subject, '力学')
-  assert.equal(r.reason, 'contain')
+  assert.equal(r.subject, '量子力学')
+  assert.equal(r.suggestion, '力学')
 })
 
-test('alignSubject merges by shared hanzi run', () => {
-  const r = alignSubject('物理学', ['物理', '化学'])
+test('alignSubject merges by approved alias only', () => {
+  const r = alignSubject('物理学', ['物理', '化学'], {aliases:{物理学:'物理'}})
   assert.equal(r.subject, '物理')
 })
 

@@ -1,17 +1,17 @@
 #!/usr/bin/env node
 /**
- * 离线自检：笔记结构体检 + 模型生成回归。
+ * 笔记结构体检默认离线。模型生成回归须显式 --online。
  *
  * 用法：
  *   node scripts/self-check.mjs                    # 体检全库（不调模型）
- *   node scripts/self-check.mjs --llm              # 追加模型回归（默认 3 次）
- *   node scripts/self-check.mjs --llm --runs 5     # 每个用例跑 5 次
- *   node scripts/self-check.mjs --llm --cases 3    # 分段/总结各最多 3 个用例
- *   node scripts/self-check.mjs --notes 0 --llm    # 只跑模型回归
+ *   node scripts/self-check.mjs --llm --online          # 追加模型回归（默认 3 次）
+ *   node scripts/self-check.mjs --llm --online --runs 5 # 每个用例跑 5 次
+ *   node scripts/self-check.mjs --llm --online --cases 3 # 分段/总结各最多 3 个用例
+ *   node scripts/self-check.mjs --notes 0 --llm --online # 只跑模型回归
  *   node scripts/self-check.mjs --json /tmp/self-check.json
  *
  * 退出码：有错误 → 1；只有警告 → 0。
- * 模型回归用本机缓存回放（~/.seen/cache/…），不联网、不写笔记、不改状态。
+ * 模型回归用本机缓存回放（~/.seen/cache/…），会发送缓存材料到配置的模型端点。
  */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -29,7 +29,7 @@ import {
   summarizeFindings,
   NOTE_FORMAT,
 } from '../core/lib/note-check.js'
-import { resolveVaultPath } from '../core/lib/obsidian.js'
+import { resolveVaultPath, readVaultText } from '../core/lib/obsidian.js'
 import { AUX_DIR, MANUAL_DIR, manualNoteRelPath, normalizeAuxRelPath } from '../core/lib/paths.js'
 import { loadState } from '../core/lib/state.js'
 import { auditTranscripts } from '../core/lib/transcript-audit.js'
@@ -78,6 +78,7 @@ function printGroups(title, groups) {
 }
 
 async function main() {
+  if (withLlm && !argv.includes('--online')) throw new Error('模型回归会发送缓存材料至所选服务。需要在线运行时请追加 --online')
   const report = { vaultPath, noteRoot: config.noteRoot, notes: null, indexes: null, state: null, llm: null }
   let errors = 0
 
@@ -104,12 +105,16 @@ async function main() {
 
   const files = await listMarkdownFiles({ vaultPath, noteRoot: config.noteRoot })
   const relOf = (abs) => String(relative(String(vaultPath), abs)).split('\\').join('/')
+  const names = new Set(files)
   const notes = []
   for (const file of files) {
     let text = ''
     try {
-      text = readFileSync(file, 'utf8')
+      const note = await readVaultText({vaultPath,relPath:relOf(file)})
+      if (!note.ok) throw new Error(note.error)
+      text = note.text
     } catch (error) {
+      errors++
       console.log('读取失败：' + relOf(file) + '（' + (error?.message || error) + '）')
       continue
     }
@@ -126,7 +131,7 @@ async function main() {
     for (const note of notes) {
       if (note.parsed.format >= NOTE_FORMAT) current += 1
       for (const item of checkNoteShape(note.parsed)) findings.push({ ...item, note: note.relPath })
-      for (const item of checkNoteLinks(note.parsed, { exists: (rel) => existsSync(join(String(vaultPath), rel)), selfPath: note.relPath })) {
+      for (const item of checkNoteLinks(note.parsed, { exists: (rel) => names.has(join(String(vaultPath), rel)), selfPath: note.relPath })) {
         findings.push({ ...item, note: note.relPath })
       }
     }
@@ -136,14 +141,15 @@ async function main() {
     const indexStats = []
     for (const name of MANUAL_INDEXES) {
       const full = join(noteRootAbs, name)
-      if (!existsSync(full)) {
+      if (!names.has(full)) {
+        if (notes.length || stateVideos.length) indexFindings.push({code:'missing-index', level:'error', message:'缺少索引 '+name, note:name})
         indexStats.push({ name, links: 0, missing: true })
         continue
       }
-      const markdown = readFileSync(full, 'utf8')
+      const markdown = (await readVaultText({vaultPath,relPath:relOf(full)})).text || ''
       const links = [...markdown.matchAll(/\[\[[^\]]+\]\]/g)].length
       indexStats.push({ name, links, missing: false })
-      for (const item of checkIndexLinks(markdown, { exists: (rel) => existsSync(join(String(vaultPath), rel)) })) {
+      for (const item of checkIndexLinks(markdown, { exists: (rel) => names.has(join(String(vaultPath), rel)) })) {
         indexFindings.push({ ...item, note: name })
       }
     }
@@ -154,7 +160,7 @@ async function main() {
     )
     const manualFiles = files.filter((file) => manualPaths.has(relOf(file)) || relOf(file).startsWith(manualPrefix))
     for (const file of manualFiles) {
-      const markdown = readFileSync(file, 'utf8')
+      const markdown = (await readVaultText({vaultPath,relPath:relOf(file)})).text || ''
       if (!markdown.includes(AUTO_START) || !markdown.includes(AUTO_END)) {
         indexFindings.push({ code: 'manual-auto-block', level: 'error', message: '学习手册缺 AUTO 区块：' + basename(file), note: relOf(file) })
       }
@@ -165,7 +171,7 @@ async function main() {
     let missingPaths = 0
     let missingTranscripts = 0
     for (const video of stateVideos) {
-      if (video.notePath && !existsSync(join(String(vaultPath), video.notePath))) {
+      if (video.notePath && !names.has(join(String(vaultPath), video.notePath))) {
         missingPaths += 1
         stateFindings.push({ code: 'state-note-missing', level: 'error', message: '状态里的笔记路径不存在：' + video.notePath })
       }
@@ -293,6 +299,7 @@ async function main() {
               content: item.content,
             })
             const findings = checkSummaryShape(summary)
+            if (summary.fallback) findings.push({ code:'fallback',message:'模型无效，回退结果不计通过' })
             attempts.push({ index, ok: findings.length === 0, ms: Date.now() - startedAt, size: Array.isArray(summary?.keyPoints) ? summary.keyPoints.length : 0, findings })
           }
         } catch (error) {
@@ -313,6 +320,9 @@ async function main() {
       }
       report.llm.cases.push({ kind: item.kind, key: item.key, platform: item.platform, passed, runs, failed, attempts })
     }
+    const executed = report.llm.cases.filter(item => !item.skipped)
+    if (!executed.length) errors++
+    console.log('执行 '+executed.length+'，跳过 '+(picked.length-executed.length)+'，失败 '+executed.filter(x=>x.failed).length)
   }
 
   if (jsonPath) {

@@ -558,7 +558,8 @@ async function main() {
   console.log('改名 ' + transformed.filter((item) => item.newRel !== item.oldRel).length + ' 篇；引用会改 ' + linkChanges + ' 个文件；结构错误 ' + errors + ' 项')
   if (errors > 0) {
     console.error('存在结构错误，停止。先修正转换规则再执行 --apply。')
-    process.exit(1)
+    process.exitCode = 1
+    return
   }
 
   if (!apply) {
@@ -572,7 +573,7 @@ async function main() {
   cpSync(statePath, join(backupRoot, 'state.json'))
   console.log('备份完成：' + backupRoot)
 
-  return withInstanceLock(stateDir, async () => {
+  {
     // 先把改名文件移到新路径，再统一写内容；否则旧文件会留在原处变成重复笔记。
     for (const item of transformed) {
       if (item.newRel === item.oldRel) continue
@@ -617,10 +618,11 @@ async function main() {
     }
     saveState(statePath, state)
     console.log('已写入 ' + outputs.size + ' 个文件，state 已更新。')
-  })
+  }
 }
 
-main().catch((error) => {
+const run = apply ? withInstanceLock(stateDir, main) : main()
+run.catch((error) => {
   console.error(error?.stack || error?.message || String(error))
   process.exit(1)
 })

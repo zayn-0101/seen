@@ -3,8 +3,9 @@
  * 重打历史笔记的标签。
  *
  * 用法：
- *   node scripts/retag-notes.mjs                 预演，逐篇打印前后对照
- *   node scripts/retag-notes.mjs --apply         写回 frontmatter、同步 state、重建索引
+ *   node scripts/retag-notes.mjs                 离线清点
+ *   node scripts/retag-notes.mjs --online        模型预演，逐篇打印前后对照
+ *   node scripts/retag-notes.mjs --apply         调用模型、写回 frontmatter、同步 state、重建索引
  *   node scripts/retag-notes.mjs --limit 3       只处理前 3 篇（调试用）
  *
  * 只读笔记正文前 3000 字做判断，不重跑转写和总结。
@@ -16,6 +17,7 @@ import { join, relative } from 'node:path'
 import { callLlm, normalizeConcepts, parseJson } from '../core/lib/analyze.js'
 import { DEFAULTS, resolveConfig } from '../core/lib/config.js'
 import { splitFrontmatter } from '../core/lib/note-check.js'
+import { managedText } from '../core/lib/note-versions.js'
 import { readVaultText, resolveVaultPath, updateNoteTags } from '../core/lib/obsidian.js'
 import { buildHistoryFromState, writeKnowledgeIndexes } from '../core/lib/rebuild.js'
 import { loadState, saveState } from '../core/lib/state.js'
@@ -109,20 +111,23 @@ async function retagNotes() {
   const stateFile = join(config.stateDir, 'state.json')
   const state = loadState(stateFile, { strict: true })
 
-  const llmConfig = loadLlmConfig()
-  const client = createLlmClient(llmConfig)
-  const ctx = { llm: client }
-  const llmOptions = { provider: llmConfig.provider, model: llmConfig.model }
-
   const targets = []
   for (const [subject, data] of Object.entries(state.subjects || {})) {
     for (const video of (data && data.videos) || []) {
-      if (!video || !video.notePath) continue
+      if (!video?.notePath || state.removed?.[video.notePath] || video.quality===1 ||
+          ['failed','incomplete'].includes(video.status)) continue
       targets.push({ subject, video })
     }
   }
   targets.sort((a, b) => (b.video.createdAt || 0) - (a.video.createdAt || 0))
   const picked = limit > 0 ? targets.slice(0, limit) : targets
+  if (!apply && !argv.includes('--online')) {
+    console.log('离线清点，共 ' + picked.length + ' 篇。--online 预演和 --apply 写入都会将材料发送至配置的模型。')
+    return
+  }
+  const llmConfig = loadLlmConfig()
+  const ctx = { llm: createLlmClient(llmConfig) }
+  const llmOptions = { provider: llmConfig.provider, model: llmConfig.model }
 
   console.log('vault：' + vaultPath)
   console.log('状态：' + stateFile)
@@ -167,7 +172,7 @@ async function retagNotes() {
           subject: subject,
           summary: video.summary || '',
           concepts,
-          body: body.slice(0, BODY_CHARS),
+          body: managedText(body).slice(0, BODY_CHARS),
           vocabulary: buildTagVocabulary(state),
           needConcepts,
         }) }] }],
@@ -193,7 +198,8 @@ async function retagNotes() {
     console.log(label)
     console.log('  旧：' + (oldTags.length ? oldTags.join(' · ') : '（无）'))
     console.log('  新：' + tags.join(' · '))
-    const noteChanged = JSON.stringify(tags) !== JSON.stringify(oldTags)
+    const visible = note.text.includes('<!-- seen-meta') ? [...new Set([...tags.filter(t=>!t.startsWith('概念/')), ...oldTags.filter(t=>['flashcards','review'].includes(t) || (!video.tags?.includes(t) && !t.includes('/')))])] : tags
+    const noteChanged = JSON.stringify(visible) !== JSON.stringify(oldTags)
     const stateTagsChanged = JSON.stringify(tags) !== JSON.stringify(video.tags || [])
     const addConcepts = !storedConcepts.length && concepts.length > 0
     if (!tags.length || (!noteChanged && !stateTagsChanged && !addConcepts)) {
@@ -209,7 +215,7 @@ async function retagNotes() {
 
     if (noteChanged) {
       const result = await updateNoteTags({
-        vaultPath, notePath: video.notePath, tags,
+        vaultPath, notePath: video.notePath, tags:visible,expectedText:note.text,
         backup: { root: backupRoot, destRelPath: relative(join(vaultPath, config.noteRoot), absPath) },
       })
       if (!result.ok) {
@@ -221,6 +227,7 @@ async function retagNotes() {
     }
     changed += 1
     video.tags = tags
+    video.noteTags = visible
     // 从旧标签还原出来的概念要落回状态，否则概念索引还是缺这几篇
     if (addConcepts) video.concepts = concepts
     if (stateTagsChanged) rememberTags(state, tags)

@@ -804,7 +804,16 @@ export function pickSubtitleEntry(entries, { aid = null, cid = null } = {}) {
   return usable.find((entry) => isAiSubtitleEntry(entry)) || usable[0] || null
 }
 
-/** 抓取字幕文本；任何失败静默返回空字符串。 */
+export function parsePlayerSubtitles(body) {
+  const segments = (Array.isArray(body) ? body : []).map(entry => ({
+    text: String(entry?.content ?? '').trim(), start: entry?.from, end: entry?.to,
+  })).filter(entry => entry.text)
+  const timed = segments.filter(s => Number.isFinite(s.start) && s.start >= 0).map(s =>
+    '[' + String(Math.floor(s.start/60)).padStart(2,'0') + ':' + String(Math.floor(s.start%60)).padStart(2,'0') + '] ' + s.text).join('\n')
+  return { text:segments.map(s=>s.text).join(' '), timed, segments }
+}
+
+/** 播放器字幕保留原始区间与带时间文本。 */
 export async function fetchSubtitle(view, options = {}) {
   try {
     const list = Array.isArray(options.entries)
@@ -822,10 +831,7 @@ export async function fetchSubtitle(view, options = {}) {
       headers: options.cookieHeader ? { Cookie: options.cookieHeader } : {},
     })
     const body = Array.isArray(data?.body) ? data.body : []
-    return body
-      .map((entry) => String(entry?.content ?? '').trim())
-      .filter(Boolean)
-      .join(' ')
+    return parsePlayerSubtitles(body)
   } catch {
     return ''
   }
@@ -1025,13 +1031,14 @@ export async function fetchContent(input = {}) {
     const pickedSubtitle = pickSubtitleEntry(subtitleEntries, { aid, cid })
     const pickedSubtitleSource = pickedSubtitle ? subtitleSourceFromEntry(pickedSubtitle) : ''
 
-    const [transcript, danmaku, comments] = await Promise.all([
+    const [subtitle, danmaku, comments] = await Promise.all([
       // 优先 wbi/v2 的 AI 字幕；pickSubtitleEntry 会校验 AI 字幕 URL 的 aid+cid，
       // 避免 player/v2 在部分登录态下返回“最近观看视频”的字幕。
       fetchSubtitle(view, { entries: subtitleEntries, aid, cid, cookieHeader }).catch(() => ''),
       cid ? fetchDanmaku(cid).catch(() => []) : Promise.resolve([]),
       aid ? fetchComments(aid, { limit: commentLimit, cookieHeader }).catch(() => []) : Promise.resolve([]),
     ])
+    const transcript = subtitle?.text || ''
     const transcriptSource = transcript ? (pickedSubtitleSource || 'up-subtitle') : ''
 
     return emptyContent({
@@ -1054,6 +1061,8 @@ export async function fetchContent(input = {}) {
       knowledgeGate: metadataGate.decision,
       stat,
       transcript,
+      timedTranscript: subtitle?.timed || '',
+      subtitleSegments: subtitle?.segments || [],
       transcriptSource,
       danmaku,
       comments,

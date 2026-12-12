@@ -213,25 +213,30 @@ let refreshingHistory = false
 let resummarizing = false
 
 function notifySaved(data = {}) {
+  if(engine.study.prefs().muted?.includes('saved')) return
   emitNotification(buildSavedNotification(data))
 }
 
 /** 识别到视频、开始处理时提醒一次，避免用户以为没反应。 */
 function notifyStarted(data = {}) {
+  if(engine.study.prefs().muted?.includes('started')) return
   emitNotification(buildStartedNotification(data))
 }
 
 /** 进入本地转写（最慢的一步）时提醒，并给出预计耗时。 */
 function notifyTranscribing(data = {}) {
+  if(engine.study.prefs().muted?.includes('transcribing')) return
   emitNotification(buildTranscribingNotification(data))
 }
 
 /** 队列里前面还有任务时提醒一次：否则用户会以为第二条没被识别到。 */
 function notifyQueued(data = {}) {
+  if(engine.study.prefs().muted?.includes('queued')) return
   emitNotification(buildQueuedNotification(data))
 }
 
 function notifyFailed(data = {}) {
+  if(engine.study.prefs().muted?.includes('failed')) return
   emitNotification(buildFailedNotification(data))
 }
 
@@ -382,6 +387,17 @@ function keyForEndpoint(baseURL, supplied, current) {
   return target && target === normalize(current?.baseURL) ? String(current?.apiKey || '') : ''
 }
 
+const studyReads = new Map([
+  ['/api/today','today'], ['/api/explore','explore'], ['/api/recaps','recaps'],
+  ['/api/notes/versions','versions'], ['/api/maintenance/issues','issues'], ['/api/preferences','preferences']
+])
+const studyWrites = new Map([
+  ['/api/today/feedback','feedback'], ['/api/notes/reflection','reflection'], ['/api/notes/subject','subject'],
+  ['/api/notes/remove','remove'], ['/api/notes/restore','restore'], ['/api/notes/restore-version','restore-version'],
+  ['/api/maintenance/repair','repair'], ['/api/preferences','preferences'], ['/api/notes/alias','alias'], ['/api/notes/subject-merge','subject-merge'],
+  ['/api/recaps','save-recap'], ['/api/notes/comparison','comparison']
+])
+
 const READ_ONLY_POSTS = new Set(['/api/ask', '/api/check', '/api/llm/models', '/api/llm/test', '/api/vault/probe'])
 
 async function serveStatic(req, res, pathname) {
@@ -421,6 +437,19 @@ const server = createServer(async (req, res) => {
       }
     }
 
+    const readAction=req.method==='GET' && (studyReads.get(pathname) ||
+      (pathname==='/api/reviews' && url.searchParams.get('scope')==='card' && 'cards'))
+    const writeAction=req.method==='POST' && studyWrites.get(pathname)
+    if(readAction || writeAction) {
+      try {
+        const result=readAction ? await engine.study.read(readAction,Object.fromEntries(url.searchParams)) :
+          await engine.study.write(writeAction,await readBody(req))
+        if (writeAction==='preferences') broadcast({type:'preferences',data:{},at:Date.now()})
+        if(result?.ok===false) return json(res,409,{...result,error:result.message})
+        return json(res,200,{ok:true,...result})
+      } catch(error) { return json(res,error.statusCode || 409,{error:error.message}) }
+    }
+
     if (pathname === '/api/status' && req.method === 'GET') {
       if (url.searchParams.get('view') === 'menubar') {
         return json(res, 200, { status: await engine.getStatus({ compact: true }), llm: { configured: llmSource !== 'none' } })
@@ -454,7 +483,7 @@ const server = createServer(async (req, res) => {
       }
       const query = url.searchParams.get('q') || ''
       const limit = Number(url.searchParams.get('limit')) || 20
-      const found = await searchVaultDetailed({ vaultPath: status.vaultPath, noteRoot: status.noteRoot, query, limit })
+      const found = await searchVaultDetailed({ vaultPath: status.vaultPath, noteRoot: status.noteRoot, query, limit, exclude:engine.excludedPaths() })
       return json(res, 200, { query, ...found })
     }
 
@@ -503,7 +532,7 @@ const server = createServer(async (req, res) => {
     // 问笔记库：检索相关笔记后让模型回答，返回答案与引用。
     if (pathname === '/api/ask' && req.method === 'POST') {
       const body = await readBody(req)
-      const result = await engine.askLibrary({ question: body.question })
+      const result = await engine.askLibrary({ question: body.question, notePaths:body.notePaths, mode:body.mode })
       return json(res, result.ok ? 200 : 400, result.ok ? result : { ...result, error: result.message })
     }
 
@@ -625,6 +654,10 @@ const server = createServer(async (req, res) => {
     // 记录一次复习反馈：again / hard / easy，按 SM-2 排下一次。
     if (pathname === '/api/reviews' && req.method === 'POST') {
       const body = await readBody(req)
+      if (body.cardId) {
+        try { return json(res,200,{ok:true,result:await engine.study.write('grade',body)}) }
+        catch(error) {return json(res,409,{error:error.message})}
+      }
       const result = await engine.recordReview({ notePath: body.notePath, rating: body.rating })
       const data = await snapshot()
       const accepted = result.ok || result.partial

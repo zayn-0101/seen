@@ -47,7 +47,7 @@ test('seenKey falls back to URL for unresolved short links', () => {
 
 test('subject resolution and failure cooldown', () => {
   assert.equal(resolveSubjectName('机器学习', ['机器学习', '前端开发']), '机器学习')
-  assert.equal(resolveSubjectName('机器学习基础', ['机器学习']), '机器学习')
+  assert.equal(resolveSubjectName('机器学习基础', ['机器学习']), '机器学习基础')
   assert.equal(resolveSubjectName('大数据', ['机器学习']), '大数据')
   assert.equal(resolveSubjectName('', ['机器学习']), '未分类')
 

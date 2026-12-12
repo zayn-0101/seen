@@ -1,11 +1,24 @@
 # 架构与数据流
 
+## 个人学习版
+
+视频识别 → 收录判断 → 原始字幕 → 校对分析 → 候选核验 → 版本保护与提交 → 受影响的索引。每日推荐、逐题复习、探索与回顾共享本地有效笔记视图。菜单栏只取精简状态。个人补充只在明确保存时追加，版本回退保留当前补充。
+
+### 个人学习与写入保护
+
+- 以登记路径和平台身份共同区分笔记，同一视频的不同文件保留独立历史。逐题 ID 进一步包含规范化的问答内容，卡片重排不改变 ID。打分时按修订号去重。沿用旧整篇到期日作为初次排期，后续评分只更新本机状态。
+- 推荐以本地日历日计算，排除当天收录、仅元数据、失败稿及已移出条目。显示过的笔记参与七天去重，展开才写入重温记录。菜单栏读 `GET /api/status?view=menubar`，卡片清单异步准备，避免每次轮询都遍历文件。面板打开轻复习时重读原文。
+- 本机编辑经共享队列串行执行。先读原文并检查身份，保存当前版本，再记录 `pendingEdit` 和修改前后摘要值。写入前再次比对原文。恢复时文件匹配新内容则补记状态，匹配旧内容则取消意图，两者都不匹配时报告冲突。学科合并先校验预览，逐篇保存，支持撤销最近一组，整个批次没有跨文件原子性。
+- 重整保留原档和手写区。获取不到新材料时先检查旧字幕归属，摘要失败、关键区块缺失或卡片减少时保留旧稿。版本写在 `<stateDir>/../backups/versions/<库标识>/<笔记标识>/`，文件名含毫秒时间和随机 ID，文件权限 `0600`。版本包含私人内容，不自动清理。恢复前检查内容摘要、笔记身份、手写区和隐藏元数据，损坏的版本禁止回退。
+- 学习页的检索与普通全文搜索分开。向模型提供材料前，先限定登记路径与页面类型，再按命中位置取片段。视频正文截到手写区之前，概念与主题页只读自动区，字幕核对所属笔记。有可用时间时返回原片定位。离线替代结果只展示本地匹配，不生成虚构答案。
+- 访问授权、写锁与源文件校验分别处理。维护脚本写入时先取同一实例锁。`self-check`、`check-learning` 和重打标签、补卡的默认清点均离线。模型回归需要 `--llm --online`。分类、校对、总结、主动问答、对照阅读、深入回顾及使用模型的维护命令会把相应材料发送至配置的端点。
+
 ## 数据流
 
 ```
 [定时器 15s]
   → observeForeground()
-      → 菜单栏应用每秒用原生 AX 写 ~/.seen/state/foreground.json；服务读取 5 秒内快照
+      → 暂停、只读或仅手动模式不定时采样。启用时菜单栏应用先过滤应用名，每秒用 AX 生成快照，服务读取 5 秒内的 foreground.json
       → 快照不可用：Seen --ax-front 原生 AX 读前台窗口
       → 再失败：Seen --applescript / osascript 读取 active tab {title, url}
       → 再失败：System Events 按前台 PID 读窗口标题与 AXDocument URL
@@ -25,7 +38,7 @@
       → classify()：LLM JSON → {isCourse, subject, title, keywords, confidence}；isCourse 可为 null
       → classifyNoteDecision()：auto / skip / pending；pending 写入 state.pendingCandidates 并结束，不写笔记
       → 非知识：markSeen，静默
-      → proofreadTranscript()：只对 AI 字幕/Whisper/自动字幕，按块校对专名与术语；缓存到 stateDir/proofread，失败块保留原文；原始字幕存档仍写原文
+      → proofreadTranscript() 对 AI 字幕、Whisper 和自动字幕按块校对，缓存到 stateDir/proofread。失败块保留原文，相同输入只重试失败块。原始字幕存档保留原文
       → summarize()：LLM JSON → {summary, question, answer, keyPoints, reviewCards, concepts, numbers, template, quotes, terms, resources, contentType, typeConfidence, typeReason, contentTypeSource, structureEvidence, tags, discussion, mnemonSummary}
       → groundSummary()：概念/术语/资源/原话/关键数字必须能在标题、简介或校对后字幕中找到依据，否则丢弃并记录 dropped
       → renderVideoNoteV5()（旧 renderVideoNote 仅保留给 format 4）
@@ -51,7 +64,7 @@
 
   依赖的外部工具由 `ytdlp.js` / `whisper.js` 统一解析：配置 → PATH → `~/.seen/bin`（或 `~/.seen/models`）→ 常见路径，系统里已装的始终优先。缺失时 yt-dlp、ffmpeg 自动下载（GitHub 失败走镜像；yt-dlp 用官方 `SHA2-256SUMS` 校验，ffmpeg 固定 `b6.1.1` 并用内置 SHA256 校验），Whisper 模型由面板列选项让用户选，whisper-cli 由面板按钮代跑 brew；只有 Chrome 需要用户自行安装。
 
-  结果缓存到 `~/.seen/cache/youtube`（`youtubeCacheDays`，默认 30 天，带 version 2，缺 `timedTranscript` 的旧缓存会重建）。
+  结果缓存到 `~/.seen/cache/youtube`（`youtubeCacheDays`，默认 30 天，version 3 包含 `categories`）。旧缓存按需重新读取元数据或重建时间轴。
 
 `source.js` 负责识别平台和视频 ID；`state.seenKey()` 用 `bvid:`（多 P 追加 `:p<n>`）、`douyin:<id>` 或 `youtube:<id>` 去重。B 站番剧 ep 在识别阶段先解析成 bvid，再走同一套 bvid 去重；解析失败时 ep 仍可进入处理，由 `fetchContent` 兜底。抖音只取页面评论/弹幕总数、YouTube 不抓评论，两者的笔记都会明确标注「暂未抓取」。
 
@@ -86,6 +99,8 @@
 
 - `seen`：去重表，key 为 `bvid:BV...`（多 P 追加 `:p<n>`）、`douyin:<id>`、`youtube:<id>` 或 `title:归一化标题`
 - `subjects`：学科 → { createdAt, updatedAt, videos[] }
+- `learning` 保存重温记录、偏好、逐题修订号与答题记录。`preferences` 保存收录方式、作者名单和静音阶段
+- `removed` 按路径隐藏笔记。`subjectAliases` 和 `subjectMerge` 记录别名和最近一次合并的原始成员。`kept` 记录保留旧稿的原因及差异。`pendingEdit` 保留未完成的笔记编辑
 - `pendingVideos` / `pendingReviews`：写笔记或复习进度前的恢复记录，启动和权限恢复后按身份对账
 - `failures`：失败计数与冷却
 - `stats`：processed / skipped / failed / lastMnemon
@@ -106,7 +121,7 @@
     ├── 概念/<概念名>.md    # 出现 ≥2 篇才建
     ├── 主题/<主题名>.md    # 出现 ≥3 篇才建
     ├── 字幕/<笔记名>.md    # 原始字幕/转写存档，不参与索引
-    └── 回顾/<年>-W<周>.md  # 每周回顾，已存在不覆盖
+    └── 回顾/               # 每周回顾、个人回顾、深入回顾及对照阅读，已有文件不覆盖
 ```
 
 重写笔记前的 .bak 与迁移副本放在 vault 外的 `~/.seen/backups/`。
@@ -147,7 +162,12 @@
 | analyze.js | LLM 提示词（model / evidence 双模式）、JSON 解析、总结、发布前润色、无章节视频的时间轴切段 |
 | classify-type.js | 结构证据归一、固定决策表、类型置信度档位、模板 traits 派生、补充 H2 选择（纯函数） |
 | note-content.js | 内容类型（8 类）、结构字段全量归一与按类型裁剪、可渲染字段顺序、要点时间戳、原话/术语/资源归一、质量分 |
-| review-schedule.js | 间隔复习调度：1/3/7/16/35 天阶梯、到期队列与统计 |
+| learning.js | 每日重温、跨学科关联、逐题排期与分期统计 |
+| study.js | 连接本地状态、卡片、偏好、修复与回顾读写 |
+| note-versions.js | 身份核对、卡片解析、内容退化检查、版本存储和校验 |
+| note-edits.js | 手写区追加、学科调整与合并、版本恢复、冲突检测和中断恢复 |
+| retrieval.js | 本地选段、字幕证据、问答、对照与深入回顾 |
+| review-schedule.js | 兼容旧整篇复习的到期队列与统计，提供本地日期函数 |
 | tags.js | 标签归一（学科/主题/概念）、主题词表与包含合并、主题标签合并；类型不写标签，按 contentType 派生索引分区 |
 | concept.js | 概念归一、跨笔记关联打分、概念索引 |
 | paths.js | 两种目录布局、笔记/手册/字幕/概念页/主题页相对路径、状态路径重映射 |

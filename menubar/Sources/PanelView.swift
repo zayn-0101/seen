@@ -20,6 +20,17 @@ struct PanelView: View {
             divider.padding(.vertical, 15)
 
             if let status = model.status {
+                if !status.todayTitle.isEmpty {
+                    Text("今日重温").font(.caption).foregroundStyle(secondary)
+                    Text(status.todayTitle).font(.headline).lineLimit(2).padding(.vertical, 6)
+                    HStack {
+                        Button("打开看看") { model.page("today") }
+                        Button("换一条") { model.nextTopic() }.disabled(status.readOnly)
+                        Button(status.cardLabel) { model.page("cards") }
+                    }.padding(.bottom, 12)
+                } else {
+                    Button(status.cardLabel) { model.page("cards") }.padding(.bottom, 10)
+                }
                 statusCard(status)
                 if !status.llmConfigured {
                     unconfiguredBanner.padding(.top, 10)
@@ -36,6 +47,11 @@ struct PanelView: View {
             if model.status == nil {
                 primaryButton("启动服务", icon: "power") { model.startService() }
                     .padding(.top, 15)
+            } else if model.status?.capture == false && model.status?.readOnly == false {
+                primaryButton("仅手动收录 · 修改偏好", icon: "slider.horizontal.3", fill: surface, ink: secondary) {
+                    model.page("preferences")
+                }
+                .padding(.top, 15)
             } else {
                 primaryButton(pollingLabel, icon: model.status?.polling == true ? "pause.fill" : "play.fill", fill: pollingFill, ink: pollingInk) {
                     model.togglePolling()
@@ -88,6 +104,7 @@ struct PanelView: View {
         guard let status = model.status else { return "服务未运行" }
         if status.readOnly { return "只读" }
         if status.pendingCount > 0 { return "待确认 \(status.pendingCount)" }
+        if !status.capture { return "仅手动" }
         return status.polling ? "轮询中" : "已暂停"
     }
 
@@ -95,6 +112,7 @@ struct PanelView: View {
         guard let status = model.status else { return red }
         if status.readOnly { return secondary }
         if status.pendingCount > 0 { return amber }
+        if !status.capture { return secondary }
         return status.polling ? green : amber
     }
 
@@ -144,7 +162,7 @@ struct PanelView: View {
             .font(.system(size: 10.5))
             .foregroundStyle(secondary)
             if status.pendingCount > 0 {
-                Button(action: { model.openPanel() }) {
+                Button(action: { model.page("pending") }) {
                     Label("\(status.pendingCount) 个待确认", systemImage: "tray.full")
                         .font(.system(size: 10.5, weight: .medium))
                 }
@@ -204,11 +222,12 @@ struct PanelView: View {
     private var quickActions: some View {
         VStack(spacing: 8) {
             HStack(spacing: 6) {
-                actionButton("网页面板", icon: "rectangle.on.rectangle") { model.openPanel() }
+                actionButton("知识库", icon: "books.vertical") { model.page("knowledge") }
                 actionButton("笔记目录", icon: "folder") { model.openNotes() }
                 actionButton("本周回顾", icon: "calendar") { model.weeklyReview() }
             }
             HStack(spacing: 6) {
+                actionButton("添加视频", icon: "plus") { model.page("workspace") }
                 actionButton("运行诊断", icon: "stethoscope") { model.diagnose() }
                 actionButton("设置", icon: "gearshape") { model.openSettings() }
             }

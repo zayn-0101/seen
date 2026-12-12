@@ -46,7 +46,7 @@ function formatDay(timestamp) {
   return pad(date.getMonth() + 1) + '-' + pad(date.getDate()) + ' ' + WEEKDAYS[date.getDay()]
 }
 
-function noteLink(row) {
+export function noteLink(row) {
   const rawTitle = String(row.title || '未命名视频')
   const safeTitle = rawTitle.replace(/\|/g, '｜').replace(/\]\]/g, '] ]')
   const path = String(row.notePath || '').replace(/\.md$/i, '')
@@ -63,7 +63,7 @@ export function buildWeeklyReview({ videos = [], now = new Date() } = {}) {
   const { start, end } = weekRange(year, week)
   const label = weekLabel(year, week)
 
-  const allRows = Array.isArray(videos) ? videos : []
+  const allRows = Array.isArray(videos) ? videos.filter(r=>r?.status!=='failed' && r?.status!=='incomplete' && r?.quality!==1) : []
   const rows = allRows
     .filter((row) => {
       const at = Number(row && row.createdAt)
@@ -156,8 +156,10 @@ export function buildWeeklyReview({ videos = [], now = new Date() } = {}) {
 
     lines.push('## 值得重看', '')
     for (const row of rows.slice(-3).reverse()) {
-      lines.push('- ' + noteLink(row) + ' · ' + String(row.subject || '未分类'))
+      lines.push('- ' + noteLink(row) + ' · ' + String(row.answer || row.summary || row.subject || '未分类'))
     }
+    const earlier = allRows.filter(r=>r.createdAt < start.getTime() && r.summary).sort((a,b)=>b.createdAt-a.createdAt)[0]
+    if (earlier) lines.push('', '## 以前还看过', '', '- ' + noteLink(earlier) + ' · ' + earlier.summary)
     lines.push('')
   }
 

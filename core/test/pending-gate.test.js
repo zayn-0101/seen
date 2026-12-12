@@ -16,7 +16,7 @@ function fakeCtx(classification) {
         const current = typeof classification === 'function' ? classification() : classification
         const reply = system.includes('分类助手')
           ? current
-          : { summary: '摘要', keyPoints: [], contentType: 'other' }
+          : { summary: '摘要', keyPoints: [{title:'示例主题',points:['已核对的示例要点']}], contentType: 'other' }
         yield { type: 'text-delta', text: JSON.stringify(reply) }
       },
     },

@@ -330,7 +330,7 @@ async function backupFile(vaultPath, relPath, backupDir = '') {
  *  - 同名但身份不同或未知：选择带视频标识的副本
  *  - force 仅覆盖已确认同一视频的笔记，并先备份
  */
-export function writeVideoNote({ vaultPath, noteRoot, subject, title, bvid, page = 1, videoId, source, previousNotePath = '', preservePreviousPath = false, content, force = false, layout, backupDir = '' } = {}) {
+export function writeVideoNote({ vaultPath, noteRoot, subject, title, bvid, page = 1, videoId, source, expectedText, previousNotePath = '', preservePreviousPath = false, content, force = false, layout, backupDir = '' } = {}) {
   const base = videoNotePath({ vaultPath, noteRoot, subject, title, bvid, layout })
   const targetBvid = String(bvid ?? '').trim()
   const targetVideoId = String(videoId ?? '').trim()
@@ -373,7 +373,11 @@ export function writeVideoNote({ vaultPath, noteRoot, subject, title, bvid, page
     // force 重写时把旧笔记里的手写内容搬回来，避免整篇覆盖丢掉
     let finalContent = content
     if (await vaultPathExists(vaultPath, target.relPath)) {
-      finalContent = mergeManualSection(await safeReadFile({ vaultPath, relPath: target.relPath }), content)
+      const current = await safeReadFile({ vaultPath, relPath:target.relPath })
+      if (expectedText !== undefined && current !== expectedText) throw new Error('笔记已被修改，保留旧稿，请重新整理')
+      finalContent = mergeManualSection(current, content)
+    } else if (expectedText !== undefined) {
+      throw new Error('原笔记已移动，请先确认路径')
     }
 
     await atomicWrite({ vaultPath, relPath: target.relPath, content: finalContent })
@@ -440,10 +444,11 @@ export function writeTranscriptNote({ vaultPath, noteRoot, noteName, content } =
 }
 
 /** 读取字幕存档原文。文件不存在返回 null。 */
-export async function readTranscriptNote({ vaultPath, noteRoot, noteName, owner = '', allowUnowned = false } = {}) {
+export async function readTranscriptNote({ vaultPath, noteRoot, noteName, owner = '', allowUnowned = false, details = false } = {}) {
   const root = normalizeNoteRoot(noteRoot)
   const name = safeFilename(noteName || '未命名视频', 80)
   const relPath = toPosix(transcriptNoteRelPath({ noteRoot: root, noteName: name }))
+  const result = (text, path = relPath) => details ? {text,relPath:path} : text
   const targetOwner = toPosix(owner)
   return runVault(async () => {
     let baseText = null
@@ -462,7 +467,7 @@ export async function readTranscriptNote({ vaultPath, noteRoot, noteName, owner 
       } catch {
         baseParsed = false
       }
-      if (baseParsed && targetOwner && baseOwner === targetOwner) return baseText
+      if (baseParsed && targetOwner && baseOwner === targetOwner) return result(baseText)
     }
     if (!targetOwner) {
       if (baseText === null || !baseParsed) return null
@@ -494,7 +499,7 @@ export async function readTranscriptNote({ vaultPath, noteRoot, noteName, owner 
         }
         let candidateOwner = ''
         try { candidateOwner = toPosix(transcriptNoteOwner(text)) } catch { continue }
-        if (candidateOwner && candidateOwner === targetOwner) return text
+        if (candidateOwner && candidateOwner === targetOwner) return result(text,candidateRel)
       }
       return null
     }
@@ -512,14 +517,14 @@ export async function readTranscriptNote({ vaultPath, noteRoot, noteName, owner 
     if (legacyText !== null) {
       let legacyOwner = ''
       try { legacyOwner = toPosix(transcriptNoteOwner(legacyText)) } catch { legacyOwner = '' }
-      if (legacyOwner && legacyOwner === targetOwner) return legacyText
+      if (legacyOwner && legacyOwner === targetOwner) return result(legacyText,legacyRel)
       const legacyCopy = await findCopy(dirname(legacyRel), baseName)
       if (legacyCopy !== null) return legacyCopy
-      if (allowUnowned && !legacyOwner) return legacyText
+      if (allowUnowned && !legacyOwner) return result(legacyText,legacyRel)
     }
 
     // 旧的无主存档只有在调用方确认「同名唯一」时才可用。
-    if (allowUnowned && baseText !== null && baseParsed && !baseOwner) return baseText
+    if (allowUnowned && baseText !== null && baseParsed && !baseOwner) return result(baseText)
     return null
   })
 }
@@ -543,17 +548,18 @@ export function readVaultText({ vaultPath, relPath } = {}) {
 }
 
 /** 整篇覆盖写入一篇 vault 内的 Markdown；调用方负责保留需要的内容。 */
-export function writeVaultText({ vaultPath, relPath, content } = {}) {
+export function writeVaultText({ vaultPath, relPath, content, expectedText } = {}) {
   const rel = toPosix(String(relPath ?? '')).replace(/^\/+/, '')
   if (!rel) return Promise.resolve({ ok: false, error: '缺少文件路径' })
   return runVaultTask(async () => {
+    if (expectedText !== undefined && await safeReadFile({vaultPath,relPath:rel}) !== expectedText) throw new Error('正文已改变，请刷新后重试')
     await atomicWrite({ vaultPath, relPath: rel, content: String(content ?? '') })
     return { ok: true, relPath: rel }
   })
 }
 
 /** 只改 frontmatter 的 tags 行（保留其它字段与正文）。 */
-export function updateNoteTags({ vaultPath, notePath, tags, backup } = {}) {
+export function updateNoteTags({ vaultPath, notePath, tags, backup, expectedText } = {}) {
   const relPath = toPosix(String(notePath ?? ''))
   const json = JSON.stringify(Array.isArray(tags) ? tags : [])
   return runVault(async () => {
@@ -566,6 +572,7 @@ export function updateNoteTags({ vaultPath, notePath, tags, backup } = {}) {
     }
     const match = markdown.match(/^(\uFEFF?---)(\r?\n)([\s\S]*?)\r?\n---(?=\r?\n|$)/)
     if (!match) return { ok: false, error: '笔记没有 frontmatter：' + relPath }
+    if (expectedText !== undefined && markdown !== expectedText) throw new Error('标签更新冲突，已保留原文')
     const [, opening, eol, block] = match
     const line = 'tags: ' + json
     const field = /^tags:[^\r\n]*(?:(?:\r?\n)[ \t]*-[ \t]+[^\r\n]*)*/m

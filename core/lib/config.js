@@ -26,7 +26,7 @@ export const DEFAULTS = Object.freeze({
   model: null,
   maxTokens: 4096,
   titleMinLen: 4,
-  maxSubjects: 12,
+  maxSubjects: Number.MAX_SAFE_INTEGER,
   fetchContent: true,
   fetchTranscript: true,
   transcriptProofread: true,

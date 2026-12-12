@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 400" fill="none">
+<defs>
+  <path id="pine" d="M0 0l-11 29 5-2-11 23 8-3-14 27 12-3-16 25 22-4v12H5V92l22 4-16-25 12 3L9 47l8 3L6 27l5 2Z"/>
+  <path id="bird" d="M0 0q7-2 12 4Q14-3 22-5" stroke="#425d4b" stroke-width="1.6" stroke-linecap="round"/>
+</defs>
+<circle cx="374" cy="110" r="49" fill="#e69d68"/>
+<g opacity=".88"><use href="#bird" x="286" y="105"/><use href="#bird" x="310" y="82"/><use href="#bird" transform="translate(256 93) scale(.68)"/></g>
+<path fill="#c8d9cc" d="M480 72 400 148 381 141 322 189 271 150 225 180 165 159 0 239V400H480Z"/>
+<path fill="#aac7b5" d="M480 128 432 166 413 158 350 204 300 195 225 240 119 195 0 260V400H480Z"/>
+<path fill="#85aa95" d="M480 183C423 213 410 237 353 248S244 253 176 290 7 308 0 296V400H480Z"/>
+<path fill="#e0e8d6" d="M168 284Q366 250 351 273T399 284Q494 269 480 309V400H0V311L228 299 295 277Z"/>
+<path fill="#507f65" d="M480 263Q459 289 399 323L201 400H480Z"/>
+<g fill="#507f65">
+<use href="#pine" transform="translate(468 173) scale(1.2)"/><use href="#pine" transform="translate(438 218) scale(.82)"/>
+<use href="#pine" transform="translate(414 250) scale(.66)"/><use href="#pine" transform="translate(394 267) scale(.65)"/>
+</g>
+<path fill="#315942" d="M480 295C386 364 303 345 139 400H480Z"/>
+<g fill="#315942"><use href="#pine" transform="translate(451 229) scale(1.16)"/><use href="#pine" transform="translate(396 284) scale(.73)"/><use href="#pine" transform="translate(364 268) scale(.95)"/></g>
+</svg>

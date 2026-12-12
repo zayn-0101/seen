@@ -131,9 +131,10 @@ if [ "$BUNDLE" = "1" ]; then
   echo "复制服务代码 …"
   APP_RES="$APP/Contents/Resources/app"
   mkdir -p "$APP_RES"
-  cp -R "$REPO/server" "$REPO/core" "$REPO/web" "$APP_RES/"
+  mkdir -p "$APP_RES/core"
+  cp -R "$REPO/core/lib" "$REPO/core/package.json" "$REPO/core/LICENSE" "$REPO/core/README.md" "$APP_RES/core/"
+  cp -R "$REPO/server" "$REPO/web" "$APP_RES/"
   cp "$REPO/package.json" "$APP_RES/"
-  rm -rf "$APP_RES/core/test"
   echo "  运行时 + 代码：$(du -sh "$APP/Contents/Resources" | cut -f1)"
 fi
 

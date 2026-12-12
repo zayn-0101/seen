@@ -29,7 +29,14 @@ export function buildHistoryFromState(state) {
     if (!Array.isArray(data?.videos)) continue
     for (const video of data.videos) {
       if (!video || typeof video !== 'object') continue
+      if (state.removed?.[video.notePath]) continue
       rows.push({
+        chapters: video.chapters,
+        cid: video.cid,
+        publishedAt: video.publishedAt,
+        status: video.status,
+        proofread: video.proofread,
+        noteTags: video.noteTags,
         subject,
         title: video.title,
         source: video.source || detectSource({ url: video.url }) || (video.bvid ? 'bilibili' : ''),
@@ -84,14 +91,14 @@ export function findDuplicateVideos(history) {
 export function videosForManual(state, subject) {
   const videos = state?.subjects?.[subject]?.videos
   if (!Array.isArray(videos)) return []
-  return videos.filter(video => video && typeof video === 'object').map((video) => ({
+  return videos.filter(video => video && typeof video === 'object' && video.status !== 'failed' && !state.removed?.[video.notePath]).map((video) => ({
     title: video.title,
     bvid: video.bvid || '',
     notePath: video.notePath,
     summary: video.summary || '',
     concepts: Array.isArray(video.concepts) ? video.concepts : [],
-    terms: Array.isArray(video.terms) ? video.terms : [],
-    template: video.template && typeof video.template === 'object' ? video.template : {},
+    terms: video.quality !== 1 && Array.isArray(video.terms) ? video.terms : [],
+    template: video.quality !== 1 && video.template && typeof video.template === 'object' ? video.template : {},
     question: video.question || '',
     answer: video.answer || '',
     createdAt: video.createdAt || Date.now(),
@@ -131,7 +138,8 @@ export async function rebuildKnowledgePages({ vaultPath, noteRoot, state, layout
   for (const { subject, videos } of manuals) {
     await updateSubjectManual({ vaultPath, noteRoot, subject, videos, layout })
   }
-  await updateOverview({ vaultPath, noteRoot, subjects, videos: history, layout })
+  const activeSubjects = [...new Set(history.map(v => v.subject))]
+  await updateOverview({ vaultPath, noteRoot, subjects:activeSubjects, videos: history, layout })
   log('rebuild.pages videos=' + history.length + ' concepts=' + conceptPages.length + ' topics=' + topicPages.length + ' manuals=' + manuals.length)
   return { videos: history.length, concepts: conceptPages.length, topics: topicPages.length, subjects: subjects.length }
 }

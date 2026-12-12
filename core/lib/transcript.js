@@ -13,7 +13,7 @@ import { promisify } from 'node:util'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join, basename } from 'node:path'
-import { BILI_UA, BILI_REFERER, pickSubtitleEntry, subtitleSourceFromEntry } from './bilibili.js'
+import { BILI_UA, BILI_REFERER, parsePlayerSubtitles, pickSubtitleEntry, subtitleSourceFromEntry } from './bilibili.js'
 import { ensureYtDlp } from './ytdlp.js'
 import { ensureFfmpeg, ensureWhisperModel, estimateTranscribeMinutes, transcribeAudio } from './whisper.js'
 
@@ -44,7 +44,7 @@ function readCache(bvid, cid, config = {}) {
     if (Date.now() - statSync(file).mtimeMs > maxAge) return null
     const data = JSON.parse(readFileSync(file, 'utf8'))
     if (typeof data?.text === 'string' && data.text.length > 0) {
-      return { text: data.text, timed: typeof data.timed === 'string' ? data.timed : '', source: data.source || 'ai-subtitle', detail: 'cache' }
+      return { text: data.text, segments: Array.isArray(data.segments) ? data.segments : [], timed: typeof data.timed === 'string' ? data.timed : '', source: data.source || 'ai-subtitle', detail: 'cache' }
     }
   } catch { /* 忽略缓存错误 */ }
   return null
@@ -60,6 +60,7 @@ function writeCache(bvid, cid, result) {
       cid: String(cid || ''),
       text: result.text,
       timed: result.timed || '',
+      segments: result.segments,
       source: result.source || 'ai-subtitle',
       savedAt: new Date().toISOString(),
     }), 'utf8')
@@ -196,7 +197,7 @@ async function fetchSubtitleText(entry, cookieHeader = '') {
   if (!res.ok) return ''
   const data = await res.json()
   const body = Array.isArray(data?.body) ? data.body : []
-  return body.map((item) => String(item?.content || '').trim()).filter(Boolean).join(' ')
+  return parsePlayerSubtitles(body)
 }
 
 async function downloadViaYtDlp({ url, config = {} } = {}) {
@@ -337,9 +338,9 @@ export async function fetchTranscript({ bvid, cid, page = 1, url, title = '', au
     const picked = pickSubtitleEntry(subtitleEntries, { aid, cid })
     if (picked) {
       try {
-        const text = await fetchSubtitleText(picked, cookieHeader)
+        const { text, timed, segments } = await fetchSubtitleText(picked, cookieHeader)
         if (text) {
-          const result = { text, timed: '', source: subtitleSourceFromEntry(picked), detail: 'player-info', page }
+          const result = { text, timed, segments, source: subtitleSourceFromEntry(picked), detail: 'player-info', page }
           writeCache(bvid, cid, result)
           return result
         }

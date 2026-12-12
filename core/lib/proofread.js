@@ -8,10 +8,9 @@ export const PROOFREAD_SOURCES = Object.freeze(['ai-subtitle', 'whisper', 'auto-
 
 export const PROOFREAD_KINDS = Object.freeze(['person', 'place', 'work', 'org', 'event', 'term', 'number'])
 
-const PROOFREAD_VERSION = 2
+const PROOFREAD_VERSION = 3
 const MAX_CHUNK_CHARS = 2500
 const CHUNK_OVERLAP = 200
-const MAX_CHUNKS = 12
 const PROOFREAD_CONCURRENCY = 3
 const MAX_CORRECTION_CHARS = 80
 const MAX_LENGTH_DELTA = 12
@@ -22,7 +21,7 @@ const PROOFREAD_SYSTEM = [
   '不要改普通句子、语序、标点、口语和语气；不要润色；不要补充字幕里没有的信息；不要输出解释。',
   '只返回 JSON，不要 Markdown 代码块，不要前后说明。',
   'JSON 格式：{"corrections":[{"before":"字幕原文中逐字出现的连续短片段","after":"修正后的同一片段","kind":"person|place|work|org|event|term|number","confidence":"high|medium","reason":"一句话"}]}',
-  '规则：before 必须能在给定字幕中逐字找到；before 和 after 都不含换行，长度不超过 80 字；只改错的那几个字，前后文保持不变；不确定就不要输出。',
+  '规则：before 必须能在给定字幕中逐字找到；before 和 after 都不含换行，长度不超过 80 字；同一词出现多次时，before 和 after 都要带一小段可唯一定位的原句，只改错的那几个字，前后文保持不变；不确定就不要输出。',
   '请按字幕顺序逐段扫描，不要只挑最明显的几个；人名、地名、作品、机构、历史事件、术语、数字都要检查，把本段内所有确定的错误都列出来。',
 ].join('\n')
 
@@ -42,19 +41,15 @@ export function shouldProofread(source) {
   return PROOFREAD_SOURCES.includes(String(source || '').trim().toLowerCase())
 }
 
-/** 把长字幕切成带少量重叠的块；最后一块吃掉剩余内容，避免截断。 */
-export function splitProofreadChunks(text, { maxChars = MAX_CHUNK_CHARS, overlap = CHUNK_OVERLAP, maxChunks = MAX_CHUNKS } = {}) {
+/** 把长字幕切成带少量重叠的块，不截断尾部。 */
+export function splitProofreadChunks(text, { maxChars = MAX_CHUNK_CHARS, overlap = CHUNK_OVERLAP } = {}) {
   const source = String(text || '')
   if (!source) return []
   if (source.length <= maxChars) return [source]
 
   const chunks = []
   let start = 0
-  while (start < source.length && chunks.length < maxChunks) {
-    if (chunks.length === maxChunks - 1) {
-      chunks.push(source.slice(start))
-      break
-    }
+  while (start < source.length) {
     let end = Math.min(start + maxChars, source.length)
     if (end < source.length) {
       const window = source.slice(start, end)
@@ -174,14 +169,18 @@ export function applyCorrections(text, corrections, { minConfidence = 'high' } =
       skipped.push({ ...correction, reason: 'not-found' })
       continue
     }
-    const parts = output.split(correction.before)
-    const count = parts.length - 1
-    if (count <= 0) {
-      skipped.push({ ...correction, reason: 'not-found' })
+    const { before, after } = correction
+    const at = output.indexOf(before)
+    const line = output.slice(output.lastIndexOf('\n', at) + 1)
+    const stamp = line.match(/^\[\d+:\d+(?::\d+)?\]/)?.[0] || ''
+    // 无定位的重复词保持原状。数字建议仅供核对，不能改变原始证据。
+    if (output.indexOf(before, at + 1) >= 0 || at < output.length - line.length + stamp.length ||
+        /\d/.test(before + after) || before.includes('[') || after.includes('[')) {
+      skipped.push({ ...correction, reason: 'ambiguous-or-protected' })
       continue
     }
-    output = parts.join(correction.after)
-    applied.push({ ...correction, count })
+    output = output.slice(0, at) + after + output.slice(at + before.length)
+    applied.push({ ...correction, count: 1 })
   }
   return { text: output, applied, skipped }
 }
@@ -295,7 +294,7 @@ export async function proofreadTranscript(ctx, config = {}, {
   const cached = await readCachedCorrections(cachePath)
   let corrections = []
 
-  if (cached) {
+  if (cached && !cached.partial) {
     const normalized = normalizeCorrections(cached, { transcript: textForPrompt })
     corrections = normalized.corrections
     stats.cached = true
@@ -303,8 +302,17 @@ export async function proofreadTranscript(ctx, config = {}, {
   } else {
     const chunks = splitProofreadChunks(textForPrompt, { maxChars: chunkChars })
     stats.chunks = chunks.length
+    const completed = {}
+    stats.reused = 0
     const tasks = chunks.map((chunk, index) => async () => {
       try {
+        const saved = cached?.partial?.[index]
+        if (Array.isArray(saved)) {
+          const normalized = normalizeCorrections(saved, { transcript: chunk })
+          completed[index] = normalized.corrections
+          stats.reused += 1
+          return { corrections: normalized.corrections, rejected: normalized.rejected.length, error: '' }
+        }
         const raw = await requestProofread(ctx, config, buildProofreadPrompt({
           title,
           source,
@@ -314,6 +322,7 @@ export async function proofreadTranscript(ctx, config = {}, {
         }))
         if (!raw) return { corrections: [], rejected: 0, error: 'empty-output' }
         const normalized = normalizeCorrections(raw, { transcript: chunk })
+        completed[index] = normalized.corrections
         return { corrections: normalized.corrections, rejected: normalized.rejected.length, error: '' }
       } catch (error) {
         return { corrections: [], rejected: 0, error: String(error?.message || error).slice(0, 200) }
@@ -321,15 +330,18 @@ export async function proofreadTranscript(ctx, config = {}, {
     })
     const results = await mapWithConcurrency(tasks, concurrency)
     const collected = []
-    for (const result of results) {
+    for (const [index,result] of results.entries()) {
       collected.push(result.corrections)
       stats.skipped += result.rejected
-      if (result.error) stats.errors.push(result.error)
+      if (result.error) {
+        stats.errors.push(result.error)
+        ;(stats.failedChunks ||= []).push(index + 1)
+      }
     }
     corrections = mergeCorrections(collected)
     stats.corrections = corrections.length
-    // 只有全部块都成功时才缓存；空输出/网络失败下次重试，避免一次失败永久锁死这篇字幕。
-    if (stats.errors.length === 0) {
+    // 缓存只复用本次字幕散列下成功的段。失败段下次重试，原文仍可阅读。
+    if (Object.keys(completed).length) {
       await writeCachedCorrections(cachePath, {
         version: PROOFREAD_VERSION,
         hash,
@@ -338,6 +350,7 @@ export async function proofreadTranscript(ctx, config = {}, {
         chunkChars,
         createdAt: new Date().toISOString(),
         corrections,
+        ...(stats.errors.length ? { partial: completed } : {}),
         errors: stats.errors,
       })
     }

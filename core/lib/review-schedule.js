@@ -89,7 +89,7 @@ export function collectReviews(videos = [], { now = Date.now(), limit = 20 } = {
     .sort((a, b) => String(a.review.due || '').localeCompare(String(b.review.due || '')) || b.quality - a.quality)
     .slice(0, Math.floor(limit)) : []
 
-  const reviewed = rows.filter((row) => row && row.review && Number(row.review.reps) > 0)
+  const reviewed = rows.filter((row) => row && row.review && (row.review.lastAt || Number(row.review.reps) > 0))
   const scores = rows.map((row) => Number(row && row.quality)).filter((value) => Number.isFinite(value) && value > 0)
   const averageQuality = scores.length ? Math.round((scores.reduce((sum, value) => sum + value, 0) / scores.length) * 10) / 10 : 0
   return {

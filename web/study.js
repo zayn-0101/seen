@@ -1,0 +1,515 @@
+import { toolsView } from './study-tools.js'
+
+// 系统颜色沿用网页主题，正文、输入和模型输出只用 textContent。
+export function mount({
+  api,
+  el,
+  load,
+  showToast,
+  obsidianUrl,
+  updateNoteType,
+  resummarizeNote,
+  types,
+  state,
+}) {
+  const $ = (id) => document.getElementById(id)
+  const page = $('study'),
+    dialog = $('reading'),
+    reader = $('reader')
+  const pending = $('pendingCard')
+  const get = (path, params = {}) => api('/api/' + path + '?' + new URLSearchParams(params))
+  const post = (path, data) => api('/api/' + path, { method: 'POST', body: JSON.stringify(data) })
+  const title = (text) => el('h1', 'study-title', text)
+  const label = (text) => el('p', 'label', text)
+  const day = (ms) =>
+    new Date(ms).toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' })
+  const row = (...nodes) => {
+    const box = el('div', 'study-row')
+    box.append(...nodes)
+    return box
+  }
+  const group = (name, ...nodes) => {
+    const box = el('section', 'study-group')
+    box.append(el('h2', '', name), ...nodes)
+    return box
+  }
+  const link = (text, href, cls = 'quiet') => {
+    const a = el('a', cls, text)
+    if (/^https?:\/\/|^obsidian:\/\//i.test(href)) {
+      a.href = href
+      a.target = '_blank'
+      a.rel = 'noreferrer'
+    } else if (href?.startsWith('#')) a.href = href
+    else a.hidden = true
+    return a
+  }
+  function warn(error) {
+    if (dialog.open) {
+      const message = el('p', 'reading-error', error.message)
+      reader.prepend(message)
+      dialog.scrollTop = 0
+    } else showToast(error.message)
+  }
+  function button(text, fn, cls = 'quiet') {
+    const b = el('button', cls, text)
+    b.type = 'button'
+    b.onclick = async () => {
+      b.disabled = true
+      try {
+        await fn(b)
+      } catch (e) {
+        warn(e)
+      } finally {
+        b.disabled = false
+      }
+    }
+    return b
+  }
+  function select(options, chosen) {
+    const box = el('select', 'study-field')
+    for (const [value, text] of options) box.add(new Option(text, value, false, value === chosen))
+    return box
+  }
+  const drafts = new Map()
+  function reflection(notePath) {
+    const input = el('textarea', 'thought')
+    input.placeholder = '这次想到什么？写一句就好。'
+    input.rows = 1
+    input.value = drafts.get(notePath) || ''
+    input.oninput = () => drafts.set(notePath, input.value)
+    const save = button('写进笔记', async () => {
+      if (!input.value.trim()) {
+        input.focus()
+        return
+      }
+      await post('notes/reflection', { notePath, text: input.value })
+      drafts.delete(notePath)
+      input.value = ''
+      save.textContent = '已保存'
+      setTimeout(() => (save.textContent = '写进笔记'), 1800)
+    })
+    return row(input, save)
+  }
+  function noteButton(item, reason = '') {
+    const b = button('', () => open(item.notePath), 'reading-link')
+    b.append(
+      el('span', '', item.subject || '笔记'),
+      el('strong', '', item.title),
+      el('span', '', reason || item.reason || '查看')
+    )
+    return b
+  }
+  const fold = (heading, ...nodes) => {
+    const d = el('details', 'fold')
+    d.append(el('summary', '', heading), ...nodes)
+    return d
+  }
+  let serial = 0,
+    seq = 0,
+    shortcut = null
+  async function open(notePath, q = '') {
+    const req = ++seq
+    const data = await get('explore', { notePath, q })
+    if (req !== seq) return
+    const item = data.row
+    reader.replaceChildren(
+      label(item.subject + '　' + day(item.createdAt)),
+      title(item.title),
+      el('p', 'lead', item.summary)
+    )
+    const actions = row(link('打开原片', item.url), link('Obsidian', obsidianUrl(notePath)))
+    const slot = el('div')
+    const gradeRow = async () => {
+      const result = await get('reviews', { scope: 'card', all: '1', notePath })
+      slot.replaceChildren()
+      for (const c of result.cards) {
+        const change = async (rating) => {
+          await rate(c, rating)
+          await gradeRow()
+        }
+        slot.append(
+          fold(
+            c.question,
+            el('p', 'lead', c.answer),
+            row(
+              button(c.pin ? '取消重点' : '重点复习', () => change(c.pin ? 'unpin' : 'pin')),
+              button(c.paused ? '恢复复习' : '暂停这题', () => change(c.paused ? 'resume' : 'pause')),
+              label(c.attempts ? '答过 ' + c.attempts + ' 次，连续记住 ' + c.streak + ' 次' : '尚未答过')
+            )
+          )
+        )
+      }
+      if (!result.cards.length) slot.append(label('还没有可用的问答。'))
+    }
+    const star = button(item.star ? '取消想记住' : '想记住', async () => {
+      item.star = !item.star
+      await post('today/feedback', { notePath, action: item.star ? 'star' : 'unstar' })
+      star.textContent = item.star ? '取消想记住' : '想记住'
+    })
+    actions.append(star)
+    reader.append(actions, reflection(notePath))
+    if (data.manual) reader.append(fold('我的补充', el('pre', 'reading-text', data.manual)))
+    const evidence = data.evidence
+    if (evidence)
+      reader.append(
+        group(
+          '字幕中的相关片段',
+          el('p', 'quote', evidence.text),
+          link(
+            Number.isFinite(evidence.time) && item.source !== 'douyin' ? '从这里播放' : '打开视频',
+            evidence.url
+          )
+        )
+      )
+    const body = el('pre', 'reading-text', data.text.replace(/^---[\s\S]*?\n---\n/, ''))
+    reader.append(fold('阅读笔记', body))
+    if (data.transcript) {
+      const source = el('pre', 'reading-text', data.transcript)
+      const search = el('input', 'study-field')
+      search.placeholder = '在字幕里找一句话'
+      const results = el('div', 'find-lines')
+      search.oninput = () => {
+        results.replaceChildren()
+        const term = search.value.trim()
+        if (!term) return
+        const pos = data.transcript.toLowerCase().indexOf(term.toLowerCase())
+        if (pos < 0) results.append(label('没找到匹配的原句'))
+        else {
+          const start = data.transcript.lastIndexOf('\n', pos) + 1
+          const line = data.transcript.slice(start).split('\n')[0]
+          results.append(el('p', 'quote', line.slice(Math.max(0, pos - start - 90), pos - start + 160)))
+          const stamp = line.match(/^\[([\d:]+)\]/)
+          if (stamp && item.source !== 'douyin' && /^https?:/.test(item.url)) {
+            const url = new URL(item.url)
+            url.searchParams.set(
+              't',
+              stamp[1].split(':').reduce((s, n) => s * 60 + Number(n), 0) +
+                (item.source === 'youtube' ? 's' : '')
+            )
+            results.append(link('跳到原片', url.href))
+          }
+        }
+      }
+      reader.append(fold('查看字幕原文', search, results, source))
+    }
+    const cards = fold('查看和管理复习卡片', slot)
+    cards.ontoggle = () => {
+      if (cards.open) gradeRow().catch(warn)
+    }
+    reader.append(cards)
+    for (const rel of data.links.slice(0, 4)) reader.append(noteButton(rel))
+    const subject = el('input', 'study-field')
+    subject.value = item.subject
+    subject.setAttribute('aria-label', '学科')
+    const type = select(
+      [['auto', '自动判断类型'], ...types.map((t) => [t.id, t.label])],
+      item.contentTypeLocked ? item.contentType : 'auto'
+    )
+    type.setAttribute('aria-label', '类型')
+    const status = label('')
+    type.onchange = () => updateNoteType(item, type, status)
+    const versions = el('div')
+    const versionPanel = fold('版本历史', versions)
+    versionPanel.ontoggle = async () => {
+      if (!versionPanel.open) return
+      try {
+        const list = await get('notes/versions', { notePath })
+        versions.replaceChildren()
+        if (!list.versions.length) versions.append(label('还没有历史版本。'))
+        for (const v of list.versions) {
+          if (v.invalid) {
+            versions.append(label(v.reason))
+            continue
+          }
+          const link = button(
+            new Date(v.at).toLocaleString() + '　' + v.reason + '　' + v.cards + ' 张卡片',
+            async () => {
+              const diff = await get('notes/versions', { notePath, id: v.id })
+              const box = el('div', 'changes')
+              box.append(
+                group('当时', el('pre', 'reading-text', diff.previous)),
+                group('现在', el('pre', 'reading-text', diff.current))
+              )
+              link.after(
+                box,
+                button(
+                  '恢复这一版，保留当前补充与答题进度',
+                  async () => {
+                    if (!confirm('恢复这篇笔记的历史版本？当前内容会先备份。')) return
+                    await post('notes/restore-version', { notePath, id: v.id, hash: diff.hash })
+                    await load()
+                    await open(notePath)
+                  },
+                  'solid'
+                )
+              )
+            }
+          )
+          versions.append(link)
+        }
+      } catch (e) {
+        warn(e)
+      }
+    }
+    reader.append(
+      versionPanel,
+      fold(
+        '整理与管理',
+        row(
+          subject,
+          button('调整学科', async () => {
+            await post('notes/subject', { notePath, subject: subject.value, hash: data.hash })
+            await load()
+            await open(notePath)
+          }),
+          type,
+          status
+        ),
+        row(
+          button('用存档重新整理', async (b) => {
+            await resummarizeNote(notePath, b)
+            await open(notePath)
+          }),
+          button('移出知识库', async () => {
+            if (!confirm('移出后将暂停推荐和复习，保留原文件，可随时恢复。')) return
+            await post('notes/remove', { notePath })
+            dialog.close()
+            await load()
+            await route()
+          })
+        )
+      )
+    )
+    if (!dialog.open) dialog.showModal()
+    dialog.scrollTop = 0
+  }
+
+  const tools = toolsView({
+    get,
+    post,
+    el,
+    button,
+    group,
+    fold,
+    link,
+    label,
+    select,
+    noteButton,
+    open,
+    row,
+    title,
+    load,
+    state,
+    showToast,
+    route,
+    day,
+  })
+  const rate = (c, rating) =>
+    post('reviews', { notePath: c.notePath, cardId: c.cardId, revision: c.revision, rating })
+  async function home(box) {
+    const [data, reviews] = await Promise.all([get('today'), get('reviews', { scope: 'card' })])
+    const item = data.item
+    const heading = el('header', 'dayline')
+    heading.append(
+      title('今日重温'),
+      label(new Date().toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' }))
+    )
+    box.append(heading)
+    const feature = el('section', 'feature')
+    if (!item) {
+      feature.append(
+        el('h2', '', '留点好奇，明天再来。'),
+        el('p', 'lead', '今天没有合适的旧笔记。可以随意翻翻知识库，或记下一段新见闻。'),
+        row(link('翻翻知识库', '#knowledge', 'solid'), link('添加视频', '#workspace'))
+      )
+    } else {
+      const notePath = item.notePath
+      const action = async (action) => {
+        await post('today/feedback', { notePath, action })
+        if (action === 'open') await open(notePath)
+        else await route()
+      }
+      feature.append(
+        label(item.subject + '　' + day(item.createdAt) + ' 收录'),
+        el('h2', '', item.title),
+        el('p', 'lead', item.answer || item.summary),
+        row(
+          button('展开看看', () => action('open'), 'solid'),
+          link('回到原片', item.url),
+          button(data.star ? '已标记想记住' : '想记住', () => action(data.star ? 'unstar' : 'star')),
+          button('换一条', () => action('next')),
+          button('少看 30 天', () => action('quiet'))
+        )
+      )
+      if (data.hint && location.hash !== '#settings' && !state.snapshot?.status?.readOnly)
+        post('today/feedback', { notePath, action: 'seen' }).catch(() => {})
+    }
+    box.append(feature)
+    if (item) box.append(reflection(item.notePath))
+    const n = reviews.cards.length
+    const line = row(
+      el('strong', '', n ? '有空，试试这 ' + n + ' 道题' : '想再想想？'),
+      link(n ? '开始轻复习' : '随意翻卡', '#cards', 'solid')
+    )
+    line.classList.add('invitation')
+    box.append(line)
+    if (item) {
+      if (data.links.length) box.append(group('你可能还记得', ...data.links.map((l) => noteButton(l))))
+      box.append(
+        group(
+          '沿着这个问题继续看',
+          el('p', 'lead', data.prompt),
+          row(
+            button('在笔记库里找', () => {
+              $('historySearch').value = item.concepts?.[0] || item.subject
+              $('historySearch').dispatchEvent(new Event('input'))
+              location.hash = 'knowledge'
+            }),
+            link('去浏览器搜索', 'https://www.google.com/search?q=' + encodeURIComponent(data.prompt))
+          )
+        )
+      )
+    }
+  }
+
+  async function cards(box, more = false) {
+    const result = await get('reviews', { scope: 'card', more: more ? '1' : '0' })
+    const list = result.cards
+    box.replaceChildren(title('轻复习'))
+    let pos = 0
+    const display = () => {
+      shortcut = null
+      box.replaceChildren(title('轻复习'))
+      const c = list[pos]
+      if (!c) {
+        box.append(el('p', 'lead', result.total ? '今天就到这里。' : '还没有可以翻看的问答。'))
+        if (result.more) box.append(button('再翻几张', () => cards(box, true), 'solid'))
+        box.append(link('探索知识库', '#explore'))
+        return
+      }
+      const desk = el('section', 'feature flash')
+      desk.append(label(c.subject + '　' + (pos + 1) + ' / ' + list.length), el('h2', '', c.question))
+      let submitting = false
+      const advance = async (rating) => {
+        if (submitting) return
+        submitting = true
+        try {
+          await rate(c, rating)
+          pos++
+          display()
+        } finally {
+          submitting = false
+        }
+      }
+      const nav = row(
+        button('打开笔记', () => open(c.notePath, c.answer)),
+        link('原片', c.url),
+        button('跳过', () => advance('skip')),
+        button('暂停这题', () => advance('pause'))
+      )
+      const reveal = button(
+        '查看答案',
+        () => {
+          reveal.remove()
+          const ratings = ['again', 'hard', 'easy'].map((rating, i) =>
+            button(
+              ['1　忘了', '2　有点模糊', '3　记住了'][i],
+              () => advance(rating),
+              i === 2 ? 'solid' : 'quiet'
+            )
+          )
+          desk.append(el('p', 'answer', c.answer), row(...ratings))
+          shortcut = (event) => ratings[Number(event.key) - 1]?.click()
+        },
+        'solid'
+      )
+      desk.append(label(c.title), reveal)
+      shortcut = (event) => {
+        if (event.code === 'Space') {
+          event.preventDefault()
+          reveal.click()
+        }
+      }
+      box.append(
+        desk,
+        nav,
+        reflection(c.notePath),
+        label('空格查看答案，按 1、2、3 反馈。跳过不会影响成绩。')
+      )
+    }
+    display()
+  }
+
+  async function route() {
+    const id = ++serial
+    shortcut = null
+    if (dialog.open) dialog.close()
+    const preferences = location.hash === '#preferences'
+    const hash = preferences ? 'workspace' : location.hash.slice(1)
+    const nav = [...document.querySelectorAll('.sidebar-nav a[href]')]
+    const key = nav.some((a) => a.hash === '#' + hash) ? hash : 'today'
+    for (const a of nav) {
+      if (a.hash === '#' + key) {
+        a.setAttribute('aria-current', 'location')
+        document.querySelector('.breadcrumb strong').textContent = a.textContent.trim()
+      } else a.removeAttribute('aria-current')
+    }
+    if (key !== 'pending') $('workspace').querySelector('.grid').append(pending)
+    $('workspace').hidden = key !== 'workspace'
+    $('knowledge').hidden = key !== 'knowledge'
+    page.hidden = ['workspace', 'knowledge'].includes(key)
+    document.body.dataset.view = key
+    $('llmPill').hidden = key !== 'workspace'
+    if (key === 'workspace') {
+      const container = $('preferences')
+      await tools.preferences(container)
+      if (preferences && id === serial) {
+        container.querySelector('details').open = true
+        container.querySelector('select').focus()
+      }
+      return
+    }
+    if (key === 'knowledge') return
+    const box = el('div', 'study-pane')
+    if (key === 'pending') {
+      box.append(title('待确认'), label('拿不准是否值得留下的内容会出现在这里。'), pending)
+    } else if (key === 'today') await home(box)
+    else if (key === 'cards') await cards(box)
+    else if (key === 'explore') await tools.explore(box)
+    else if (key === 'recaps') await tools.recaps(box)
+    else await tools.issues(box, key)
+    if (id === serial) {
+      page.replaceChildren(box)
+      if (key === 'cards') {
+        box.tabIndex = -1
+        box.focus({ preventScroll: true })
+      }
+    }
+  }
+
+  document.addEventListener('keydown', (event) => {
+    if (
+      event.repeat ||
+      event.isComposing ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey ||
+      document.querySelector('dialog[open]') ||
+      event.target.closest('button, textarea, input, select, a, summary')
+    )
+      return
+    if (location.hash === '#cards') shortcut?.(event)
+  })
+  document.addEventListener('seen:open', (event) =>
+    open(event.detail?.notePath || event.detail, event.detail?.q || '').catch(warn)
+  )
+  document.addEventListener('seen:route', () => {
+    window.scrollTo(0, 0)
+    route().catch(warn)
+  })
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && !dialog.open && document.body.dataset.view === 'today')
+      route().catch(warn)
+  })
+  return route()
+}

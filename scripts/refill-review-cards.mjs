@@ -2,7 +2,7 @@
 /**
  * 给旧笔记补 3~5 张真正的复习问答卡。
  *
- * 默认只生成并打印，不写文件；加 --apply 才写入，写前把每篇原文和生成结果备份到
+ * 默认离线清点。--online、--refresh 和 --apply 可能把材料交给配置的模型，--apply 才写入，写前把每篇原文和生成结果备份到
  * ~/.seen/backups/review-cards-<时间>/manifest.json。
  *
  * 用法：
@@ -12,12 +12,14 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { dirname, join } from 'node:path'
 import { resolveConfig } from '../core/lib/config.js'
 import { readVaultText, resolveVaultPath, writeVaultText } from '../core/lib/obsidian.js'
+import { withInstanceLock } from '../core/lib/instance-lock.js'
 import { loadState } from '../core/lib/state.js'
 import { parseNoteMarkdown } from '../core/lib/note-check.js'
+import { digest, managedText, matchesNote, readCards } from '../core/lib/note-versions.js'
 import { normalizeReviewCards } from '../core/lib/note-content.js'
 import { spaceCjk } from '../core/lib/text.js'
 import { callLlm, parseJson } from '../core/lib/analyze.js'
@@ -31,7 +33,12 @@ const limit = Number(limitArg.split('=')[1]) || 0
 const onlyArg = args.find((item) => item.startsWith('--only=')) || ''
 const only = onlyArg.slice('--only='.length).trim()
 const cacheArg = args.find((item) => item.startsWith('--cache=')) || ''
-const cachePath = cacheArg ? cacheArg.slice('--cache='.length) : join(homedir(), '.seen', 'cache', 'review-cards-draft.json')
+const config = resolveConfig({
+  vaultPath: process.env.SEEN_VAULT || undefined,
+  stateDir: process.env.SEEN_STATE_DIR || undefined,
+  noteRoot: process.env.SEEN_NOTE_ROOT || undefined,
+})
+const cachePath = cacheArg ? cacheArg.slice('--cache='.length) : join(config.stateDir, '..', 'cache', 'review-cards-draft.json')
 
 const SYSTEM = '你是视频笔记的复习卡编辑。只输出 JSON，不要 Markdown 代码块，不要解释。'
 
@@ -50,7 +57,7 @@ function readCache() {
 }
 
 function saveCache(cache) {
-  mkdirSync(join(homedir(), '.seen', 'cache'), { recursive: true })
+  mkdirSync(dirname(cachePath), { recursive: true })
   writeFileSync(cachePath, JSON.stringify(cache, null, 2) + '\n', { mode: 0o600 })
 }
 
@@ -60,9 +67,9 @@ function collectNotes(state) {
   for (const bucket of Object.values(state.subjects || {})) {
     for (const video of Object.values(bucket?.videos || {})) {
       const relPath = String(video?.notePath || '').trim()
-      if (!relPath || seen.has(relPath)) continue
+      if (!relPath || seen.has(relPath) || state.removed?.[relPath] || ['failed','incomplete'].includes(video.status) || video.quality===1) continue
       seen.add(relPath)
-      records.push({ relPath, subject: String(video?.subject || bucket?.name || ''), title: String(video?.displayTitle || video?.title || '') })
+      records.push({ relPath, video, title: String(video?.displayTitle || video?.title || '') })
     }
   }
   return records.sort((a, b) => a.relPath.localeCompare(b.relPath, 'zh-Hans-CN'))
@@ -108,7 +115,7 @@ function contextBeforeReview(text, block) {
   const lines = block.lines.slice(0, block.heading)
   const abstractIndex = lines.findIndex((line) => line.startsWith('> [!abstract]'))
   const body = abstractIndex >= 0 ? lines.slice(abstractIndex) : lines
-  return body.join('\n').replace(/<!--[\s\S]*?-->/g, '').trim().slice(0, 9000)
+  return managedText(body.join('\n')).replace(/<!--[\s\S]*?-->/g, '').trim().slice(0, 9000)
 }
 
 function renderBlock(cards) {
@@ -196,9 +203,8 @@ function stamp() {
 }
 
 async function main() {
-  const config = resolveConfig()
   const vaultPath = resolveVaultPath(config)
-  const state = loadState(join(config.stateDir, 'state.json'))
+  const state = loadState(join(config.stateDir, 'state.json'),{strict:true})
   let notes = collectNotes(state)
   if (only) notes = notes.filter((note) => note.relPath.includes(only) || note.title.includes(only))
   if (limit > 0) notes = notes.slice(0, limit)
@@ -208,7 +214,12 @@ async function main() {
   }
 
   const cache = refresh ? {} : readCache()
-  const llmConfig = await resolveLlmConfig()
+  if (!apply && !refresh && !args.includes('--online')) {
+    log('离线检查，共 '+notes.length+' 篇。使用 --online、--refresh 或 --apply 时可能发送材料到配置的模型服务。')
+    return
+  }
+  const {config:llmConfig} = await resolveLlmConfig()
+  if (!llmConfig?.model) throw new Error('未配置模型')
   const client = createLlmClient(llmConfig)
   const prepared = []
 
@@ -221,26 +232,34 @@ async function main() {
     }
     const text = result.text
     const parsed = parseNoteMarkdown(text)
+    if (parsed.contentQuality==='metadata-only') continue
     if (!parsed.isV5) {
       log('[' + (index + 1) + '/' + notes.length + '] 跳过（不是 format 5）：' + note.relPath)
       continue
     }
+    if (!matchesNote(text, note.video, {strict:true})) throw new Error('笔记身份不一致：'+note.relPath)
     const block = findReviewBlock(text)
     if (!block) {
       log('[' + (index + 1) + '/' + notes.length + '] 跳过（没有复习卡片 callout）：' + note.relPath)
       continue
     }
     const title = parsed.title || note.title || note.relPath
-    let cards = usableCards(cache[note.relPath])
+    const context = contextBeforeReview(text, block)
+    const hash = digest(JSON.stringify([note.relPath, title, context]))
+    const draft = cache[note.relPath]
+    let cards = draft?.hash === hash ? usableCards(draft.cards) : []
     if (cards.length < 3) {
       log('[' + (index + 1) + '/' + notes.length + '] 生成：' + title)
-      cards = await generateCards(client, llmConfig, title, contextBeforeReview(text, block))
-      cache[note.relPath] = cards
-      saveCache(cache)
+      cards = await generateCards(client, llmConfig, title, context)
+      cache[note.relPath] = { hash, cards }
+      if (apply) saveCache(cache)
     } else {
       log('[' + (index + 1) + '/' + notes.length + '] 用缓存：' + title)
     }
-    prepared.push({ ...note, title, original: text, cards, next: replaceReviewBlock(text, block, cards) })
+    const next = replaceReviewBlock(text, block, cards)
+    if (readCards(next,note.video).length < readCards(text,note.video).length)
+      throw new Error('新卡片数量减少，已保留原稿：'+note.relPath)
+    prepared.push({ ...note, title, original: text, cards, next })
     cards.forEach((card, cardIndex) => {
       log('  ' + (cardIndex + 1) + '. ' + card.question + ' -> ' + card.answer)
     })
@@ -255,7 +274,7 @@ async function main() {
     return
   }
 
-  const backupDir = join(homedir(), '.seen', 'backups', 'review-cards-' + stamp())
+  const backupDir = join(config.stateDir, '..', 'backups', 'review-cards-' + stamp() + '-' + randomUUID().slice(0,8))
   mkdirSync(backupDir, { recursive: true })
   writeFileSync(join(backupDir, 'manifest.json'), JSON.stringify(prepared.map((item) => ({
     relPath: item.relPath,
@@ -267,7 +286,7 @@ async function main() {
 
   for (let index = 0; index < prepared.length; index += 1) {
     const item = prepared[index]
-    const written = await writeVaultText({ vaultPath, relPath: item.relPath, content: item.next })
+    const written = await writeVaultText({ vaultPath, relPath: item.relPath, content: item.next, expectedText:item.original })
     if (!written.ok) throw new Error('写入失败：' + item.relPath + '：' + written.error)
     const verify = await readVaultText({ vaultPath, relPath: item.relPath })
     if (!verify.ok) throw new Error('写入后读回失败：' + item.relPath + '：' + verify.error)
@@ -278,7 +297,7 @@ async function main() {
   log('完成：' + prepared.length + ' 篇。')
 }
 
-main().catch((error) => {
+;(apply ? withInstanceLock(config.stateDir,main) : main()).catch((error) => {
   console.error(error && error.stack ? error.stack : String(error))
   process.exitCode = 1
 })

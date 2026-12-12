@@ -8,6 +8,8 @@
  * 新增 macOS 前台窗口检测、Obsidian 输出与 mnemon 集成。
  */
 
+import { createStudy } from './study.js'
+import { versionStore, readRegistered, contentLoss, readCards } from './note-versions.js'
 import { existsSync, mkdirSync, appendFileSync, statSync, renameSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -18,7 +20,7 @@ import {
   defaultState, loadState, saveState, seedStateBackup, seenKey, isSeen, markSeen, pruneSeen,
   resolveSubjectName, recordFailure, shouldSkipFailure, clearFailure, listFailures,
 } from './state.js'
-import { observeForeground, isBrowserName } from './foreground.js'
+import { observeForeground, isBrowserName, DEFAULT_BROWSER_NAMES } from './foreground.js'
 import { probeDarwinPermission } from './foreground-darwin.js'
 import { fetchContent, fetchComments, cleanBiliTitle, extractBvid, extractPage, extractBangumiEpId, isBilibiliVideoUrl, resolveBangumiEpisode } from './bilibili.js'
 import { classify, segmentTranscript, summarize, resolveModel } from './analyze.js'
@@ -37,12 +39,12 @@ import { cleanDisplayTitle, pickOriginalTitle } from './text.js'
 import { findRelatedVideos } from './concept.js'
 import { buildTagVocabulary, mergeNoteTags, mergeTags, mergeTagInVideos, rememberTags } from './tags.js'
 import { buildHistoryFromState, findDuplicateVideos, rebuildKnowledgePages as rebuildPages, writeKnowledgeIndexes } from './rebuild.js'
-import { answerQuestion } from './ask.js'
+import { ask } from './retrieval.js'
 import { searchVault, listMarkdownFiles, listMarkdownFilesDetailed } from './vault-search.js'
 import { contentTypeDisplayLabel, isContentType, normalizeContentType, scoreNoteQuality } from './note-content.js'
 import { parseNoteMarkdown } from './note-check.js'
 import { normalizeNoteLayout, normalizeNoteRoot, normalizeStateAuxPaths, transcriptNoteRelPath, AUX_DIR, BACKUP_DIR, TRANSCRIPT_DIR, VIDEO_DIR } from './paths.js'
-import { resolveVaultPath, ensureVaultDirs, writeVideoNote, writeTranscriptNote, readTranscriptNote, readVaultText, readNoteIdentity, updateNoteReview, updateNoteTags, updateNoteType, openInObsidian, setVaultGuard, drainVaultQueue, toPosix } from './obsidian.js'
+import { writeVaultText, resolveVaultPath, ensureVaultDirs, writeVideoNote, writeTranscriptNote, readTranscriptNote, readVaultText, readNoteIdentity, updateNoteReview, updateNoteTags, updateNoteType, openInObsidian, setVaultGuard, drainVaultQueue, toPosix } from './obsidian.js'
 import { parseTranscriptNote, renderTranscriptNote, transcriptNoteOwner } from './transcript-note.js'
 import { collectReviews, initialReview, nextReview, normalizeRating } from './review-schedule.js'
 import { VAULT_HINT, createVaultGuard, probeVaultAccess } from './vault-access.js'
@@ -127,6 +129,7 @@ export function apply(ctx, rawConfig = {}) {
   setVaultGuard(vaultGuard)
 
   ensureDir(config.stateDir)
+  const versions = versionStore(config,vaultPath)
   const logger = makeLogger(config.stateDir)
   const statePath = join(config.stateDir, 'state.json')
   const lockPath = join(config.stateDir, 'instance.lock')
@@ -191,6 +194,7 @@ export function apply(ctx, rawConfig = {}) {
     recoveryPromise = (async () => {
       if (ensureDirs) await ensureVaultDirs({ vaultPath, noteRoot: config.noteRoot, stateDir: config.stateDir })
       await reconcilePendingState()
+      await study.recover()
     })().catch((error) => {
       if (error && error.vaultBlocked) return
       console.error('[seen-core] 准备笔记目录失败：', error)
@@ -604,7 +608,7 @@ export function apply(ctx, rawConfig = {}) {
           return { ok: true, skipped: true, code: 'note-exists', notePath: seen.notePath, message: '该视频已经有笔记，不重复生成' }
         }
         if (!userConfirmed && !automatic && (seen.isCourse === false || seen.ignored === true || seen.removed === true)) {
-          return { ok: true, skipped: true, code: 'manual-override-required', requiresConfirmation: true, title: seen?.title || content?.title || title, message: '这个视频之前被判为非知识或已忽略；确认仍要整理请再操作一次' }
+          return { ok: true, skipped: true, code: 'manual-override-required', requiresConfirmation: true, title: seen?.title || rawTitle, message: '这个视频之前被判为非知识或已忽略；确认仍要整理请再操作一次' }
         }
         if (!userConfirmed) {
           return { ok: true, skipped: true, message: '已处理过该视频，保持静默' }
@@ -711,8 +715,11 @@ export function apply(ctx, rawConfig = {}) {
       const notePage = content?.page || inputPage || 1
       const noteUrl = content?.url || input?.url || ''
       const identity = videoIdentity({ bvid: noteBvid, videoId: noteVideoId, source, page: notePage, url: noteUrl })
-      const historyVideos = Object.entries(state.subjects || {}).flatMap(([subject, entry]) =>
-        (Array.isArray(entry?.videos) ? entry.videos : []).filter(Boolean).map(video => ({ ...video, subject })))
+      const historyVideos = getHistory()
+      if (identity && Object.values(state.removed || {}).some(r => videoIdentity(r) === identity) &&
+          !historyVideos.some(r => videoIdentity(r) === identity)) return {ok:true, skipped:true, code:'removed', message:'此视频已移出，可在已移出页面恢复'}
+      if (automatic && state.preferences?.mode === 'authors' &&
+          !state.preferences.authors.includes(content?.owner || content?.author || '')) return {ok:true, skipped:true, message:'未在指定作者中'}
       const targetPath = toPosix(input?.previousNotePath || '')
       const byPath = targetPath && historyVideos.find(video => toPosix(video.notePath || '') === targetPath)
       const pathIdentity = videoIdentity(byPath)
@@ -726,6 +733,9 @@ export function apply(ctx, rawConfig = {}) {
       }
       const previousRecord = byPath || matches.find(video => video.notePath) || matches[0]
       const trustedPreviousNotePath = toPosix(previousRecord?.notePath || '')
+      const original = trustedPreviousNotePath ? await readVaultText({vaultPath,relPath:trustedPreviousNotePath}) : null
+      if (original && !original.ok && original.code !== 'not-found') throw new Error(original.error)
+      const actualPrevious = original?.ok ? parseNoteMarkdown(original.text) : null
       let lockedContentType = ''
       const prefetchedLock = prefetchedContent?.contentTypeLocked === true ? String(prefetchedContent.contentType || '').trim() : ''
       if (isContentType(prefetchedLock)) lockedContentType = prefetchedLock
@@ -768,6 +778,7 @@ export function apply(ctx, rawConfig = {}) {
       if (sourceGate === METADATA_GATE.SKIP) metadataGate = { decision: METADATA_GATE.SKIP, reason: 'platform-entertainment' }
       if (sourceGate === METADATA_GATE.REVIEW && metadataGate.decision === METADATA_GATE.ALLOW) metadataGate = { decision: METADATA_GATE.REVIEW, reason: 'stale-cache' }
       const skipCurrent = (reason) => {
+        if (previousRecord) return {ok:true, skipped:true, code:'kept', notePath:trustedPreviousNotePath, message:'保留旧稿，新的分类判断未改变收录状态'}
         const seenInfo = { at: Date.now(), title, source, bvid: content?.bvid || inputBvid || null, videoId: content?.videoId || inputVideoId || null, page: content?.page || inputPage || 1, cid: content?.cid || null, isCourse: false, reason }
         const skipAliases = new Set([activeKey, key, pendingCandidate?.key, pendingCandidate?.activeKey, pendingCandidate?.observedKey].filter(Boolean))
         for (const alias of skipAliases) markSeen(state, alias, seenInfo)
@@ -844,7 +855,7 @@ export function apply(ctx, rawConfig = {}) {
       if (!cls) {
         throw new Error('视频分类失败（LLM 返回无法解析或调用失败），稍后重试')
       }
-      const subject = previousRecord?.subject || (subjectLocked && input?.subject) || resolveSubjectName(cls.subject || pendingCandidate?.subject, existing, { maxSubjects: config.maxSubjects })
+      const subject = previousRecord?.subject || (subjectLocked && input?.subject) || resolveSubjectName(cls.subject || pendingCandidate?.subject, existing, { maxSubjects: config.maxSubjects, aliases:state.subjectAliases })
       const manualKnowledge = !automatic && cls.isCourse !== false
       let decision = forceKnowledge || manualKnowledge
         ? { decision: NOTE_GATE.AUTO, reason: 'explicit' }
@@ -903,10 +914,42 @@ export function apply(ctx, rawConfig = {}) {
       }
       if (!reviewNeedsTranscript) await loadTranscript()
 
-      const keywords = Array.isArray(cls.keywords) ? cls.keywords.map(String).filter(Boolean).slice(0, 10) : []
+      if(input.repairPart && previousRecord) {
+        if (!transcript || (input.repairPart==='timeline' && !timedTranscript)) throw new Error('未取得需要的字幕，未修改原材料')
+        const archive=renderTranscriptNote({...previousRecord,transcript,timedTranscript})
+        if (previousRecord.transcriptPath) {
+          const old=await readVaultText({vaultPath,relPath:previousRecord.transcriptPath})
+          if(old.ok && transcriptNoteOwner(old.text)!==trustedPreviousNotePath) throw new Error('字幕归属不明')
+          if(old.ok && parseTranscriptNote(old.text).text) {
+            if(input.repairPart!=='timeline' || parseTranscriptNote(old.text).timed) throw new Error('已有字幕，已保留原件')
+            const next=old.text.replace(/^## 纯文本/m,()=> '## 带时间戳字幕\n\n'+timedTranscript+'\n\n## 纯文本')
+            if(next===old.text) throw new Error('字幕格式不支持补时间轴')
+            await writeVaultText({vaultPath,relPath:previousRecord.transcriptPath,content:next,expectedText:old.text})
+            return {ok:true}
+          }
+        }
+        const out=await writeTranscriptNote({vaultPath,noteRoot:config.noteRoot,noteName:basename(trustedPreviousNotePath,'.md'),content:archive})
+        const record=state.subjects[previousRecord.subject].videos.find(v=>v.notePath===trustedPreviousNotePath)
+        record.transcriptPath=out.relPath
+        persistState()
+        return {ok:true,message:'已补齐字幕，可按需重整正文'}
+      }
+      const keywords = cls.keywords?.length ? cls.keywords.map(String).filter(Boolean).slice(0,10) : previousRecord?.keywords || []
+      if (previousRecord?.transcriptPath && (!transcript || !timedTranscript)) {
+        const stored = await readVaultText({vaultPath,relPath:previousRecord.transcriptPath})
+        if (stored.ok && transcriptNoteOwner(stored.text) === trustedPreviousNotePath) {
+          const archive = parseTranscriptNote(stored.text)
+          if (!transcript || (archive.timed && !timedTranscript)) {
+            transcript = archive.text
+            timedTranscript = archive.timed
+            transcriptSource = 'archive'
+            warnings.push('本次材料不全，已使用原字幕存档')
+          }
+        }
+      }
 
       // 重整理时内容来源标为 archive，但评分与来源说明仍使用原始字幕来源。
-      const noteTranscriptOrigin = String(input?.transcriptOrigin || transcriptSource || '').trim()
+      const noteTranscriptOrigin = String(input?.transcriptOrigin || (transcriptSource === 'archive' && (actualPrevious?.meta?.transcriptOrigin || actualPrevious?.meta?.contentSource)) || transcriptSource || '').trim()
       // 存档字幕保留自动识别的原文；校对只作用于进入总结的副本。
       const originalTranscript = transcript
       const originalTimedTranscript = timedTranscript
@@ -959,8 +1002,8 @@ export function apply(ctx, rawConfig = {}) {
         const grounded = groundSummary(summary, {
           title: finalTitle,
           desc: content?.desc || '',
-          transcript,
-          timedTranscript,
+          transcript: originalTranscript,
+          timedTranscript: originalTimedTranscript,
         })
         summary = grounded.summary
         groundingDropped = grounded.dropped
@@ -969,6 +1012,9 @@ export function apply(ctx, rawConfig = {}) {
           logger.log('grounding.dropped=' + droppedCount + ' ' + JSON.stringify(groundingDropped))
         }
       }
+      if (summary.fallback) warnings.push('模型未返回有效总结，请稍后重试')
+      if (groundingDropped?.claims?.length) warnings.push('部分数字无法核对，已移出相关结论或题目')
+      if (!transcript) warnings.push('材料不足，未生成知识卡片')
       // 元数据版没有字幕支撑，概念与数字容易被模型编出来，不写进笔记与状态
       const noteConcepts = contentQuality === 'full' ? summary.concepts : []
       const noteNumbers = contentQuality === 'full' ? summary.numbers : []
@@ -977,16 +1023,16 @@ export function apply(ctx, rawConfig = {}) {
       const noteQuotes = contentQuality === 'full' ? summary.quotes : []
       const noteTerms = contentQuality === 'full' ? summary.terms : []
       const noteResources = contentQuality === 'full' ? summary.resources : []
-      const noteQuality = scoreNoteQuality({
+      const noteQuality = summary.fallback ? 1 : scoreNoteQuality({
         contentQuality,
         transcriptSource: noteTranscriptOrigin,
         transcriptLength: transcript.length,
         keyPointCount: summary.keyPoints.length,
         conceptCount: noteConcepts.length,
       })
-      emit('summarized', { title: finalTitle, subject, source, summary: summary.summary, keyPoints: summary.keyPoints, discussion: summary.discussion, contentQuality })
+      if (!summary.fallback) emit('summarized', { title: finalTitle, subject, source, summary: summary.summary, keyPoints: summary.keyPoints, discussion: summary.discussion, contentQuality })
       const processedAt = Date.now()
-      let noteChapters = Array.isArray(content?.chapters) ? content.chapters : []
+      let noteChapters = content?.chapters?.length ? content.chapters : previousRecord?.chapters || []
       if (noteChapters.length === 0 && content?.timedTranscript) {
         const segments = await segmentTranscript(ctx, config, {
           title: finalTitle,
@@ -1013,6 +1059,7 @@ export function apply(ctx, rawConfig = {}) {
       const noteTags = mergeNoteTags({
         subject,
         themes: summary.tags?.themes,
+        extras: actualPrevious?.tags?.filter(t => !['flashcards','review'].includes(t) && !previousRecord?.tags?.includes(t)),
       })
 
       const note = renderVideoNoteV5({
@@ -1062,6 +1109,21 @@ export function apply(ctx, rawConfig = {}) {
         layout: config.noteLayout,
       })
 
+      const status = summary.fallback ? 'failed' : !transcript ? 'incomplete' : 'complete'
+      if (original?.ok) {
+        const loss = summary.fallback ? '模型连续失败'
+          : groundingDropped?.claims?.includes('summary') ? '摘要中的数字缺少依据' : contentLoss(original.text, note, previousRecord)
+        if (loss) {
+          const message = '保留旧稿 · ' + loss
+          const diff = { before:readCards(original.text,previousRecord).length, after:readCards(note,previousRecord).length,
+            previous:previousRecord.summary, proposal:summary.fallback?'':summary.summary.slice(0,300) }
+          ;(state.kept ||= {})[trustedPreviousNotePath] = {message,diff,at:Date.now()}
+          const stateSaved = save()
+          emit('error',{title:finalTitle,message})
+          return {ok:false, code:'kept', status:'kept', message, warnings:[message],diff,stateSaved}
+        }
+        await versions.snapshot(previousRecord,original.text,archiveOnly?'存档重整':'更新笔记')
+      }
       // 写笔记前先把恢复意图落盘：崩溃后启动时可凭 bvid/videoId 身份找回这篇笔记，避免重复生成。
       const pendingKey = activeKey || key
       const pendingSnapshot = {
@@ -1097,6 +1159,7 @@ export function apply(ctx, rawConfig = {}) {
         videoId: noteVideoId,
         source,
         previousNotePath: trustedPreviousNotePath,
+        expectedText: original?.ok ? original.text : undefined,
         preservePreviousPath: Boolean(trustedPreviousNotePath),
         content: note,
         force: refresh || Boolean(input?.force),
@@ -1105,8 +1168,8 @@ export function apply(ctx, rawConfig = {}) {
       noteWritten = true
 
       // 字幕原文单独存档，记录实际路径以区分不同学科的同名笔记。
-      let transcriptPath = previousRecord?.transcriptPath || ''
-      if (transcript) {
+      let transcriptPath = (archiveOnly && input.verifiedArchivePath) || previousRecord?.transcriptPath || ''
+      if (transcript && !(transcriptSource === 'archive' && transcriptPath)) {
         try {
           const noteName = basename(writeResult.relPath, '.md')
           const archive = renderTranscriptNote({
@@ -1160,8 +1223,9 @@ export function apply(ctx, rawConfig = {}) {
         answer: summary.answer || '',
         concepts: noteConcepts.map((item) => item.name),
         conceptDetails: noteConcepts.map((item) => ({ name: item.name, brief: item.brief || '', aliases: Array.isArray(item.aliases) ? item.aliases : [] })),
-        terms: summary.terms || [],
-        template: summary.template || {},
+        terms: noteTerms,
+        template: noteTemplate,
+        status, chapters:noteChapters,
         tags: allTags,
         noteTags,
         contentType: noteContentType,
@@ -1176,6 +1240,7 @@ export function apply(ctx, rawConfig = {}) {
         ...(proofreadStats ? { proofread: proofreadStats } : {}),
         ...(groundingDropped && countDropped(groundingDropped) > 0 ? { grounding: { dropped: groundingDropped } } : {}),
       }
+      if (state.kept) delete state.kept[writeResult.relPath]
       const videos = state.subjects[subject].videos
       const existed = videos.findIndex(matchesVideo)
       if (existed >= 0) videos[existed] = { ...videos[existed], ...videoRecord }
@@ -1187,7 +1252,7 @@ export function apply(ctx, rawConfig = {}) {
         if (!opened.ok) logger.log('obsidian.open.error msg=' + (opened.error || 'unknown'))
       }
 
-      if (config.enableMnemon) {
+      if (config.enableMnemon && status === 'complete') {
         const m = await rememberVideo({
           config,
           title: finalTitle,
@@ -1234,8 +1299,9 @@ export function apply(ctx, rawConfig = {}) {
       changedSubjects.add(subject)
 
       logger.log('note.saved subject=' + JSON.stringify(subject) + ' title=' + JSON.stringify(finalTitle) + ' path=' + writeResult.relPath + ' skipped=' + writeResult.skipped)
-      emit('saved', {
-        title: finalTitle,
+      if (summary.fallback) emit('error', { title: finalTitle, source, notePath:writeResult.relPath, message: '总结失败，原始材料已保存，可在「材料补全」重试' })
+      else emit('saved', {
+        title: finalTitle, status,
         subject,
         source,
         platform: source,
@@ -1260,8 +1326,8 @@ export function apply(ctx, rawConfig = {}) {
       })
       console.log('[seen-core] ' + (isNewSubject ? '新学科' : '更新学科') + '「' + subject + '」 ← ' + finalTitle)
       return {
-        ok: true,
-        message: '已生成「' + subject + '」笔记：' + writeResult.relPath + (warnings.length ? '（' + warnings.length + ' 项警告）' : ''),
+        ok: !summary.fallback, status,
+        message: (summary.fallback ? '总结失败，已保留基础材料' : !transcript ? '材料不足，已生成基础资料' : '已生成') + '「' + subject + '」笔记：' + writeResult.relPath + (warnings.length ? '（' + warnings.length + ' 项警告）' : ''),
         subject,
         notePath: writeResult.relPath,
         warnings: warnings.slice(),
@@ -1303,14 +1369,25 @@ export function apply(ctx, rawConfig = {}) {
   // 轮询候选与显式操作按提交顺序共享处理器。
   const processQueue = createProcessQueue({
     run: async item => {
-      const result = await processTitle(item)
-      if (openBatches === 0 && processQueue.size() === 1) {
-        const warning = await updateChangedPages()
-        if (warning) result.warnings = [...(result.warnings || []), warning]
+      try {
+        if (item.automatic && state.preferences?.mode==='manual') return {ok:true,skipped:true,message:'当前仅手动收录'}
+        if (typeof item.localEdit==='function') {
+          const result=await item.localEdit()
+          if(openBatches===0 && processQueue.size()===1) await updateChangedPages()
+          return result
+        }
+        emit('queue', { size:processQueue.size(), waiting:Math.max(0,processQueue.size()-1) })
+        const result = await processTitle(item)
+        if (openBatches === 0 && processQueue.size() === 1) {
+          const warning = await updateChangedPages()
+          if (warning) result.warnings = [...(result.warnings || []), warning]
+        }
+        return result
+      } finally {
+        emit('queue',{size:Math.max(0,processQueue.size()-1),waiting:Math.max(0,processQueue.size()-2)})
       }
-      return result
     },
-    keyOf: item => item?.key || identifyInput(item).key,
+    keyOf: item => item?.localEdit ? '' : item?.key || identifyInput(item).key,
     maxPending: 8,
     onError: (error, item) => {
       logger.log('process.queue.error key=' + JSON.stringify(item?.key || '') + ' msg=' + (error?.message || error))
@@ -1552,7 +1629,7 @@ export function apply(ctx, rawConfig = {}) {
     return { ok: true, ignored: true, stateSaved, message: '以后不再自动整理这个视频' }
   }
   async function observeOnce(generation) {
-    if (!config.enabled || !started) return
+    if (!config.enabled || !started || state.preferences?.mode === 'manual') return
     let fg
     try {
       fg = await observeForeground(config)
@@ -1562,9 +1639,10 @@ export function apply(ctx, rawConfig = {}) {
       logger.log('foreground.error msg=' + (error?.message || error))
       return
     }
-    if (generation !== pollGeneration) return
+    if (generation !== pollGeneration || state.preferences?.mode==='manual') return
     const previous = pending
     pending = null
+    if (!isBrowserName(fg?.app,config)) fg = {app:'',title:'',url:'',source:'none'}
     state.lastForeground = { at: Date.now(), app: fg?.app || '', title: fg?.title || '', url: fg?.url || '', source: fg?.source || 'none', error: fg?.error || '' }
     if (fg?.error) logger.logOnce('fg|' + fg.source + '|' + fg.error, 'foreground.degraded app=' + JSON.stringify(fg.app || '') + ' source=' + fg.source + ' msg=' + fg.error)
     emit('foreground', { app: fg?.app || '', title: fg?.title || '', url: fg?.url || '', source: fg?.source || 'none', permission: fg?.permission || 'unknown', error: fg?.error || '', isBrowser: isBrowserName(fg?.app, config), at: Date.now() })
@@ -1625,7 +1703,9 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   async function buildStatus({ compact = false } = {}) {
-    const subjects = Object.entries(state.subjects).map(([subject, data]) => ({ subject, videos: data?.videos?.length ?? 0 }))
+    const subjects = Object.entries(state.subjects).map(([subject, data]) => ({
+      subject, videos: data?.videos?.filter(v => v && !state.removed?.[v.notePath]).length ?? 0
+    })).filter(group => group.videos > 0)
     const status = {
       ok: true,
       enabled: config.enabled,
@@ -1642,7 +1722,12 @@ export function apply(ctx, rawConfig = {}) {
       subjects,
       pendingCount: pendingCandidateCount(),
     }
-    if (compact) return status
+    status.today=study.menu()
+    status.queue=processQueue.size()
+    if (compact) {
+      status.captureApps = config.browserNames?.length ? config.browserNames : DEFAULT_BROWSER_NAMES
+      return status
+    }
     let mnemonReady = false
     try { mnemonReady = Boolean(await findMnemon(config)) } catch { mnemonReady = false }
     const lastError = state.lastForeground?.error || ''
@@ -1781,7 +1866,13 @@ export function apply(ctx, rawConfig = {}) {
 
   async function scan(input) {
     if (readOnly) return { ok: false, message: readOnlyMessage }
-    return processQueue.submit(input)
+    const ahead = processQueue.size()
+    const job = processQueue.submit(input)
+    if (ahead > 0 && processQueue.size() > ahead) {
+      emit('stable',{title:input?.title,source:input?.source,queueSize:ahead+1,automatic:false})
+      emit('queue',{size:ahead+1,waiting:ahead})
+    }
+    return job
   }
 
   async function batchPageUpdates(task) {
@@ -1867,6 +1958,7 @@ export function apply(ctx, rawConfig = {}) {
       const rows = []
       for (const [subject, data] of Object.entries(state.subjects || {})) {
         for (const video of data?.videos || []) {
+          if (state.removed?.[video?.notePath]) continue
           if (!video?.title && !video?.url && !video?.bvid && !video?.videoId) continue
           rows.push({ subject, video })
         }
@@ -1874,7 +1966,7 @@ export function apply(ctx, rawConfig = {}) {
       rows.sort((a, b) => (b.video.createdAt || 0) - (a.video.createdAt || 0))
       const targets = limit > 0 ? rows.slice(0, limit) : rows
       let done = 0
-      let failed = 0
+      let failed = 0, kept = 0, incomplete = 0, updated = 0
       const warnings = []
       let allStateSaved = true
       for (const { video } of targets) {
@@ -1886,10 +1978,13 @@ export function apply(ctx, rawConfig = {}) {
           result = { ok: false, message: error?.message || String(error) }
         }
         if (result?.code === 'queue-full') {
-          return { ...result, total: targets.length, done, failed, remaining: targets.length - done, stateSaved: allStateSaved, warnings }
+          return { ...result, total: targets.length, done, failed, kept, incomplete, updated, remaining: targets.length - done, stateSaved: allStateSaved, warnings }
         }
         done += 1
-        if (!result?.ok) failed += 1
+        if (result?.code === 'kept') kept += 1
+        else if (!result?.ok) failed += 1
+        else if (result.status === 'incomplete') incomplete += 1
+        else if (!result.skipped) updated += 1
         if (result?.stateSaved === false) {
           allStateSaved = false
           for (const warning of result.warnings || ['状态保存失败：重启后可能重复处理视频']) {
@@ -1902,7 +1997,7 @@ export function apply(ctx, rawConfig = {}) {
         if (typeof onProgress === 'function') onProgress(progress)
         logger.log('refresh.note=' + done + '/' + targets.length + ' ok=' + Boolean(result?.ok) + ' title=' + JSON.stringify(video.title || ''))
       }
-      return { ok: true, total: targets.length, done, failed, stateSaved: allStateSaved, warnings }
+      return { ok: true, total: targets.length, done, failed, kept, incomplete, updated, stateSaved: allStateSaved, warnings }
     })
   }
 
@@ -1918,9 +2013,10 @@ export function apply(ctx, rawConfig = {}) {
       }
       if (found) break
     }
-    if (!found) return { ok: false, message: '没有找到这条历史笔记' }
+    if (!found || state.removed?.[targetPath]) return { ok: false, message: '没有找到这条历史笔记' }
     const noteName = basename(found.video.notePath || found.video.title || '未命名视频', '.md')
     let markdown = null
+    let verifiedArchivePath = found.video.transcriptPath
     let archiveOwner = ''
     try {
       if (found.video.transcriptPath) {
@@ -1932,7 +2028,9 @@ export function apply(ctx, rawConfig = {}) {
         }
       }
       if (!markdown) {
-        markdown = await readTranscriptNote({ vaultPath, noteRoot: config.noteRoot, noteName, owner: targetPath, allowUnowned: true })
+        const saved = await readTranscriptNote({vaultPath,noteRoot:config.noteRoot,noteName,owner:targetPath,allowUnowned:true,details:true})
+        markdown = saved?.text
+        verifiedArchivePath = saved?.relPath
         if (markdown) archiveOwner = toPosix(transcriptNoteOwner(markdown))
       }
     } catch (error) {
@@ -2015,6 +2113,7 @@ export function apply(ctx, rawConfig = {}) {
       transcriptOrigin: archiveOrigin,
       refresh: true,
       archiveOnly: true,
+      verifiedArchivePath,
       previousNotePath: targetPath,
       prefetchedContent,
     })
@@ -2046,6 +2145,8 @@ export function apply(ctx, rawConfig = {}) {
     const locked = !auto
     const reason = locked ? '用户手动指定' : ''
     const backupRoot = join(config.stateDir, 'backups', 'note-type', String(Date.now()))
+    const row = {...found.video,subject:found.subject}
+    await versions.snapshot(row,await readRegistered(vaultPath,row),'修改内容类型')
     const result = await updateNoteType({
       vaultPath,
       notePath: targetPath,
@@ -2089,7 +2190,7 @@ export function apply(ctx, rawConfig = {}) {
 
   /** 今日复习队列与学习统计（只读）。 */
   function getReviews(history = getHistory()) {
-    return collectReviews(history, { limit: 20 })
+    return collectReviews(history.filter(r=>r.status!=='failed' && r.status!=='incomplete' && r.quality!==1), { limit: 20 })
   }
 
   /** 记录一次复习反馈：更新 state、frontmatter，并按 SM-2 排下一次。 */
@@ -2164,37 +2265,14 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   /** 问笔记库：搜索相关笔记，读正文交给模型回答并返回引用。 */
-  async function askLibrary({ question } = {}) {
-    const q = String(question || '').trim()
-    if (!q) return { ok: false, message: '请输入一个问题' }
-    const vault = vaultGuard.status()
-    if (vault.ok === false) return { ok: false, message: VAULT_HINT, blocked: true }
-    const hits = await searchVault({ vaultPath, noteRoot: config.noteRoot, query: q, limit: 8 })
-    const wanted = new Set(['视频笔记', '概念页', '主题综述'])
-    const notes = []
-    for (const hit of hits) {
-      if (notes.length >= 5) break
-      if (!wanted.has(hit.kind)) continue
-      const relPath = toPosix(join(config.noteRoot, hit.relPath))
-      const file = await readVaultText({ vaultPath, relPath })
-      if (!file.ok) continue
-      notes.push({ title: hit.title, notePath: relPath, body: file.text })
-    }
-    if (notes.length === 0) {
-      return { ok: true, question: q, answer: '笔记库里没有找到相关的笔记。可以换个关键词，或先整理几篇相关视频。', citations: [], sources: [] }
-    }
-    try {
-      const result = await answerQuestion({
-        question: q,
-        notes,
-        llm: ctx.llm,
-        config: { provider: config.provider, model: config.model },
-        maxTokens: 1800,
-      })
-      return { ok: true, question: q, ...result, sources: notes.map((note) => ({ title: note.title, notePath: note.notePath })) }
-    } catch (error) {
-      return { ok: false, message: '回答失败：' + (error?.message || error) }
-    }
+  function excludedPaths() {
+    return new Set(Object.values(state.removed || {}).flatMap(r=>[r.notePath,r.transcriptPath]).filter(Boolean))
+  }
+
+  async function askLibrary({ question, notePaths, mode } = {}) {
+    if (vaultGuard.isBlocked()) return {ok:false,blocked:true,message:VAULT_HINT}
+    return ask({question,notePaths,mode,history:getHistory(),vaultPath,noteRoot:config.noteRoot,
+      exclude:excludedPaths(),llm:ctx.llm,config:{provider:config.provider,model:config.model}})
   }
 
   /** 把一个主题标签合并到另一个主题（同时改 state 与笔记 frontmatter）。 */
@@ -2220,7 +2298,12 @@ export function apply(ctx, rawConfig = {}) {
     for (const item of targets) {
       let noteResult
       try {
-        noteResult = await updateNoteTags({ vaultPath, notePath: item.notePath, tags: item.tags })
+        const row = videos.find(v => v.notePath===item.notePath)
+        const text = await readRegistered(vaultPath,row)
+        const visible = [...new Set(parseNoteMarkdown(text).tags.map(tag => tag===source ? target : tag))]
+        await versions.snapshot(row,text,'合并主题')
+        noteResult = await updateNoteTags({vaultPath,notePath:item.notePath,tags:visible,expectedText:text})
+        noteResult.noteTags = visible
       } catch (error) {
         noteResult = { ok: false, error: String(error?.message || error) }
       }
@@ -2230,11 +2313,13 @@ export function apply(ctx, rawConfig = {}) {
         }
         return { ok: false, partial: changed > 0, changed, remaining: targets.length - changed, retryable: true, message: noteResult.error || '更新笔记标签失败', warnings: changed > 0 ? ['部分笔记已更新，剩余笔记未处理，可稍后重试'] : [] }
       }
-      let previousTags = []
+      let previousTags = [], previousVisible
       for (const data of Object.values(state.subjects || {})) {
         const video = (Array.isArray(data?.videos) ? data.videos : []).find((entry) => entry.notePath === item.notePath)
         if (video) {
           previousTags = Array.isArray(video.tags) ? video.tags.slice() : []
+          previousVisible = video.noteTags
+          video.noteTags = noteResult.noteTags
           video.tags = item.tags
           break
         }
@@ -2247,7 +2332,7 @@ export function apply(ctx, rawConfig = {}) {
         // 回滚当前这篇的内存标签，保证同进程重试时还能再次改这篇笔记。
         for (const data of Object.values(state.subjects || {})) {
           const video = (Array.isArray(data?.videos) ? data.videos : []).find((entry) => entry.notePath === item.notePath)
-          if (video) { video.tags = previousTags; break }
+          if (video) { video.tags = previousTags; video.noteTags = previousVisible; break }
         }
         return { ok: false, partial: true, stateSaved: false, retryable: true, changed, remaining: targets.length - changed, message: '笔记已更新，但保存状态失败：' + (error?.message || error), warnings: ['状态保存失败：请稍后重试，部分笔记可能已更新'] }
       }
@@ -2529,7 +2614,12 @@ export function apply(ctx, rawConfig = {}) {
     return vaultGuard.status()
   }
 
+  const study=createStudy({state,config,ctx,vaultPath,versions,persistState,getHistory,readOnly,blocked:()=>vaultGuard.isBlocked(),
+    rebuild:rebuildKnowledgePages,
+    submit:localEdit=>processQueue.submit({localEdit}),
+    repair:(row,part)=>part==='summary'?resummarizeNote(row):processQueue.submit({...row,repairPart:part,refresh:true,force:true,previousNotePath:row.notePath})})
   const controller = {
+    study,
     ready,
     start,
     stop,
@@ -2556,6 +2646,7 @@ export function apply(ctx, rawConfig = {}) {
     getReviews,
     recordReview,
     askLibrary,
+    excludedPaths,
     renameTag,
     getFailures,
     getStatus: buildStatus,

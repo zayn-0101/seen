@@ -1,5 +1,18 @@
 # 模块接口契约
 
+## 个人学习接口（优先于下方旧版约定）
+
+保留本机 API、状态 v2 和笔记格式 4/5。笔记以已登记的 `notePath` 寻址。学习模块 GET 不写库、不调用模型。写入冲突返回明确错误。
+
+- `GET /api/status?view=menubar` 返回精简状态和模型是否配置。`status.today.capture` 表示收录模式允许自动采样，仍需同时满足正在轮询、有写权限。`#preferences` 直接定位到收录偏好。
+- `GET /api/preferences` 和 `POST /api/preferences` 使用 `{mode,authors,muted}`，模式为 `smart`、`authors` 或 `manual`。指定作者至少一人。
+- `GET /api/today` 返回当日条目、关联和探索问题。`POST /api/today/feedback` 接受 `notePath` 和 `open/seen/next/star/unstar/quiet/resume` 之一。`seen` 消除提示，`open` 才计入重温记录。
+- `GET /api/reviews?scope=card` 接受 `more=1` 加练或 `notePath` 与 `all=1` 管理单篇。`POST /api/reviews` 带 `notePath,cardId,revision,rating` 按题更新，重复提交不再次计分。旧版不带 cardId 的整篇评分保留。
+- `GET /api/explore` 返回有效笔记，带 `notePath` 返回单篇详情。`GET /api/notes/versions` 列出历史版本，带 `id` 比较内容。`POST /api/notes/{reflection,subject,restore-version,remove,restore}` 分别追加补充、改学科、回退、移出与恢复。回退时带预览中的 `hash` 与版本 `id`。移出保留原文件和进度。
+- `POST /api/notes/subject-merge` 先提交 `{from,to}` 或 `{undo:true}` 预览，确认时带回 `token` 和 `apply:true`，名单或正文发生变化返回冲突。仅撤销最近一次合并中仍属于目标学科的原成员。`POST /api/notes/alias` 用 `{from,to}` 指定以后收录的归属，空目标解除别名。
+- `GET /api/maintenance/issues` 返回材料问题、学科和已移出记录。`POST /api/maintenance/repair` 指定 `notePath` 与 `part`，可选 `transcript/timeline/keywords/cards/summary`。默认预览，`apply:true` 执行。
+- `POST /api/ask` 提交 `question` 发起问答，`notePaths` 选 2～5 篇对照，`mode: "recap"` 选 1～5 篇深入回顾。返回 `sources`，模型不可用时返回 `offline:true` 和本地材料。`POST /api/notes/comparison` 保存对照。`GET /api/recaps` 以 `period=week|month|year` 及可选的 `date=YYYY-MM-DD` 读取，`POST /api/recaps` 保存本地回顾，附选篇与答案时单独保存深入回顾。
+
 所有模块为纯 ESM，零运行时依赖。实现必须与以下签名一致；测试会直接 import 这些模块。
 
 ## lib/config.js
@@ -77,9 +90,9 @@ export function isSeen(state: State, key: string): boolean
 export function markSeen(state: State, key: string, info: object): void
 export function pruneSeen(state: State, max = 1000): void
 
-export function resolveSubjectName(subject: string, existing: string[], options?: { maxSubjects?: number }): string
-// 先完全一致；再 normalize 后包含/被包含匹配已有学科；没有相似学科时返回 normalize 后的新学科名
-// 已有学科数达到 maxSubjects（默认 12）且没有相似学科时归入「未分类」，不再强行塞进某个已有学科
+export function resolveSubjectName(subject: string, existing: string[], options?: { maxSubjects?: number, aliases?: Record<string,string> }): string
+// 压缩空白后先匹配用户别名，再精确匹配。共享至少两个连续字符只产生建议。
+// 默认不限学科数量。显式设置 maxSubjects 后，超过上限的新学科归入「未分类」。
 
 export function recordFailure(state: State, key: string, error: string): void
 // failures[key] = { count, at, lastError }
@@ -170,7 +183,7 @@ export function isAiSubtitleEntry(entry: any): boolean
 export function subtitleSourceFromEntry(entry: any): 'ai-subtitle' | 'up-subtitle'
 export function pickSubtitleEntry(entries: any[], { aid = null, cid = null } = {}): any | null
 // AI 字幕 URL 必须包含 String(aid)+String(cid)；优先 ai-zh、zh-Hans、zh-CN、zh、ai-en、en
-export async function fetchSubtitle(view: ViewInfo, options?: { entries?: any[], aid?: number|string|null, cid?: number|string|null, cookieHeader?: string }): Promise<string>
+export async function fetchSubtitle(view: ViewInfo, options?: { entries?: any[], aid?: number|string|null, cid?: number|string|null, cookieHeader?: string }): Promise<'' | { text:string, timed:string, segments:Array<{ text:string, start?:number, end?:number }> }>
 export async function fetchContent({ ref, title, fetchContent = true, cookieHeader = '', commentLimit = 20, automatic = false, force = false, confirmed = false }): Promise<ContentResult>
 // 番剧 ep 链接：先解析 ep → bvid/aid/cid，再复用普通视频抓取；url 保持 bangumi 播放页，不改成 /video/BV...；普通视频返回 tname 分区，PGC season type 为 3（纪录片）时返回 genre='documentary' 与 category='纪录片'
 export async function fetchTags(bvid: string): Promise<string[]>  // 可选：直接命中 bvid 时补标签，失败返回 []
@@ -910,7 +923,7 @@ export async function rememberVideo({ config, title, subject, summary, keyPoints
 - 独立服务传 `autoStart: false, exposeController: true`，`apply` 返回控制器：
   `{ start, stop, setPollInterval, setNoteLayout, setEditorPass, setModel, setMnemonEnabled, scan, scanBatch, refreshHistory, retryFailure, rebuildKnowledgePages, resummarizeNote, setNoteType, listPendingCandidates, confirmPending, ignorePending, getReviews, recordReview, askLibrary, renameTag, getStatus, getSnapshot, getHistory, getConfig, getEvents, getLastForeground, onEvent, isReadOnly, isStarted }`。
 - 控制器的 `ready` 是目录准备完成后结束的 Promise；只读实例不会创建笔记目录。`getStatus()` 与 `getConfig()` 都返回 `readOnly` / `readOnlyReason`（`locked-by-other` / `lock-write-failed` / `lock-stale-unlink-failed` / `state-unreadable`），`getConfig()` 还返回 `readOnlyMessage`，状态消息里同步说明只读原因。
-- `refreshHistory({ limit, onProgress })` 按 createdAt 倒序重跑 state 里的视频，逐条通过共享队列调用 `processTitle({ refresh: true })`；重刷只覆盖笔记，内容与字幕抓取仍复用缓存。返回 `{ ok, total, done, failed, stateSaved, warnings }`，状态保存失败或单篇警告会汇总到 `warnings`；队满时返回 `code:"queue-full"`、实际完成数 `done` 与 `remaining`。
+- `refreshHistory({ limit, onProgress })` 按 createdAt 倒序重跑 state 里的视频，逐条通过共享队列调用 `processTitle({ refresh: true })`；重刷复用缓存，原档归属匹配时允许补用。遇模型失败或材料退化保留旧稿。返回 `{ ok, total, done, failed, kept, incomplete, updated, stateSaved, warnings }`，状态保存失败或单篇警告会汇总到 `warnings`；队满时返回 `code:"queue-full"`、实际完成数 `done` 与 `remaining`。
 - 写笔记前先把 `{ key, activeKey, title, subject, source, bvid, videoId, page, url, author, notePath, transcriptPath, createdAt, at }` 写入 `state.pendingVideos` 并落盘；首次落盘失败立即中止，不写笔记。启动后 `reconcilePendingState` 跨学科按 bvid+page / videoId+source 精确匹配（notePath 完全一致优先），唯一命中则从笔记回填 summary/question/answer/tags/concepts/quality/contentType/contentTypeLocked/contentTypeSource（锁定优先 user，否则按 genre=documentary 推 platform，其余 model）/review，合并同一路径的旧记录。其他路径只在确认文件缺失且身份唯一时重新关联，有原文件的各条记录继续保留。恢复后重建索引；扫描不完整或身份有歧义时保留 pending。`ready` 与 `reprobeVault()` 共用同一个恢复任务，首次权限不足时会在重新探测成功后补跑。
 - `state.pendingReviews[notePath] = { review, at }` 用于复习进度崩溃恢复；写入笔记前先落盘 pending，恢复时只有笔记里的 `review` 与 pending 完全一致才写回 state（format 5 读 seen-meta，format 4 读 frontmatter）。
 - `state.pendingCandidates` 是用户待确认候选（与崩溃恢复的 `pendingVideos` 不同）：按 `key` 索引，字段含 `key/activeKey/title/url/source/bvid/videoId/page/author/duration/subject/keywords/confidence/reason/metadataGate/createdAt/lastError`。上限 200，全部保留；自动检测遇到候选不再重复提交。`state.removed` 是已移出笔记的回收站 manifest，按原 `notePath` 索引（二期实现）。

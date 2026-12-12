@@ -32,7 +32,9 @@ test('isGroundedEntity keeps short terms with nearby or definition support', () 
   assert.equal(isGroundedEntity('泡盛', source), false)
   assert.equal(isGroundedEntity('双链', normalizeGroundingText('这里讲双向链接'), '双向链接'), true)
   assert.equal(isGroundedEntity('泡盛', normalizeGroundingText('这里讲双向链接'), '琉球特产的烈性蒸馏酒'), false)
-  assert.equal(isGroundedEntity('OpenAI', normalizeGroundingText('完全无关的中文')), true)
+  assert.equal(isGroundedEntity('OpenAI', normalizeGroundingText('完全无关的中文')), false)
+  assert.equal(isGroundedEntity('GPT42', normalizeGroundingText('介绍GPT4的原理')), false)
+  assert.equal(isGroundedEntity('自由落体', normalizeGroundingText('自我成长与时间管理')), false)
 })
 
 test('groundSummary drops concepts, terms, resources, quotes and numbers without evidence', () => {

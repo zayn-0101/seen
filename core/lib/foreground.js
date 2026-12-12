@@ -8,7 +8,7 @@ import { observeDarwin } from './foreground-darwin.js'
 import { observeWin32 } from './foreground-win32.js'
 
 // 浏览器 / 视频客户端 / 本地播放器名称（统一小写；Windows 进程名会去掉 .exe）
-const DEFAULT_BROWSER_NAMES = [
+export const DEFAULT_BROWSER_NAMES = [
   // 浏览器
   'google chrome', 'chrome', 'chromium', 'safari', 'microsoft edge', 'msedge', 'edge',
   'brave browser', 'brave', 'arc', 'firefox', 'mozilla firefox', 'opera', 'vivaldi',

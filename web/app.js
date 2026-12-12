@@ -170,9 +170,11 @@ function renderToggle() {
   const readonly = Boolean(status.readOnly)
   const readonlyInfo = readOnlyDetail(status)
   button.disabled = readonly
-  button.setAttribute('aria-pressed', status.polling ? 'true' : 'false')
-  label.textContent = readonly ? '只读' : status.polling ? '轮询中' : '已暂停'
-  button.title = readonly ? readonlyInfo.title : status.polling ? '点击暂停轮询' : '点击开始轮询'
+  const manual = status.today?.capture === false
+  if (manual) button.removeAttribute('aria-pressed')
+  else button.setAttribute('aria-pressed', status.polling ? 'true' : 'false')
+  label.textContent = readonly ? '只读' : manual ? '仅手动' : status.polling ? '轮询中' : '已暂停'
+  button.title = readonly ? readonlyInfo.title : manual ? '修改收录偏好' : status.polling ? '点击暂停轮询' : '点击开始轮询'
   const pill = $('readonlyPill')
   pill.classList.toggle('hidden', !readonly)
   if (readonly) {
@@ -180,11 +182,11 @@ function renderToggle() {
     pill.title = readonlyInfo.title
   }
   const pollState = $('pollState')
-  pollState.textContent = readonly ? '只读' : status.polling ? '轮询中' : '已停止'
-  pollState.className = 'state ' + (readonly ? 'stopped' : status.polling ? 'running' : 'stopped')
+  pollState.textContent = readonly ? '只读' : manual ? '仅手动' : status.polling ? '轮询中' : '已停止'
+  pollState.className = 'state ' + (!readonly && !manual && status.polling ? 'running' : 'stopped')
   const interval = Math.round((status.pollIntervalMs || 15000) / 1000)
   if (document.activeElement !== $('interval')) $('interval').value = String(interval)
-  $('intervalHint').textContent = '每 ' + interval + ' 秒观察一次前台浏览器'
+  $('intervalHint').textContent = manual ? '仅手动收录，不采集前台窗口' : '每 ' + interval + ' 秒观察一次前台浏览器'
 }
 
 function renderForeground(fg) {
@@ -393,7 +395,7 @@ function filterHistory(rows) {
     if (subject && row.subject !== subject) return false
     if (type && row.contentType !== type) return false
     if (!query) return true
-    const haystack = [row.title, row.subject, row.summary, row.contentTypeDisplay, ...(row.keywords || [])]
+    const haystack = [row.title, row.subject, row.author, row.summary, row.contentTypeDisplay, ...(row.keywords || []), ...(row.concepts || []), ...(row.tags || [])]
       .filter(Boolean)
       .join(' ')
       .toLowerCase()
@@ -441,7 +443,13 @@ function renderVaultSearch(results, query, stats = {}) {
   list.className = 'vault-search-list'
   for (const item of results) {
     const li = document.createElement('li')
-    const title = document.createElement('strong')
+    const notePath=(state.snapshot?.status?.noteRoot || '视频笔记')+'/'+item.relPath
+    const row=state.history?.find(r=>r.notePath===notePath || r.transcriptPath===notePath)
+    const title=document.createElement(row?'button':'a')
+    if (row) {
+      title.className='local-source'
+      title.onclick=()=>document.dispatchEvent(new CustomEvent('seen:open',{detail:{notePath:row.notePath,q:query}}))
+    } else title.href=obsidianUrl(notePath)
     title.textContent = item.title
     const path = document.createElement('span')
     path.className = 'vault-search-path'
@@ -737,6 +745,13 @@ function renderAskAnswer(data) {
     list = null
   }
   box.replaceChildren(body)
+  for (const source of data.sources || []) {
+    const registered=state.history?.some(r=>r.notePath===source.notePath)
+    const button = el(registered?'button':'a','local-source',source.title+' · '+(source.evidence?.text || source.snippet || '打开原文'))
+    if(registered) button.addEventListener('click',()=>document.dispatchEvent(new CustomEvent('seen:open',{detail:{notePath:source.notePath,q:source.evidence?.term || data.question}})))
+    else button.href=obsidianUrl(source.notePath)
+    box.append(button)
+  }
   if (citations.length) {
     const listNode = el('div', 'ask-citations')
     listNode.append(el('span', 'ask-citations-label', '引用：'))
@@ -822,7 +837,7 @@ function renderHistory(history) {
   $('historyCount').textContent = filtering ? rows.length + ' / ' + all.length + ' 个视频' : all.length + ' 个视频'
   if (!all.length) {
     box.className = 'history-grid empty'
-    box.append(el('p', 'empty-line', '还没有笔记。打开 B站 / 抖音精选 / YouTube 课程视频，或在上方粘贴链接。'))
+    box.append(el('p', 'empty-line', '还没有笔记。到「收录与处理」粘贴一条感兴趣的视频链接。'))
     return
   }
   if (!rows.length) {
@@ -832,7 +847,7 @@ function renderHistory(history) {
   }
   box.className = 'history-grid'
   // 有筛选条件时多显示一些，方便一次看全匹配结果
-  const limit = filtering ? 60 : 12
+  const limit = rows.length
   if (filtering) {
     for (const row of rows.slice(0, limit)) box.append(historyItem(row))
     return
@@ -861,27 +876,13 @@ function renderHistory(history) {
 function historyItem(row) {
   const button = el('button', 'history-item')
   button.type = 'button'
-  const quality = Number(row.quality) > 0 ? ' · 质量 ' + Number(row.quality) + '/5' : ''
+  const quality = row.status==='failed'?' · 待重试':row.quality===1?' · 待补材料':Number(row.quality) > 0 ? ' · 质量 ' + Number(row.quality) + '/5' : ''
   const typeText = row.contentTypeDisplay ? ' · ' + row.contentTypeDisplay : ''
   button.append(el('div', 'h-subject', [row.subject || '未分类', platformLabel(row.source)].filter(Boolean).join(' · ') + typeText + quality))
   button.append(el('div', 'h-title', row.title || '（未命名视频）'))
   if (row.summary) button.append(el('div', 'h-summary', row.summary))
   button.addEventListener('click', () => {
-    renderSummary({
-      title: row.title,
-      subject: row.subject,
-      source: row.source,
-      summary: row.summary,
-      keyPoints: [],
-      discussion: [],
-      fetchStats: null,
-      notePath: row.notePath,
-      transcriptPath: row.transcriptPath,
-      contentQuality: 'history',
-      contentType: row.contentType,
-      contentTypeDisplay: row.contentTypeDisplay,
-      contentTypeLocked: row.contentTypeLocked === true,
-    }, '历史笔记')
+    document.dispatchEvent(new CustomEvent('seen:open',{detail:row.notePath}))
   })
   return button
 }
@@ -1019,60 +1020,6 @@ function renderVaultBanner(vault) {
   $('vaultText').textContent = reason + '。打开 系统设置 → 隐私与安全性 → 文件与文件夹，给 Seen 打开「文稿文件夹」，然后点「重新检测」。'
 }
 
-function renderReviews(reviews) {
-  const card = $('reviewCard')
-  const list = $('reviewList')
-  if (!card || !list) return
-  const rows = Array.isArray(reviews?.due) ? reviews.due : []
-  const stats = reviews?.stats || {}
-  const dueCount = Number(stats.due) || rows.length
-  if (dueCount === 0 && rows.length === 0) {
-    card.hidden = true
-    list.innerHTML = ''
-    return
-  }
-  card.hidden = false
-  const stat = $('reviewStats')
-  if (stat) stat.textContent = '待复习 ' + dueCount + ' · 已复习 ' + (Number(stats.reviewed) || 0)
-  list.innerHTML = ''
-  if (rows.length === 0) {
-    list.appendChild(el('p', 'review-empty', '今天的复习都完成了，明天见。'))
-    return
-  }
-  for (const row of rows) {
-    const item = el('div', 'review-item')
-    const body = el('div', 'review-body')
-    body.appendChild(el('strong', '', row.title || '未命名视频'))
-    const meta = [row.subject || '', row.quality ? '质量 ' + row.quality + '/5' : '', row.review?.due ? '到期 ' + row.review.due : ''].filter(Boolean).join(' · ')
-    body.appendChild(el('span', 'review-meta', meta))
-    item.appendChild(body)
-    const actions = el('div', 'review-actions')
-    for (const [rating, label] of [['again', '忘了'], ['hard', '模糊'], ['easy', '记住了']]) {
-      const button = el('button', 'button text-button review-' + rating, label)
-      button.type = 'button'
-      button.addEventListener('click', () => rateReview(row.notePath, rating, button))
-      actions.appendChild(button)
-    }
-    item.appendChild(actions)
-    list.appendChild(item)
-  }
-}
-
-async function rateReview(notePath, rating, button) {
-  if (!notePath) return
-  const label = button ? button.textContent : ''
-  if (button) { button.disabled = true; button.textContent = '…' }
-  try {
-    const data = await api('/api/reviews', { method: 'POST', body: JSON.stringify({ notePath, rating }) })
-    renderSnapshot(data)
-    const warnings = Array.isArray(data.result?.warnings) ? data.result.warnings : []
-    showToast((data.result?.message || '已记录') + (warnings.length ? '；' + warnings.join('；') : ''), Boolean(data.result?.partial || warnings.length))
-  } catch (error) {
-    showToast('记录复习失败：' + (error?.message || error))
-    if (button) { button.disabled = false; button.textContent = label || '重试' }
-  }
-}
-
 function renderFailures(failures) {
   const card = $('failuresCard')
   const list = $('failures')
@@ -1154,7 +1101,7 @@ async function refreshSavedLibrary() {
     if (revision !== libraryRevision) return
     renderHistory(snap.history || [])
     renderDuplicateNotes(snap.duplicateVideos || [])
-    renderReviews(snap.reviews || { due: [], stats: {} })
+
     renderFailures(snap.status?.failures || [])
     conceptCache = null
     tagCache = null
@@ -1277,6 +1224,8 @@ function renderSnapshot(snap) {
   conceptCache = null
   tagCache = null
   state.snapshot = snap
+  const pendingLink=document.querySelector('a[href="#pending"] span')
+  if(pendingLink) pendingLink.textContent='待确认'+(snap.pendingCount?' · '+snap.pendingCount:'')
   stopStageClock()
   state.events = Array.isArray(snap.events) ? snap.events.slice() : state.events
   renderToggle()
@@ -1295,9 +1244,10 @@ function renderSnapshot(snap) {
   const editorPassToggle = $('settingsEditorPass')
   if (editorPassToggle) editorPassToggle.checked = Boolean(snap.config?.editorPass)
   renderHistory(snap.history || [])
-  renderPending(snap.pendingCandidates || [], snap.pendingCount, snap.pendingHasMore)
+  if (state.pending.length>20) refreshPendingOnly()
+  else renderPending(snap.pendingCandidates || [], snap.pendingCount, snap.pendingHasMore)
   renderDuplicateNotes(snap.duplicateVideos || [])
-  renderReviews(snap.reviews || { due: [], stats: {} })
+
   renderFailures(snap.status?.failures || [])
   renderEvents(state.events)
   if (snap.status?.lastForeground) renderForeground({ ...snap.status.lastForeground, isBrowser: snap.status.lastForeground.isBrowser !== false })
@@ -1356,6 +1306,13 @@ function handleEvent(event) {
   if (event.type === 'notification') return
   state.events.push(event)
   if (state.events.length > 100) state.events.shift()
+  if (event.type === 'queue' || event.type === 'stable') {
+    const size=event.data.size ?? event.data.queueSize ?? 0
+    if(state.snapshot) state.snapshot.status.queue=size
+    if($('queueCount')) $('queueCount').textContent=size?'正在处理 1 项，另有 '+Math.max(0,size-1)+' 项等待':'当前没有等待中的任务'
+    if(event.type==='queue') return
+  }
+  if (event.type === 'error' && event.data?.notePath) void refreshSavedLibrary()
   if (event.type === 'foreground') renderForeground(event.data)
   if (event.type === 'status') {
     if (state.snapshot) state.snapshot.status = {
@@ -1373,7 +1330,7 @@ function handleEvent(event) {
     const result = event.data || {}
     const warnings = result.warnings || []
     const message = result.ok
-      ? '重刷完成 ' + result.done + ' 篇，失败 ' + result.failed + ' 篇'
+      ? '更新 ' + result.updated + ' 篇，保留旧稿 ' + result.kept + ' 篇，待补材料 ' + result.incomplete + ' 篇，失败 ' + result.failed + ' 篇'
       : (result.message || '重刷中断') + (result.remaining ? '，剩余 ' + result.remaining + ' 篇' : '')
     showToast([message, ...warnings].join('；'), true)
   }
@@ -1670,7 +1627,7 @@ function setRefreshState(active) {
 }
 
 async function reprocessHistory() {
-  if (!window.confirm('用已缓存的内容重刷全部历史笔记？原笔记会先备份，「我的补充」会保留。')) return
+  if (!window.confirm('重刷现有 ' + (state.snapshot?.history?.length ?? '全部') + ' 篇笔记？可能联网读取视频材料、调用转写和模型。替换前会保留版本及「我的补充」，生成失败或材料减少将保留旧稿。')) return
   setRefreshState(true)
   try {
     const data = await api('/api/reprocess', { method: 'POST', body: '{}' })
@@ -1824,6 +1781,17 @@ async function check() {
 }
 
 $('toggle').addEventListener('click', () => {
+  if (state.snapshot?.status?.today?.capture === false) {
+    if (location.hash !== '#preferences') location.hash = 'preferences'
+    else {
+      const panel = $('preferences').querySelector('details')
+      if (panel) {
+        panel.open = true
+        panel.scrollIntoView({block:'center'})
+      }
+    }
+    return
+  }
   const polling = Boolean(state.snapshot?.status?.polling)
   setStarted(!polling)
 })
@@ -2071,11 +2039,7 @@ function handleSettingsHash() {
 }
 
 function updateNavigation() {
-  const section = location.hash === '#knowledge' ? '#knowledge' : '#workspace'
-  for (const link of document.querySelectorAll('.sidebar-nav a[href]')) {
-    if (link.getAttribute('href') === section) link.setAttribute('aria-current', 'location')
-    else link.removeAttribute('aria-current')
-  }
+  document.dispatchEvent(new Event('seen:route'))
 }
 
 $('llmPill').addEventListener('click', openSettings)
@@ -2095,3 +2059,6 @@ $('providerSelect').addEventListener('change', (event) => applyPreset(event.targ
 $('modelSelect').addEventListener('change', () => { $('customModel').value = '' })
 $('fetchModels').addEventListener('click', fetchModelList)
 $('testLlm').addEventListener('click', testCurrent)
+
+import('./study.js').then(({mount})=>mount({api,el,load,showToast,obsidianUrl,updateNoteType,resummarizeNote,types:CONTENT_TYPE_OPTIONS,state}))
+  .catch(error=>showToast('学习面板载入失败 · '+error.message,true))

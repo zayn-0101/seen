@@ -1,0 +1,405 @@
+import { noteLink } from './review.js'
+import { dateKey } from './review-schedule.js'
+import { today, feedback, eligible, related, deck, grade, recap } from './learning.js'
+import { readRegistered, managedText, noteKey, readCards, digest } from './note-versions.js'
+import { archiveFor, locate } from './retrieval.js'
+import { reflection, restoreContent, changeSubject, editing, tagLine, mergeSubjects } from './note-edits.js'
+import { extractManualSection, renderVideoNoteV5, autoBlock } from './render.js'
+import { parseNoteMarkdown } from './note-check.js'
+import { writeWeeklyReview } from './obsidian.js'
+import { summarize, classify } from './analyze.js'
+import { groundSummary } from './grounding.js'
+import { sharedHanziRun } from './subject.js'
+
+export function createStudy({
+  state,
+  config,
+  ctx,
+  vaultPath,
+  versions,
+  persistState,
+  getHistory,
+  rebuild,
+  blocked,
+  readOnly,
+  submit,
+  repair,
+}) {
+  const edits = editing({ state, config, vaultPath, versions, persistState, rebuild })
+  const prefs = () => state.preferences || { mode: 'smart', authors: [], muted: [] }
+  // 菜单栏每五秒查询状态。只在清单变化或用户打开复习时更新题库。
+  let cachedDeck, preparing
+  const signature = (rows) =>
+    digest(
+      JSON.stringify(
+        rows.map((r) => [r.notePath, r.subject, r.status, r.quality, r.transcriptPath, r.review])
+      )
+    )
+  function menu() {
+    const rows = getHistory()
+    const status = { ...today(rows, state.learning, Date.now(), true), capture: prefs().mode !== 'manual' }
+    if (blocked()) return { hint: false, capture: status.capture }
+    const key = signature(rows)
+    if (cachedDeck?.key === key) status.cardCount = deck(cachedDeck.cards, state.learning).cards.length
+    else if (!preparing) {
+      preparing = pool(rows)
+        .then((cards) => {
+          cachedDeck = { key, cards }
+        })
+        .catch(() => {})
+        .finally(() => {
+          preparing = null
+        })
+    }
+    return status
+  }
+  function saveField(key, value) {
+    const old = state[key]
+    state[key] = value
+    try {
+      persistState()
+    } catch (e) {
+      state[key] = old
+      throw e
+    }
+  }
+  function find(notePath) {
+    const row = getHistory().find((v) => v.notePath && v.notePath === notePath)
+    if (!row) throw new Error('笔记已移出或不存在')
+    return row
+  }
+  async function pool(rows) {
+    const result = []
+    for (const row of rows.filter(eligible)) {
+      let text
+      try {
+        text = await readRegistered(vaultPath, row)
+      } catch (error) {
+        if (error.vaultBlocked) throw error
+        continue // 单篇缺失由材料补全报告，不能阻塞其他题目。
+      }
+      for (const card of readCards(text, row)) {
+        result.push({
+          title: row.title,
+          subject: row.subject,
+          url: row.url,
+          notePath: row.notePath,
+          review: row.review,
+          ...card,
+        })
+      }
+    }
+    return result
+  }
+  async function report(rows) {
+    const issues = []
+    for (const row of rows) {
+      const reasons = []
+      let count = 0
+      try {
+        const text = await readRegistered(vaultPath, row)
+        count = readCards(text, row).length
+        const source = await archiveFor(vaultPath, row)
+        if (!source?.text) reasons.push(row.transcriptPath ? '字幕缺失或归属不符' : '缺少字幕')
+        else {
+          if (!source.timed) reasons.push('无时间轴')
+          if (!count) reasons.push('缺少问答')
+        }
+        if (!row.keywords.length) reasons.push('缺少关键词')
+        if (row.status === 'failed' || row.quality === 1) reasons.push('材料不足或生成失败')
+        if (row.proofread?.errors?.length) reasons.push('有字幕未校对')
+        if (row.quality === 1 && row.terms?.length) reasons.push('术语来源不足')
+        if (state.kept?.[row.notePath]) reasons.push(state.kept[row.notePath].message)
+      } catch (e) {
+        reasons.push(e.message)
+      }
+      const suggestions = Object.keys(state.subjects).filter(
+        (s) => s !== row.subject && sharedHanziRun(s, row.subject) >= 2
+      )
+      if (reasons.length || suggestions.length)
+        issues.push({ ...row, count, reasons, suggestions, diff: state.kept?.[row.notePath]?.diff })
+    }
+    const subjects = [...new Set(rows.map((r) => r.subject))]
+    const last = state.subjectMerge
+    return {
+      issues,
+      subjects,
+      merge: last ? { from: last.from, to: last.to } : null,
+      removed: Object.values(state.removed || {}),
+      aliases: state.subjectAliases || {},
+    }
+  }
+
+  async function read(action, args = {}) {
+    if (blocked()) throw new Error('请先恢复笔记目录权限')
+    const learning = state.learning || {}
+    const rows = getHistory()
+    if (action === 'today') return today(rows, learning)
+    if (action === 'preferences') return prefs()
+    if (action === 'issues') return report(rows)
+    if (action === 'cards') {
+      const cards = await pool(args.notePath ? [find(args.notePath)] : rows)
+      if (!args.notePath) cachedDeck = { key: signature(rows), cards }
+      return deck(cards, learning, Date.now(), { more: args.more === '1', all: args.all === '1' })
+    }
+    if (action === 'explore' && !args.notePath)
+      return { rows: rows.filter(eligible).map((r) => ({ ...r, preference: learning.notes?.[noteKey(r)] })) }
+    if (action === 'recaps') return periodReview(rows, learning, args)
+    const row = find(args.notePath)
+    const text = await readRegistered(vaultPath, row)
+    if (action === 'versions') {
+      if (!args.id) return { versions: await versions.list(row) }
+      const item = await versions.read(row, args.id)
+      return { previous: managedText(item.text), current: managedText(text), hash: digest(text) }
+    }
+    if (action === 'explore') {
+      const archive = await archiveFor(vaultPath, row)
+      const query = args.q || row.concepts[0] || row.keywords[0]
+      return {
+        row: { ...row, star: !!learning.notes?.[noteKey(row)]?.star },
+        links: related(row, rows),
+        manual: extractManualSection(text),
+        text: managedText(text),
+        evidence: locate(archive, row, query),
+        transcript: archive?.timed || archive?.text || '',
+        hash: digest(text),
+      }
+    }
+    throw new Error('未知的学习操作')
+  }
+
+  async function periodReview(rows, learning, { period = 'week', date } = {}) {
+    if (!['week', 'month', 'year'].includes(period)) throw new Error('回顾周期无效')
+    const now = date ? new Date(date + 'T12:00:00').getTime() : Date.now()
+    if (!Number.isFinite(now)) throw new Error('请选择日期')
+    const report = recap(rows, learning, period, now)
+    report.thoughts = []
+    for (const row of rows) {
+      const days = learning.notes?.[noteKey(row)]?.thoughtDays || []
+      if (!days.length) continue
+      let text
+      try {
+        text = extractManualSection(await readRegistered(vaultPath, row))
+      } catch (error) {
+        if (error.vaultBlocked) throw error
+        ;(report.unavailable ||= []).push(row.title)
+        continue
+      }
+      for (const line of text.replace(/\n  /g, ' ').split('\n')) {
+        const match = line.match(/^- (\d{4}-\d{2}-\d{2})　(.+)/)
+        if (!match || !days.includes(match[1])) continue
+        const label = recap([], {}, period, new Date(match[1] + 'T12:00:00').getTime()).label
+        if (label === report.label)
+          report.thoughts.push({ title: row.title, notePath: row.notePath, text: match[2], date: match[1] })
+      }
+    }
+    report.connections = report.picks.flatMap((r) =>
+      related(r, rows)
+        .filter((l) => l.subject !== r.subject)
+        .slice(0, 1)
+        .map((l) => ({ ...l, from: r.title }))
+    )
+    return report
+  }
+
+  async function supplemental(row, args, text) {
+    const source = await archiveFor(vaultPath, row)
+    if (!source?.text) throw new Error('请先补充有效字幕')
+    if (args.part === 'keywords') {
+      const result = await classify(ctx, config, {
+        title: row.title,
+        desc: source.text.slice(0, 1500),
+        existingSubjects: [row.subject],
+      })
+      if (!result?.keywords?.length) throw new Error('模型未返回有效关键词')
+      await edits.commit(row, text, text, { ...row, keywords: result.keywords }, '补关键词')
+      return
+    }
+    if (args.part !== 'cards' || !eligible(row)) throw new Error('请先补全正文')
+    if (readCards(text, row).length) throw new Error('已有问答，已保留原题')
+    const result = await summarize(ctx, config, {
+      title: row.title,
+      subject: row.subject,
+      transcript: source.text,
+    })
+    if (result.fallback) throw new Error('生成失败，未修改笔记')
+    const { summary } = groundSummary(result, { transcript: source.text })
+    const sample = renderVideoNoteV5({ ...row, contentQuality: 'full', reviewCards: summary.reviewCards })
+    const block = sample.match(/^## \d+ 复习卡片\n([\s\S]*?)(?=^## )/m)
+    if (!block || !readCards(sample, row).length) throw new Error('没有有效的问答')
+    const section = /^## (\d+) (附录|我的补充)\s*$/m
+    const index = text.search(section)
+    if (index < 0 || /^## \d+ 复习卡片/m.test(text)) throw new Error('卡片区格式需要手动检查')
+    const number = text.match(section)[1]
+    const tags = [...new Set([...parseNoteMarkdown(text).tags, 'flashcards'])]
+    const next = tagLine(
+      text.slice(0, index) +
+        '## ' +
+        number +
+        ' 复习卡片\n' +
+        block[1] +
+        text
+          .slice(index)
+          .replace(/^## (\d+) /gm, (_, n) => '## ' + String(Number(n) + 1).padStart(2, '0') + ' '),
+      tags
+    )
+    await edits.commit(row, text, next, { ...row, noteTags: tags }, '补问答')
+  }
+
+  async function edit(action, args) {
+    cachedDeck = null
+    if (action === 'subject-merge') {
+      await edits.recover()
+      return mergeSubjects(
+        { state, config, vaultPath, edits, rows: getHistory(), rebuild, persistState },
+        args
+      )
+    }
+    const { notePath } = args
+    if (action === 'restore' || action === 'remove') {
+      const removed = { ...state.removed }
+      if (action === 'remove') {
+        const row = find(notePath)
+        removed[notePath] = { ...row, removedAt: Date.now() }
+      } else {
+        if (!Object.hasOwn(removed, notePath)) throw new Error('没有找到移出记录')
+        await readRegistered(vaultPath, removed[notePath])
+        delete removed[notePath]
+      }
+      saveField('removed', removed)
+    } else {
+      const row = find(notePath)
+      const text = await readRegistered(vaultPath, row)
+      if (args.hash && digest(text) !== args.hash) throw new Error('笔记已经变动，请重新查看')
+      if (action === 'reflection') {
+        await edits.commit(row, text, reflection(text, args.text), row, '写下想法')
+        const learning = structuredClone(state.learning || {})
+        const info = ((learning.notes ||= {})[noteKey(row)] ||= {})
+        info.thoughtDays = [...new Set([...(info.thoughtDays || []), dateKey()])]
+        saveField('learning', learning)
+        return { ok: true }
+      } else if (action === 'subject') {
+        const { next, record } = changeSubject(text, row, String(args.subject || '').trim(), config)
+        await edits.commit(row, text, next, record, '调整学科')
+      } else if (action === 'restore-version') {
+        const item = await versions.read(row, args.id)
+        const next = restoreContent(text, item, row)
+        await edits.commit(
+          row,
+          text,
+          next,
+          { ...item.row, review: row.review, transcriptPath: row.transcriptPath },
+          '版本回退'
+        )
+      } else if (action === 'repair') await supplemental(row, args, text)
+      else throw new Error('未知修改操作')
+    }
+    await rebuild()
+    return { ok: true }
+  }
+
+  async function write(action, args = {}) {
+    if (readOnly || blocked()) throw new Error('当前不可写，请检查权限和实例锁')
+    if (action === 'feedback' || action === 'grade') {
+      const card =
+        action === 'grade' ? (await pool([find(args.notePath)])).find((c) => c.cardId === args.cardId) : null
+      const learning = structuredClone(state.learning || {})
+      const result = action === 'grade' ? grade(card, learning, args) : feedback(getHistory(), learning, args)
+      saveField('learning', learning)
+      return result
+    }
+    if (action === 'preferences') {
+      if (!['smart', 'authors', 'manual'].includes(args.mode)) throw new Error('收录方式无效')
+      const authors = (args.authors || []).map((v) => String(v).trim()).filter(Boolean)
+      if (args.mode === 'authors' && !authors.length) throw new Error('请先填写指定作者')
+      saveField('preferences', { mode: args.mode, authors, muted: (args.muted || []).map(String) })
+      return prefs()
+    }
+    if (action === 'alias') {
+      const aliases = { ...state.subjectAliases }
+      const from = String(args.from || '').replace(/\s+/g, '')
+      if (from.length < 2 || from in Object.prototype) throw new Error('学科名无效')
+      if (args.to) {
+        if (!Object.hasOwn(state.subjects, args.to) || args.to === from || aliases[args.to])
+          throw new Error('请选择不同的已有学科')
+        aliases[from] = args.to
+      } else delete aliases[from]
+      saveField('subjectAliases', aliases)
+      return { ok: true }
+    }
+    if (action === 'repair') {
+      const row = find(args.notePath)
+      const platform = ['transcript', 'timeline'].includes(args.part)
+      if (!args.apply) return { title: row.title, platform, model: !platform, part: args.part }
+      if (platform || args.part === 'summary') return repair(row, args.part)
+    }
+    if (action === 'comparison') {
+      const rows = (args.notePaths || []).map(find)
+      const answer = String(args.answer || '').trim()
+      if (
+        !answer ||
+        answer.length > 12000 ||
+        /<!--|-->/.test(answer) ||
+        rows.length < 2 ||
+        rows.length > 5 ||
+        new Set(args.notePaths).size !== rows.length
+      )
+        throw new Error('对照内容无效')
+      const text = ['# 对照阅读', ...rows.map(noteLink), '', answer].join('\n')
+      return writeWeeklyReview({
+        vaultPath,
+        noteRoot: config.noteRoot,
+        label: dateKey() + '-对照-' + digest(text).slice(0, 10),
+        markdown: autoBlock(text),
+      })
+    }
+    if (action === 'save-recap') {
+      const r = await periodReview(getHistory(), state.learning || {}, args)
+      const lines = [
+        '# ' + r.label + ' · 拾影回顾',
+        '',
+        r.rows.length + ' 篇新笔记，重温 ' + r.revisited.length + ' 篇，答题 ' + r.attempts + ' 次。',
+        '',
+      ]
+      const answer = String(args.answer || '').trim()
+      if (answer.length > 12000 || /<!--|-->/.test(answer)) throw new Error('请检查回顾内容')
+      if (
+        answer &&
+        (!r.picks.length || JSON.stringify(args.notePaths) !== JSON.stringify(r.picks.map((p) => p.notePath)))
+      )
+        throw new Error('回顾内容已变，请重新生成')
+      if (answer) lines.push('## 深入回顾 · 模型整理', '', answer, '')
+      if (r.newSubjects.length) lines.push('新接触的领域　' + r.newSubjects.join('、'), '')
+      if (r.concepts.length)
+        lines.push('反复遇见　' + r.concepts.map(([k, n]) => k + ' × ' + n).join('、'), '')
+      if (r.picks.length)
+        lines.push('## 值得记住', '', ...r.picks.map((p) => '- ' + noteLink(p) + '　' + p.summary), '')
+      if (r.back) lines.push('## 以前也看过', '', noteLink(r.back) + '　' + r.back.summary, '')
+      if (r.connections.length)
+        lines.push(
+          '## 跨学科联系',
+          '',
+          ...r.connections.map((c) => '- ' + c.from + ' → ' + noteLink(c) + '　' + c.reason),
+          ''
+        )
+      if (r.revisited.length) lines.push('## 重温过', '', ...r.revisited.map((p) => '- ' + noteLink(p)), '')
+      if (r.thoughts.length)
+        lines.push(
+          '## 我的想法',
+          '',
+          ...r.thoughts.map((t) => '- ' + t.date + ' ' + noteLink(t) + '　' + t.text),
+          ''
+        )
+      if (r.rows.length) lines.push('## 全部收录', '', ...r.rows.map((p) => '- ' + noteLink(p)))
+      const label = r.label + (answer ? '-深入回顾-' + digest(answer).slice(0, 10) : '-个人回顾')
+      return writeWeeklyReview({
+        vaultPath,
+        noteRoot: config.noteRoot,
+        label,
+        markdown: autoBlock(lines.join('\n')),
+      })
+    }
+    return submit(() => edit(action, args))
+  }
+  return { read, write, menu, prefs, recover: edits.recover }
+}

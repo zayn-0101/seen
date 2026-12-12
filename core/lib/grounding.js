@@ -62,22 +62,41 @@ function hasSupportingPhrase(support, source) {
 }
 
 /**
- * 实体接地：精确命中优先；英文/数字术语和英文素材不硬卡中文译名；
- * 中文实体至少要有部分汉字出现在素材里，两字词要求两个字都出现，避免「泡盛」这类凭空补充。
+ * 短缩写允许相邻字支持。外文、数字、译名须确有出处或有明确的原文别名。
  */
 export function isGroundedEntity(value, source, support = '') {
   if (isGrounded(value, source)) return true
   const needle = normalizeGroundingText(value)
   if (!needle) return false
-  if (/[a-z0-9]/i.test(needle)) return true
-  if (isMostlyLatin(source)) return true
-  if (hasSupportingPhrase(support, source)) return true
+  if (/[a-z0-9]/i.test(needle)) return false
+  if (isMostlyLatin(source)) return hasSupportingPhrase(support, source)
   const chars = hanChars(needle)
-  if (!chars.length) return true
-  // 两字中文词要求两个字在短窗口内按顺序出现（如「双链」可由「双向链接」支撑）；
-  // 三字及以上允许部分汉字出现（应对同音错字/译名）。
   if (chars.length === 2) return hasOrderedWindow(needle, source)
-  return chars.some((char) => String(source || '').includes(char))
+  return chars.length > 2 && hasSupportingPhrase(support, source) &&
+    chars.filter(char => source.includes(char)).length >= Math.ceil(chars.length * 0.75)
+}
+
+// 以原句中的完整测量值为准。不能用去掉标点的检索键验证数字。
+const measure = /[+-]?\d+(?:\.\d+)?(?:[~至–—-][+-]?\d+(?:\.\d+)?)?(?:%|‰|°C|℃|美元|人民币|千克|公斤|纳米|厘米|毫米|公里|千米|万人|亿元|万元|万|亿|克|米|升|元|岁|倍|年|月|日|小时|分钟|秒|人|份|次|[a-zA-Z]+)?/gu
+function measurements(text) {
+  return String(text || '').normalize('NFKC').replace(/−/g, '-').replace(/(?<=\d),(?=\d{3}\b)/g, '')
+    .replace(/(?<=\d)\s+(?=[%℃°a-zA-Z])/g, '').match(measure) || []
+}
+
+export function numericCheck(transcript) {
+  const lookup = new Map()
+  const raw = String(transcript || '').replace(/^\[\d+:\d+(?::\d+)?\]/gm, '')
+  for (const sentence of raw.split(/[，。！？；\n]|,(?!\d)/u)) {
+    for (const n of measurements(sentence)) {
+      if (!lookup.has(n)) lookup.set(n, [])
+      lookup.get(n).push(sentence)
+    }
+  }
+  const groups = /[甲乙丙丁ABCD]组|对照组|实验组|治疗组|安慰剂组|男性|女性/gu
+  return (text, context = text) => {
+    const labels = String(context || '').match(groups) || []
+    return measurements(text).every(n => (lookup.get(n) || []).some(line => labels.every(label => line.includes(label))))
+  }
 }
 
 function dropList(list, source, pick, predicate = isGrounded, supportPick = () => '') {
@@ -93,7 +112,7 @@ function dropList(list, source, pick, predicate = isGrounded, supportPick = () =
 
 /**
  * 过滤 summary 里可核验的实体：概念、术语、资源、原话、关键数字。
- * 不碰 summary/question/answer/keyPoints/reviewCards/template 这类改写型内容。
+ * 摘要、问题、答案、知识点和卡片还需单独检查数值。
  */
 export function groundSummary(summary, { title = '', desc = '', transcript = '', timedTranscript = '' } = {}) {
   const source = buildGroundingSource({ title, desc, transcript, timedTranscript })
@@ -107,7 +126,7 @@ export function groundSummary(summary, { title = '', desc = '', transcript = '',
   if (!summary || typeof summary !== 'object') {
     return { summary, dropped, grounded: false, sourceLength: source.length }
   }
-  if (source.length < 10) {
+  if (!String(transcript || timedTranscript).trim() && source.length < 10) {
     return { summary, dropped, grounded: false, sourceLength: source.length }
   }
 
@@ -124,8 +143,30 @@ export function groundSummary(summary, { title = '', desc = '', transcript = '',
 
   const terms = dropList(summary.terms, source, (item) => item?.name, isGroundedEntity, (item) => item?.definition)
   const resources = dropList(summary.resources, source, (item) => item?.name)
-  const quotes = dropList(summary.quotes, source, (item) => item?.text)
-  const numbers = dropList(summary.numbers, source, (item) => item?.value)
+  const raw = transcript || timedTranscript
+  const supported = numericCheck(raw)
+  const quotes = dropList(summary.quotes, raw, item => item?.text,
+    value => !!value && raw.replace(/\s+/g,'').includes(String(value).replace(/\s+/g,'')))
+  const numbers = dropList(summary.numbers, raw, item => item,
+    item => measurements(item?.value).length && supported(item.value, item.meaning))
+  const check = (text) => String(text || '').split(/[，。；！？\n]/).every(part => supported(part))
+  const verified = { ...summary }
+  for (const key of ['summary','question','answer']) {
+    if (summary[key] && !check(summary[key])) {
+      ;(dropped.claims ||= []).push(key)
+      verified[key] = key === 'summary' ? '摘要中的数字待核对，请查看原文。' : ''
+    }
+  }
+  if (Array.isArray(summary.reviewCards)) verified.reviewCards = summary.reviewCards.filter(card => {
+    const valid = check(card.question) && supported(card.answer, card.question + card.answer)
+    if (!valid) (dropped.claims ||= []).push('card')
+    return valid
+  })
+  if (Array.isArray(summary.keyPoints)) verified.keyPoints = summary.keyPoints.map(topic => {
+    const points = (topic.points || []).filter(point => check(point.text || point))
+    if (points.length !== topic.points?.length || !check(topic.title)) (dropped.claims ||= []).push('point')
+    return { ...topic, points: check(topic.title) ? points : [] }
+  }).filter(topic => topic.points.length)
 
   dropped.terms = terms.dropped.map((item) => ({ name: item?.name || '' }))
   dropped.resources = resources.dropped.map((item) => ({ name: item?.name || '' }))
@@ -134,7 +175,7 @@ export function groundSummary(summary, { title = '', desc = '', transcript = '',
 
   return {
     summary: {
-      ...summary,
+      ...verified,
       concepts,
       terms: terms.kept,
       resources: resources.kept,
