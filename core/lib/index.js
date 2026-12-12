@@ -1694,7 +1694,7 @@ export function apply(ctx, rawConfig = {}) {
       pending = null
       const queued = processQueue.push(p)
       if (queued.ok) {
-        // queueSize 含正在处理的那条：>1 表示前面还有任务，服务端据此补一条「已加入队列」通知。
+        // queueSize 含正在处理的那条。自动识别只更新面板，分类通过后才通知。
         emit('stable', { title: p.title, url: p.url, bvid: p.bvid, videoId: p.videoId, source: p.source, queueSize: queued.size, automatic: Boolean(p.automatic) })
       } else if (queued.full) {
         logger.log('process.queue.full key=' + JSON.stringify(p.key) + ' size=' + queued.size)
@@ -1869,8 +1869,9 @@ export function apply(ctx, rawConfig = {}) {
     const ahead = processQueue.size()
     const job = processQueue.submit(input)
     if (ahead > 0 && processQueue.size() > ahead) {
-      emit('stable',{title:input?.title,source:input?.source,queueSize:ahead+1,automatic:false})
-      emit('queue',{size:ahead+1,waiting:ahead})
+      const { title, source } = identifyInput(input)
+      emit('stable', { title, source, queueSize: ahead + 1, automatic: Boolean(input?.automatic) })
+      emit('queue', { size: ahead + 1, waiting: ahead })
     }
     return job
   }

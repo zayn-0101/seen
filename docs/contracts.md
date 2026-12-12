@@ -1,16 +1,16 @@
 # 模块接口契约
 
-## 个人学习接口（优先于下方旧版约定）
+## 个人学习接口
 
 保留本机 API、状态 v2 和笔记格式 4/5。笔记以已登记的 `notePath` 寻址。学习模块 GET 不写库、不调用模型。写入冲突返回明确错误。
 
 - `GET /api/status?view=menubar` 返回精简状态和模型是否配置。`status.today.capture` 表示收录模式允许自动采样，仍需同时满足正在轮询、有写权限。`#preferences` 直接定位到收录偏好。
 - `GET /api/preferences` 和 `POST /api/preferences` 使用 `{mode,authors,muted}`，模式为 `smart`、`authors` 或 `manual`。指定作者至少一人。
-- `GET /api/today` 返回当日条目、关联和探索问题。`POST /api/today/feedback` 接受 `notePath` 和 `open/seen/next/star/unstar/quiet/resume` 之一。`seen` 消除提示，`open` 才计入重温记录。
-- `GET /api/reviews?scope=card` 接受 `more=1` 加练或 `notePath` 与 `all=1` 管理单篇。`POST /api/reviews` 带 `notePath,cardId,revision,rating` 按题更新，重复提交不再次计分。旧版不带 cardId 的整篇评分保留。
+- `GET /api/today` 返回当日条目、关联和探索问题。`POST /api/today/feedback` 接受 `{ notePath, action }`，`action` 可取 `open/seen/next/star/unstar/quiet/resume`。`seen` 消除提示，`open` 才计入重温记录。
+- `GET /api/reviews?scope=card` 接受 `more=1` 加练或 `notePath` 与 `all=1` 管理单篇。返回 `{ok,cards,done,more,total}`。`POST /api/reviews` 带 `{notePath,cardId,revision,rating}`，`again/hard/easy` 计次，`skip/pause/resume/pin/unpin` 只调整状态。相同操作重传上一修订号返回已有结果，其他过期写入返回 409。旧版不带 cardId 的整篇评分保留。
 - `GET /api/explore` 返回有效笔记，带 `notePath` 返回单篇详情。`GET /api/notes/versions` 列出历史版本，带 `id` 比较内容。`POST /api/notes/{reflection,subject,restore-version,remove,restore}` 分别追加补充、改学科、回退、移出与恢复。回退时带预览中的 `hash` 与版本 `id`。移出保留原文件和进度。
 - `POST /api/notes/subject-merge` 先提交 `{from,to}` 或 `{undo:true}` 预览，确认时带回 `token` 和 `apply:true`，名单或正文发生变化返回冲突。仅撤销最近一次合并中仍属于目标学科的原成员。`POST /api/notes/alias` 用 `{from,to}` 指定以后收录的归属，空目标解除别名。
-- `GET /api/maintenance/issues` 返回材料问题、学科和已移出记录。`POST /api/maintenance/repair` 指定 `notePath` 与 `part`，可选 `transcript/timeline/keywords/cards/summary`。默认预览，`apply:true` 执行。
+- `GET /api/maintenance/issues` 返回材料问题、学科和已移出记录。`POST /api/maintenance/repair` 指定 `notePath` 与 `part`，可选 `transcript/timeline/keywords/cards/summary`。默认预览，`apply:true` 执行。补卡仅调整生成区的编号和内容，手写区标记缺失、重复或倒置时停止。
 - `POST /api/ask` 提交 `question` 发起问答，`notePaths` 选 2～5 篇对照，`mode: "recap"` 选 1～5 篇深入回顾。返回 `sources`，模型不可用时返回 `offline:true` 和本地材料。`POST /api/notes/comparison` 保存对照。`GET /api/recaps` 以 `period=week|month|year` 及可选的 `date=YYYY-MM-DD` 读取，`POST /api/recaps` 保存本地回顾，附选篇与答案时单独保存深入回顾。
 
 所有模块为纯 ESM，零运行时依赖。实现必须与以下签名一致；测试会直接 import 这些模块。
@@ -18,8 +18,14 @@
 ## lib/config.js
 
 ```js
+// 常用选项。完整默认值见 core/lib/config.js。
 export const DEFAULTS: {
   enabled: true,
+  autoStart: true,
+  exposeController: false,
+  noteLayout: 'structured',
+  typeClassifier: 'model',
+  maxSubjects: Number.MAX_SAFE_INTEGER,
   pollIntervalMs: 15000,
   stablePolls: 2,
   vaultPath: null,
@@ -47,10 +53,10 @@ export function resolveConfig(raw?: object): object
 // - 不允许空字符串 provider/model/mnemonBin（null 除外）
 // - noteRoot 是 vault 内相对目录，不允许包含 .. 路径段
 
-export function detectObsidianVault(home?: string): string | null
+export function detectObsidianVault(home?: string, options?: { verify?: boolean }): string | null
 // 读 <home>/Library/Application Support/obsidian/obsidian.json
 // 取 last_open 对应 vault path；否则第一个 open:true；否则第一个 vault
-// 返回目录存在才返回，否则 null
+// 默认验证目录存在。verify:false 只取配置路径，供权限探测前使用。
 
 export function defaultStateDir(home?: string): string
 
@@ -69,7 +75,7 @@ export function normalizeSubjectName(name: string): string
 
 ```js
 export function defaultState(): State
-// { version: 2, seen: {}, subjects: {}, lastTitle: '', lastRunAt: 0, failures: {}, tagVocabulary: {}, stats: { processed: 0, skipped: 0, failed: 0, lastMnemon: null } }
+// { version: 2, seen: {}, subjects: {}, lastTitle: '', lastRunAt: 0, failures: {}, tagVocabulary: {}, pendingVideos: {}, pendingReviews: {}, pendingCandidates: {}, removed: {}, stats: { processed: 0, skipped: 0, failed: 0, lastMnemon: null } }
 // tagVocabulary：主题词 → 出现次数，用于给 LLM 的标签词表；loadState/mergeState 会清洗掉非正数与非字符串键，旧状态缺这一项按空表处理
 
 // 默认兼容旧调用，strict 模式仅在首次运行缺少文件时返回初始状态。
@@ -141,8 +147,8 @@ export async function observeDarwin(config = {}): Promise<ForegroundResult>
 export async function probeDarwinPermission(): Promise<{ ok: boolean, detail: string }>
 ```
 
-支持浏览器（按前台 App 名称）：Google Chrome、Safari、Microsoft Edge、Brave Browser、Chromium、Arc、Firefox。
-- 菜单栏应用每秒把原生 AX 读取结果写到 `~/.seen/state/foreground.json`（含 `ok/trusted/app/pid/title/url/updatedAt`）。`observeDarwin` 优先读该快照，5 秒内且 `ok:true` 时直接返回 `source:'ax-snapshot'`；这样 TCC 归属 Seen 主程序，而不是内嵌 node。
+采样应用名单由 `browserNames` 或 `foreground.js` 的 `DEFAULT_BROWSER_NAMES` 决定。应用命中名单后仍须识别视频来源。
+- 菜单栏应用收到可写、轮询中且 `status.today.capture` 为真时，每秒写 `~/.seen/state/foreground.json`。名单外应用的名称、标题和网址留空。`observeDarwin` 优先使用 5 秒内且 `ok:true` 的快照，标记为 `source: ax-snapshot`。
 - 快照不可用时回退原生 AX（`Seen --ax-front`，`source:'ax'`），再回退 AppleScript（安装包内由 `Seen --applescript` 执行，开发模式用 `osascript`）。
 - 当前台窗口的 active tab 是空白页或读不到时，再扫描同一浏览器所有窗口的 active tab，优先视频 URL；仍没有才回退 System Events。
 - AppleScript 失败或返回 0 个窗口时，用 System Events 按前台进程 PID 定位窗口，读窗口标题与 `AXDocument` URL（避免多个 Chrome 实例时读错实例）。
@@ -289,11 +295,11 @@ export function classifyNoteDecision({ isCourse, confidence, metadataGate }): {
 
 规则：
 
-- 平台硬过滤本期只覆盖 YouTube `Music` 与 B 站音乐/娱乐/鬼畜三个父区（含叶子分区）；其他来源返回 allow。B 站 `96`（星海）和 `217`（动物圈父区）不在娱乐集合。
+- 平台硬过滤只覆盖 YouTube `Music` 与 B 站音乐/娱乐/鬼畜三个父区（含叶子分区）；其他来源返回 allow。B 站 `96`（星海）和 `217`（动物圈父区）不在娱乐集合。
 - B 站用叶子 `categoryId` + 叶子 `tname` 双轨；tname 为空时用 tid 兜底；bangumi/PGC 不命中娱乐集合。`127`（鬼畜教程演示）和 `244`（音乐教学）是教程叶子，即使 tname 为空也走 review，不硬 skip。
 - 娱乐分区命中知识标记（中英双语，检测文本包含 `category`）返回 `review`，否则 `skip`。
 - `classifyNoteDecision`：metadata skip → skip；isCourse false → skip；isCourse true → auto；null/缺失 → pending。confidence 只记录，不设阈值。
-- review 是**单次带字幕证据的分类**，不是两段式：先允许平台抓字幕（不自动 Whisper），再用标题/简介/分区 + 最多 1500 字字幕片段跑一次 `classify`。无字幕时按模型结果 skip/pending；不要再对外声称“先按标题判知识、抓字幕后二次分类”。
+- `review` 先抓可用字幕，不自动启动 Whisper。分类使用标题、简介、分区和最多 1500 字的字幕片段。若结果为 `auto` 但没有字幕，引擎会转成 `pending`。
 - B 站自动 skip 后，引擎不得再补 Cookie 或抓评论；`knowledgeGate === 'skip'` 的 content 直接返回。
 
 ## lib/analyze.js
@@ -355,26 +361,26 @@ export interface SummaryResult {
 export const PROOFREAD_SOURCES: string[]  // ai-subtitle / whisper / auto-subtitle
 export const PROOFREAD_KINDS: string[]    // person / place / work / org / event / term / number
 export function shouldProofread(source: string): boolean
-export function splitProofreadChunks(text: string, { maxChars = 2500, overlap = 200, maxChunks = 12 } = {}): string[]
+export function splitProofreadChunks(text: string, { maxChars = 2500, overlap = 200 } = {}): string[]
 export function buildProofreadPrompt({ title, source, text, index, total } = {}): string
 export function parseProofreadJson(text: string): { corrections: any[] } | null
 export function normalizeCorrections(raw: any, { transcript = '' } = {}): { corrections: Correction[], rejected: Rejection[] }
 export function applyCorrections(text: string, corrections: Correction[], { minConfidence = 'high' } = {}): { text: string, applied: Correction[], skipped: Correction[] }
 export function mergeCorrections(lists: Correction[][]): Correction[]
-export async function proofreadTranscript(ctx, config, { title, transcript, timedTranscript, source, cacheDir } = {}): Promise<{
+export async function proofreadTranscript(ctx, config, { title, transcript, timedTranscript, source, cacheDir, chunkChars = 2500, concurrency = 3 } = {}): Promise<{
   transcript: string,
   timedTranscript: string,
   corrections: Correction[],
-  stats: { source, cached, chunks, corrections, applied, skipped, errors: string[] },
+  stats: { source, cached, chunks, corrections, applied, skipped, errors: string[], failedChunks?: number[], reused?: number },
 }>
 ```
 
 - 只处理自动识别来源（`ai-subtitle` / `whisper` / `auto-subtitle`）；人工字幕与存档重整理按 `transcriptOrigin` 判断。
 - 只允许改人名、地名、作品/机构名、历史事件、术语和数字；`before` 必须逐字命中当前字幕，长度 2~80、长度差 ≤12、不含换行。
 - 默认只应用 `high` 置信度；`medium` 保留在 `corrections` 里供审计，不写回正文。
-- 长字幕按 2500 字切块、200 字重叠、最多 12 块，默认 3 块并发；每块单独请求，失败块保留原文、其他块照常应用，只记 `stats.errors`，不阻塞总结。
-- 只有全部块都成功（没有空输出、网络错误或解析失败）才写缓存；失败时下次会重试，避免一次失败永久锁死该视频。
-- 缓存文件带 `version: 2`，分块参数或版本变化时旧缓存不再复用。
+- 默认每块最多 2500 字，重叠 200 字，并发 3 个请求，覆盖到字幕末尾。失败块保留原文，`stats.failedChunks` 记录从 1 起算的块号。
+- 部分成功时缓存已完成的块，下次只重试失败部分。`stats.reused` 记录复用块数，全部命中时 `stats.cached` 为真。
+- 缓存版本为 3。分块大小、版本或输入变动会使缓存失效。
 - 校对结果缓存在 `<stateDir>/proofread/<sha256>.json`，键包含标题、来源、纯文本和带时间轴文本；缓存命中不再调用模型。
 - 原始字幕存档不写校对结果；校对只作用于进入总结的副本。
 
@@ -385,20 +391,21 @@ export function normalizeGroundingText(value: string): string
 export function buildGroundingSource({ title, desc, transcript, timedTranscript } = {}): string
 export function isGrounded(value: string, source: string): boolean
 export function isGroundedEntity(value: string, source: string, support = ''): boolean
+export function numericCheck(transcript: string): (text: string, context?: string) => boolean
 export function groundSummary(summary: SummaryResult, { title, desc, transcript, timedTranscript } = {}): {
   summary: SummaryResult,
-  dropped: { concepts: any[], terms: any[], resources: any[], quotes: any[], numbers: any[] },
+  dropped: { concepts: any[], terms: any[], resources: any[], quotes: any[], numbers: any[], claims?: string[] },
   grounded: boolean,
   sourceLength: number,
 }
 export function countDropped(dropped: object): number
 ```
 
-- 用标题、简介、校对后的纯文本和去时间戳的带时间轴文本拼成接地源；NFKC、小写、去标点/符号/空白后做子串匹配。
-- 只过滤可核验实体：`concepts`（name 或任一 alias 命中；alias 只保留命中的）、`terms.name`、`resources.name`、`quotes.text`、`numbers.value`。
-- 概念和术语用 `isGroundedEntity` 做较宽松的实体判断：精确命中、英文/数字、英文素材直接放行；两字中文要求两个字在 4 字窗口内按顺序出现；三字以上只要任一汉字出现；术语定义或概念解释里出现 4 字以上原文片段也可放行（保护「双链」这类缩写）。alias 仍要求精确命中。
-- 不改写 `summary` / `question` / `answer` / `keyPoints` / `reviewCards` / `template`；没有字幕的仅元数据笔记不执行。
-- 源文本归一后不足 10 字时原样返回，`grounded: false`，避免把短标题误当完整依据。
+- 用标题、简介、原始字幕和去时间戳的原始时间轴文本拼成核对依据；NFKC、小写、去标点/符号/空白后做子串匹配。
+- 概念、别名、术语和资源按归一化文本匹配。别名和资源要求直接命中，原话须在去除空白的字幕中逐字出现。
+- 概念和术语优先精确命中。含拉丁字母或数字时不做近似匹配。中文双字缩写允许在 4 字间距内顺序出现。较长名称需有解释中的原文片段并覆盖至少四分之三的不同汉字，拉丁字母占主导的素材可凭解释片段支持译名。
+- `numericCheck` 在字幕中比对完整数值、识别到的单位及部分分组名称。未通过的关键数字、问题、答案、知识点和问答卡会被过滤，摘要改为待核对提示。这项检查无法判定所有事实或因果关系。
+- 无字幕且归一化依据不足 10 字时原样返回 `grounded: false`。
 
 ## lib/classify-type.js
 
@@ -461,7 +468,6 @@ export function normalizeQuality(value: any, fallback: number): number
 
 ```js
 export const TITLE_SUFFIXES: string[]        // 浏览器/平台标题后缀
-export const TITLE_BRACKET_NOISE: string[]   // 【游戏之外】【全网最全】【4K】等栏目/促销/画质词
 
 export function spaceCjk(value: string): string
 // 在中日韩文字与拉丁字母/数字/% 之间补空格，压缩连续空白；只处理纯文本，不保护 Markdown 或 URL
@@ -484,21 +490,22 @@ export function normalizePublishedAt(value: any): string
 
 ## lib/review-schedule.js
 
+这里列出兼容旧版的整篇排期。逐题排期由 `lib/learning.js` 的 `grade` 和 `deck` 处理，每题前两档分别间隔 1 天和 2 天，连续记住按 3、7、16、35 天递增。
+
 ```js
 export const REVIEW_RATINGS = ['again', 'hard', 'easy']
-export const LADDER = [1, 3, 7, 16, 35]
 
 export function dateKey(input?: Date|number|string): string       // 本地 YYYY-MM-DD
 export function normalizeRating(value: any): string               // 只认 again/hard/easy，其他返回空串
 export function initialReview(now?: Date|number): { due, interval, ease, reps }
 // 新建笔记：due = 今天、interval 0、ease 2.5、reps 0
 export function nextReview(current: any, rating: string, now?: Date|number): { due, interval, ease, reps, lastAt }
-// easy：按 LADDER 阶梯（1/3/7/16/35）拉长、ease +0.1、reps +1
+// 整篇复习选 easy 时，间隔按 1/3/7/16/35 天拉长，ease +0.1，reps +1
 // hard：间隔 <3 则 3，否则 ×1.5（上限 35）、ease -0.1、reps 不变
 // again：间隔 1 天、ease -0.2（下限 1.3）、reps 清零
 export function isDue(review: any, now?: Date|number): boolean     // 无 review/due 视为今天到期
 export function collectReviews(videos: any[], { now, limit = 20 } = {}): { due: Array<{title,subject,notePath,quality,review}>, stats: {total,reviewed,due,averageQuality,subjects} }
-// due 按到期日升序、quality 降序；reviewed = review.reps > 0；averageQuality 一位小数
+// due 按到期日升序、quality 降序排列。reviewed 统计有 lastAt 或 reps > 0 的记录，averageQuality 保留一位小数
 ```
 
 复习进度同时存 state 的 video.review 和笔记：format 5 写在文末 seen-meta 的 `review`，format 4 才写 frontmatter 的 `review`；面板三档对应 again / hard / easy。
@@ -542,11 +549,17 @@ export function mergeTagInVideos(videos: any[], from: string, to: string): { cha
 - 主题与概念由同一篇笔记的那次 LLM 调用给出，主题靠词表收敛，本地不做语义聚类；类型不再由模型输出，也不写 `类型/` 标签。
 - format 5 笔记的可见标签只写学科 + 主题 + `flashcards`；`概念/xxx` 保留在 state，供标签索引、面板筛选和概念索引使用；类型由 frontmatter/seen-meta/state 的 `contentType` 单源派生。平台由可见属性「平台」（format 4 为 frontmatter `source`）表达，不再出现 `视频课程` / `B站` / `抖音精选` 这类零信息标签。
 
-## lib/ask.js
+## lib/retrieval.js 与 lib/ask.js
 
 ```js
-export const MAX_NOTE_CHARS = 5000
-export const MAX_NOTES = 5
+// retrieval.js
+export function excerpt(text, query, max = 5000): string
+export async function archiveFor(vaultPath, row): Promise<object | null>
+export function locate(archive, row, query): { text, time?, url, term } | null
+export async function retrieve({ question, history, vaultPath, noteRoot, exclude, selection }): Promise<Array<object>>
+export async function ask({ question, notePaths, mode, history, vaultPath, noteRoot, exclude, llm, config }): Promise<object>
+
+// ask.js 每次最多使用 5 份材料，每份正文最多 5000 字。
 
 export function buildAskPrompt({ question, notes } = {}): string
 // notes: [{ title, notePath, body }]；提示词要求只根据笔记回答、先结论后依据、每个结论带 [[路径|标题]]、不足时直说
@@ -556,7 +569,7 @@ export async function answerQuestion({ question, notes, llm, config, maxTokens =
 // 无问题/无笔记直接返回提示；否则 callLlm 生成回答并提取引用
 ```
 
-面板「问笔记库」由 `engine.askLibrary({ question })` 调用：先用 `searchVault` 检索，只取视频笔记/概念页/主题综述，最多读 5 篇正文，再交给 `answerQuestion`。
+`engine.askLibrary` 经 `retrieve` 筛选已登记的视频和概念、主题页的自动区。问答不足 5 份时可补入归属匹配的字幕。对照和深入回顾只使用所选笔记。按命中位置选段，排除手写区和隐藏元数据。`sources` 是本地材料，`citations` 是从回答中识别的引用。
 
 ## lib/render.js
 
@@ -605,24 +618,24 @@ export function formatDate(ts: number|string|Date): string  // YYYY-MM-DD
 export function resolveVaultPath(config): string            // 同步；只算路径，不 stat、不抛错
 export function safeFilename(name: string, max = 80): string
 export function videoNotePath({ vaultPath, noteRoot, subject, title, bvid, layout }): { absPath, relPath }
-export function manualNotePath({ vaultPath, noteRoot, subject, layout }): { absPath, relPath }
 export function toPosix(p: string): string
 
 export async function ensureVaultDirs({ vaultPath, noteRoot, stateDir }): Promise<void>
-export async function writeVideoNote({ vaultPath, noteRoot, subject, title, bvid, page = 1, videoId, source, previousNotePath, preservePreviousPath = false, content, force = false, layout, backupDir = '' }): Promise<{ relPath, absPath, skipped: boolean }>
-export async function updateSubjectManual({ vaultPath, noteRoot, subject, videos, layout }): Promise<{ relPath, absPath, skipped: boolean }>
-export async function updateOverview({ vaultPath, noteRoot, subjects, layout }): Promise<{ relPath, absPath }>
+export async function writeVideoNote({ vaultPath, noteRoot, subject, title, bvid, page = 1, videoId, source, expectedText?, previousNotePath, preservePreviousPath = false, content, force = false, layout, backupDir = '' }): Promise<{ relPath, absPath, skipped: boolean }>
+export async function updateSubjectManual({ vaultPath, noteRoot, subject, videos, layout }): Promise<{ relPath, absPath }>
+export async function updateOverview({ vaultPath, noteRoot, subjects, videos, layout }): Promise<{ relPath, absPath }>
 export async function writeIndexNote({ vaultPath, noteRoot, markdown }): Promise<{ relPath, absPath }>
 export async function writeConceptIndexNote({ vaultPath, noteRoot, markdown }): Promise<{ relPath, absPath }>
 export async function writeTagIndexNote({ vaultPath, noteRoot, markdown }): Promise<{ relPath, absPath }>
-export async function writeWeeklyReview({ vaultPath, noteRoot, label, markdown }): Promise<{ relPath, absPath, skipped: boolean }>
+export async function writeWeeklyReview({ vaultPath, noteRoot, label, markdown }): Promise<{ ok: true, relPath, absPath, skipped: boolean }>
 export async function writeTranscriptNote({ vaultPath, noteRoot, noteName, content }): Promise<{ relPath, absPath }>
 export async function readTranscriptNote({ vaultPath, noteRoot, noteName, owner = '', allowUnowned = false }): Promise<string | null>
 // 无 owner 时只有 allowUnowned=true 才返回 base（无论 base 有无 owner）；有 owner 时先读 base 比对 frontmatter notePath，不匹配则扫描同目录 (字幕-hash) 副本，只有 notePath 精确匹配才返回；ENOENT/存档解析失败才继续扫描，VaultBlocked/EACCES 原样抛出
 export async function readVaultText({ vaultPath, relPath }): Promise<{ ok: boolean, relPath?: string, text?: string, code?: string, error?: string }>  // 读任意 vault 内文本（问笔记库用）；code 区分 not-found / vault-unavailable / vault-path-* / read-failed
-export async function writeVaultText({ vaultPath, relPath, content }): Promise<{ ok: boolean, relPath?: string, error?: string }>  // 整篇覆盖写任意 vault 内 Markdown；走 vault 队列与 10 秒超时，内部原子替换
+export async function writeVaultText({ vaultPath, relPath, content, expectedText? }): Promise<{ ok: boolean, relPath?: string, error?: string }>  // 整篇覆盖写任意 vault 内 Markdown；走 vault 队列与 10 秒超时，内部原子替换
+// expectedText 存在时写前比对原文，发生冲突则停止。
 // backup 可传 { root, destRelPath }；同一写入任务先备份原文，再更新标签。
-export async function updateNoteTags({ vaultPath, notePath, tags, backup? }): Promise<{ ok: boolean, relPath?: string, error?: string }>  // 只改 frontmatter 的 tags 行
+export async function updateNoteTags({ vaultPath, notePath, tags, backup?, expectedText? }): Promise<{ ok: boolean, relPath?: string, error?: string }>  // 只改 frontmatter 的 tags 行
 export async function writeConceptPage({ vaultPath, noteRoot, name, markdown }): Promise<{ relPath, absPath }>
 export async function writeTopicPage({ vaultPath, noteRoot, name, markdown }): Promise<{ relPath, absPath }>
 export async function updateNoteReview({ vaultPath, notePath, review }): Promise<{ ok: boolean, relPath?: string, error?: string }>  // format 5 优先改 seen-meta.review；没有 seen-meta 时回退 frontmatter 的 review 行
@@ -763,11 +776,12 @@ export function createVaultQueue(): { run(task): Promise, drain({ timeoutMs = 20
 ## lib/vault-search.js
 
 ```js
-export async function searchVault({ vaultPath, noteRoot, query, limit = 20 }): Promise<Array<{ title, relPath, snippet, score, kind, match }>>
+export async function searchVault({ vaultPath, noteRoot, query, limit = 20, ...options }): Promise<Array<{ title, relPath, snippet, score, kind, match }>>
+// options 支持 kinds、exclude、include(fullRel, kind) 和打分前的 transform(content, kind)。
 // 扫 <root> 下 .md（跳过 . 开头与 _备份，深度 ≤6，单文件 ≤200KB，≤2000 文件）；文件名命中 ×3、正文命中 ×1
 // 查询按空白拆词；没有空白时用 Intl.Segmenter('zh') 分词（如「梯度损失」→「梯度」「损失」）
 // kind：视频笔记 / 字幕 / 学科手册 / 概念页 / 主题综述 / 周回顾 / 索引；match：title（命中文件名）| content（命中正文）
-export async function searchVaultDetailed({ vaultPath, noteRoot, query, limit = 20 }): Promise<{ results: Array<...>, scanned, skipped, truncated }>
+export async function searchVaultDetailed({ vaultPath, noteRoot, query, limit = 20, ...options }): Promise<{ results: Array<...>, scanned, skipped, truncated }>
 // 同上，但带扫描统计：scanned 实际枚举的 .md 数、skipped 读取失败或超限跳过的文件数、truncated 是否因 2000 文件/深度上限提前停止
 export async function listMarkdownFiles({ vaultPath, noteRoot = '视频笔记' }): Promise<string[]>
 // 返回 .md 绝对路径；规则同 searchVault（自检脚本用它遍历笔记库）
@@ -919,14 +933,14 @@ export async function rememberVideo({ config, title, subject, summary, keyPoints
 
 引擎入口：`export const name`、`export function apply(ctx, rawConfig)`。独立服务直接调用 `apply(ctx, { autoStart: false, exposeController: true })`。
 
-- 独立服务默认 `autoStart: false`，由服务自己控制轮询；`apply` 返回控制器。
+- `apply` 默认自动启动，只有 `exposeController:true` 才返回控制器。
 - 独立服务传 `autoStart: false, exposeController: true`，`apply` 返回控制器：
-  `{ start, stop, setPollInterval, setNoteLayout, setEditorPass, setModel, setMnemonEnabled, scan, scanBatch, refreshHistory, retryFailure, rebuildKnowledgePages, resummarizeNote, setNoteType, listPendingCandidates, confirmPending, ignorePending, getReviews, recordReview, askLibrary, renameTag, getStatus, getSnapshot, getHistory, getConfig, getEvents, getLastForeground, onEvent, isReadOnly, isStarted }`。
+  `{ study, ready, start, stop, setPollInterval, setNoteLayout, setEditorPass, setModel, setMnemonEnabled, getVaultStatus, setVaultAccess, reprobeVault, scan, scanBatch, retryFailure, refreshHistory, resummarizeNote, setNoteType, rebuildKnowledgePages, getReviews, recordReview, askLibrary, excludedPaths, renameTag, getFailures, getStatus, getSnapshot, getHistory, listPendingCandidates, confirmPending, ignorePending, getConfig, getEvents, getLastForeground, onEvent, isReadOnly, isStarted }`。
 - 控制器的 `ready` 是目录准备完成后结束的 Promise；只读实例不会创建笔记目录。`getStatus()` 与 `getConfig()` 都返回 `readOnly` / `readOnlyReason`（`locked-by-other` / `lock-write-failed` / `lock-stale-unlink-failed` / `state-unreadable`），`getConfig()` 还返回 `readOnlyMessage`，状态消息里同步说明只读原因。
 - `refreshHistory({ limit, onProgress })` 按 createdAt 倒序重跑 state 里的视频，逐条通过共享队列调用 `processTitle({ refresh: true })`；重刷复用缓存，原档归属匹配时允许补用。遇模型失败或材料退化保留旧稿。返回 `{ ok, total, done, failed, kept, incomplete, updated, stateSaved, warnings }`，状态保存失败或单篇警告会汇总到 `warnings`；队满时返回 `code:"queue-full"`、实际完成数 `done` 与 `remaining`。
 - 写笔记前先把 `{ key, activeKey, title, subject, source, bvid, videoId, page, url, author, notePath, transcriptPath, createdAt, at }` 写入 `state.pendingVideos` 并落盘；首次落盘失败立即中止，不写笔记。启动后 `reconcilePendingState` 跨学科按 bvid+page / videoId+source 精确匹配（notePath 完全一致优先），唯一命中则从笔记回填 summary/question/answer/tags/concepts/quality/contentType/contentTypeLocked/contentTypeSource（锁定优先 user，否则按 genre=documentary 推 platform，其余 model）/review，合并同一路径的旧记录。其他路径只在确认文件缺失且身份唯一时重新关联，有原文件的各条记录继续保留。恢复后重建索引；扫描不完整或身份有歧义时保留 pending。`ready` 与 `reprobeVault()` 共用同一个恢复任务，首次权限不足时会在重新探测成功后补跑。
 - `state.pendingReviews[notePath] = { review, at }` 用于复习进度崩溃恢复；写入笔记前先落盘 pending，恢复时只有笔记里的 `review` 与 pending 完全一致才写回 state（format 5 读 seen-meta，format 4 读 frontmatter）。
-- `state.pendingCandidates` 是用户待确认候选（与崩溃恢复的 `pendingVideos` 不同）：按 `key` 索引，字段含 `key/activeKey/title/url/source/bvid/videoId/page/author/duration/subject/keywords/confidence/reason/metadataGate/createdAt/lastError`。上限 200，全部保留；自动检测遇到候选不再重复提交。`state.removed` 是已移出笔记的回收站 manifest，按原 `notePath` 索引（二期实现）。
+- `state.pendingCandidates` 是用户待确认候选（与崩溃恢复的 `pendingVideos` 不同）：按 `key` 索引，字段含 `key/activeKey/title/url/source/bvid/videoId/page/author/duration/subject/keywords/confidence/reason/metadataGate/createdAt/lastError`。上限 200，全部保留；自动检测遇到候选不再重复提交。`state.removed` 按原 `notePath` 记录条目和移出时间。恢复时先核对原笔记，再解除隐藏并重建派生页。
 - `listPendingCandidates({ limit=20, offset=0 })` 返回 `{ items, count, offset, limit, hasMore }`，按 `createdAt` 倒序。`confirmPending(key)` 返回 202 语义的 `{ ok:true, queued:true, key }`；已有笔记时返回 409 `note-exists` 并删除冲突候选，候选成功后删除。`ignorePending(key)` 写 `seen.ignored:true` 后删除候选；候选仍在但 `findExistingNoteForCandidate` 命中（写笔记后 state 落盘失败等）时返回 `{ ok:true, alreadyResolved:true, reason:'generated', notePath }`，绝不改写为 ignored。两者错误码：404 候选不存在；409 只读/忙/已有笔记；429 队列满（仅 confirm 入队时）。
 - `rebuildKnowledgePages()` 按 state 重建索引、概念页、主题页、手册与总览；vault 被熔断时返回 `{ ok:false, blocked:true }`。
 - `resummarizeNote({ notePath })` 读 `资料/字幕/<笔记名>.md` 存档后按 `refresh:true` 重跑该篇；存档明确属于另一篇笔记时拒绝重整理。存档模式传 `archiveOnly:true` + `prefetchedContent`，不重新抓平台内容、不下载音频、不转写，只缺元数据时从原笔记/状态补齐。新笔记写 `contentSource: 'archive'`，并从原笔记的 `transcriptOrigin`（没有该字段时回退 `contentSource`）取原始来源写入 `transcriptOrigin`；质量分按它计算，来源统计用存档字数。已经是 `archive` 且没有记录原始来源的旧笔记无法还原，只标为「更早的字幕存档」。
@@ -942,7 +956,7 @@ export async function rememberVideo({ config, title, subject, summary, keyPoints
 - `getReviews()` 返回 `collectReviews(getHistory())` 的到期队列与统计；`recordReview({ notePath, rating })` 先写 `pendingReviews` 落盘，再更新笔记里的 `review`（format 5 为 seen-meta，format 4 为 frontmatter）与 state。首次落盘失败返回 `{ ok:false, stateSaved:false, retryable:true }`，服务端按失败返回 400，且不碰笔记；笔记更新成功但最终 state 落盘失败时返回 `{ ok:false, partial:true, stateSaved:false, retryable:true }`，保留 pending 供下次启动恢复。
 - `setNoteType({ notePath, contentType })`：`contentType='auto'` 解锁并保留当前类型，其余必须是 8 类之一。先查同篇是否在队列中（`processQueue.busy`），再用 `updateNoteType` 只改笔记类型字段，更新 state 后保存并重建索引。笔记写入成功但 `save()` 失败时返回 `ok:true, stateSaved:false, warnings`，不回滚笔记；下次启动从 seen-meta 恢复。错误码：`missing-note-path` / `invalid-type` / `note-not-found` / `note-format-unsupported` / `busy` / `read-only`。`POST /api/note-type` 的 body 是 `{ notePath, contentType }`，成功返回 `snapshot + result`；400（参数）、404（笔记不存在）、409（旧格式/忙/只读）。
 - `saved` 事件 payload 带 `contentType` / `contentTypeDisplay` / `contentTypeLocked`，面板据此立即显示类型，不用等快照重绘。
-- `askLibrary({ question })` 检索笔记并调用 `answerQuestion`，返回 `{ ok, question, answer, citations, sources }`；笔记库没有命中时返回说明文字而不是报错。
+- `askLibrary({ question, notePaths, mode })` 返回 `{ ok, question, answer, citations, sources, offline? }`。未命中时返回说明，模型出错时保留本地材料。
 - `renameTag({ from, to })` 合并主题标签：逐篇 `updateNoteTags` 成功后才改该篇 state 的 `video.tags` 并立即落盘，最后更新 `tagVocabulary` 与 `rebuildKnowledgePages`；类型/概念/学科标签拒绝合并。中途失败返回 `{ ok:false, partial:true, changed, remaining, retryable:true, warnings }`，已改的笔记与 state 保持一致，未处理的保持原样；HTTP `/api/tags/merge` 与 `/api/reviews` 对 `ok || partial` 返回 200 并原样带出 `partial` / `warnings`。
 - 事件类型：`foreground / stable / detected / fetching / progress / content / classified / transcript / summarizing / summarized / saved / skipped / pending / pending-resolved / pending-failed / pending-full / refresh / error / status`。`stable` 的 payload 带 `queueSize`（含正在处理的那条）和 `automatic`；`detected/classified/progress` 带 `automatic`。自动识别时，服务端只在 `classified.decision === 'auto'` 后发「开始整理」；skip/pending 不发开始/排队通知。`skipped` 带可读 `reason`。
 

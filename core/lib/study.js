@@ -1,7 +1,7 @@
 import { noteLink } from './review.js'
 import { dateKey } from './review-schedule.js'
 import { today, feedback, eligible, related, deck, grade, recap } from './learning.js'
-import { readRegistered, managedText, noteKey, readCards, digest } from './note-versions.js'
+import { readRegistered, managedText, manualStart, noteKey, readCards, digest } from './note-versions.js'
 import { archiveFor, locate } from './retrieval.js'
 import { reflection, restoreContent, changeSubject, editing, tagLine, mergeSubjects } from './note-edits.js'
 import { extractManualSection, renderVideoNoteV5, autoBlock } from './render.js'
@@ -217,6 +217,11 @@ export function createStudy({
     }
     if (args.part !== 'cards' || !eligible(row)) throw new Error('请先补全正文')
     if (readCards(text, row).length) throw new Error('已有问答，已保留原题')
+    const boundary = manualStart(text)
+    if (boundary < 0) throw new Error('手写区标记异常，未修改笔记')
+    const generated = text.slice(0, boundary)
+    const section = generated.match(/^## (\d+) (附录|我的补充)\s*$/m)
+    if (!section || /^## \d+ 复习卡片/m.test(generated)) throw new Error('卡片区格式需要手动检查')
     const result = await summarize(ctx, config, {
       title: row.title,
       subject: row.subject,
@@ -227,20 +232,21 @@ export function createStudy({
     const sample = renderVideoNoteV5({ ...row, contentQuality: 'full', reviewCards: summary.reviewCards })
     const block = sample.match(/^## \d+ 复习卡片\n([\s\S]*?)(?=^## )/m)
     if (!block || !readCards(sample, row).length) throw new Error('没有有效的问答')
-    const section = /^## (\d+) (附录|我的补充)\s*$/m
-    const index = text.search(section)
-    if (index < 0 || /^## \d+ 复习卡片/m.test(text)) throw new Error('卡片区格式需要手动检查')
-    const number = text.match(section)[1]
     const tags = [...new Set([...parseNoteMarkdown(text).tags, 'flashcards'])]
+    const tail = generated
+      .slice(section.index)
+      .replace(
+        /^## (\d+) (?=附录\s*$|我的补充\s*$)/gm,
+        (_, n) => '## ' + String(Number(n) + 1).padStart(2, '0') + ' '
+      )
     const next = tagLine(
-      text.slice(0, index) +
+      generated.slice(0, section.index) +
         '## ' +
-        number +
+        section[1] +
         ' 复习卡片\n' +
         block[1] +
-        text
-          .slice(index)
-          .replace(/^## (\d+) /gm, (_, n) => '## ' + String(Number(n) + 1).padStart(2, '0') + ' '),
+        tail +
+        text.slice(boundary),
       tags
     )
     await edits.commit(row, text, next, { ...row, noteTags: tags }, '补问答')

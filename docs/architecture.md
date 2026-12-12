@@ -18,7 +18,7 @@
 ```
 [定时器 15s]
   → observeForeground()
-      → 暂停、只读或仅手动模式不定时采样。启用时菜单栏应用先过滤应用名，每秒用 AX 生成快照，服务读取 5 秒内的 foreground.json
+      → 暂停、只读或仅手动模式停止定时采样。启用时菜单栏应用先过滤应用名，每秒用 AX 生成快照，服务读取 5 秒内的 foreground.json
       → 快照不可用：Seen --ax-front 原生 AX 读前台窗口
       → 再失败：Seen --applescript / osascript 读取 active tab {title, url}
       → 再失败：System Events 按前台 PID 读窗口标题与 AXDocument URL
@@ -27,26 +27,24 @@
   → B 站番剧 ep：resolveBangumiEpisode(ep) 换成 bvid（成功缓存 10 分钟）
   → 去重（state.seen：bvid 优先，其次 <source>:<videoId>）
   → 稳定计数（stablePolls=2）
-  → 推入共享串行队列（process-queue.js，按 bvid/videoId/source/title/page 去重，最多 8 条；前面有任务时服务端补发「已加入队列」通知，抖音除外）
+  → 共享串行队列（process-queue.js，最多等待 8 条，自动识别按视频去重）
+      → 排队提醒仅用于前面有任务的手动扫描，抖音精选除外。自动任务等到分类通过才发开始提醒
   → processTitle()（自动识别、手动扫描、失败重试、重刷历史、字幕重整共用队列，一次只跑一条）
       → session.getBilibiliCookieHeader()（yt-dlp 将浏览器 Cookie 写入临时文件，读取后清理）
       → fetchContent() / fetchYoutubeContent()：
           → 先取元数据（标题/简介/标签/分区/categories）
           → 自动模式先跑 metadataNoteGate()：YouTube Music、B 站音乐/娱乐/鬼畜叶子分区无知识标记 → 返回 knowledgeGate=skip，不抓字幕；有标记 → review
           → 非 skip 才抓字幕/弹幕/评论
-      → transcript.fetchTranscript()：播放器字幕（校验 AI 字幕 URL 的 aid+cid）→ yt-dlp SRT → 下载音频 + 本地 Whisper 转写；review 时 allowWhisper=false
+      → B 站 fetchTranscript() 先取匹配 aid+cid 的字幕，再尝试 yt-dlp 和 Whisper。review 在分类前抓字幕并禁用 Whisper，普通分区在分类通过后抓字幕
       → classify()：LLM JSON → {isCourse, subject, title, keywords, confidence}；isCourse 可为 null
       → classifyNoteDecision()：auto / skip / pending；pending 写入 state.pendingCandidates 并结束，不写笔记
       → 非知识：markSeen，静默
       → proofreadTranscript() 对 AI 字幕、Whisper 和自动字幕按块校对，缓存到 stateDir/proofread。失败块保留原文，相同输入只重试失败块。原始字幕存档保留原文
       → summarize()：LLM JSON → {summary, question, answer, keyPoints, reviewCards, concepts, numbers, template, quotes, terms, resources, contentType, typeConfidence, typeReason, contentTypeSource, structureEvidence, tags, discussion, mnemonSummary}
-      → groundSummary()：概念/术语/资源/原话/关键数字必须能在标题、简介或校对后字幕中找到依据，否则丢弃并记录 dropped
+      → groundSummary() 用原始字幕核对原话与数值，结合标题、简介核对实体。无法核对的数字也可能影响摘要、知识点和复习卡片
       → renderVideoNoteV5()（旧 renderVideoNote 仅保留给 format 4）
-      → writeVideoNote()（原子写；冲突处理）
-      → updateSubjectManual()（只更新 AUTO 区）
-      → updateOverview()
-      → rememberVideo()（mnemon CLI，失败降级）
-      → state 保存
+      → 检查内容是否退化，重写前保存版本和写入意图，writeVideoNote() 比对原文后写入
+      → 提交状态，按批次重建索引、受影响的手册与总览。mnemon 按偏好启用
 ```
 
 ## 多平台来源
@@ -84,7 +82,7 @@
   └─ POST /api/check      前台权限、Obsidian、mnemon、B站、YouTube、LLM 诊断
 ```
 
-- 上面的列表是主要端点；搜索、复习、标签、安装、模型设置等完整路由见 `server/index.js`。
+- 学习接口、收录偏好、全文检索和逐题复习见[接口契约](contracts.md#个人学习接口)。完整路由见 `server/index.js`。
 - `server/index.js` 构造一个最小的 Cordis Context（`llm` / `tools` / `effect`），调用引擎的 `apply()`，拿回控制器 API（完整清单见 `docs/contracts.md`）。
 - `server/llm.js` 把本机 Magpie 网关（`http://127.0.0.1:3425/v1`）适配成流式接口，也支持任意 OpenAI-compatible 服务。
 - 多个 Seen 实例共用同一状态目录与 `instance.lock`：启动时先把 owner 写入唯一临时目录，再用 `renameSync` 原子替换/创建锁目录；清理陈旧锁前核对目录 inode/dev，只删除自己的 owner 文件再 `rmdir`，非空目录不删，避免误删其他进程刚创建的新锁；同 PID 重复启动按占用处理。后启动的实例为只读并在状态里说明原因（锁被占用/锁写入失败/旧锁无法清理/状态文件无法读取），停掉占用者后可接管；状态文件本身损坏时需先修复或从备份恢复。
@@ -101,7 +99,7 @@
 - `subjects`：学科 → { createdAt, updatedAt, videos[] }
 - `learning` 保存重温记录、偏好、逐题修订号与答题记录。`preferences` 保存收录方式、作者名单和静音阶段
 - `removed` 按路径隐藏笔记。`subjectAliases` 和 `subjectMerge` 记录别名和最近一次合并的原始成员。`kept` 记录保留旧稿的原因及差异。`pendingEdit` 保留未完成的笔记编辑
-- `pendingVideos` / `pendingReviews`：写笔记或复习进度前的恢复记录，启动和权限恢复后按身份对账
+- `pendingCandidates` 存待确认的视频。`pendingVideos` 和 `pendingReviews` 分别用于笔记写入和旧版整篇评分中断后的恢复
 - `failures`：失败计数与冷却
 - `stats`：processed / skipped / failed / lastMnemon
 - `lastForeground`：最近一次前台检测结果（供 status/check 展示）

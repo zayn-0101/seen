@@ -810,6 +810,29 @@ test('重整理时状态指向别的笔记同名存档，改用属于本篇的�
   }
 })
 
+test('只粘贴链接时，手动排队事件仍能区分抖音精选与 YouTube', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'seen-queue-source-'))
+  const ctx = fakeCtx(new Map())
+  ctx.llm.stream = async function* () {
+    yield { type: 'text-delta', text: '{"isCourse":false,"confidence":1}' }
+  }
+  const api = apply(ctx, {
+    vaultPath: join(root, 'vault'), stateDir: join(root, 'state'), exposeController: true,
+    autoStart: false, fetchContent: false, fetchTranscript: false,
+  })
+  await api.ready
+  const events = []
+  api.onEvent(({ type, data }) => { if (type === 'stable') events.push(data) })
+  await Promise.all([
+    api.scan({ url: 'https://youtu.be/ExampleId01' }),
+    api.scan({ url: 'https://www.douyin.com/jingxuan?modal_id=7345678901234567890' }),
+    api.scan({ url: 'https://youtu.be/ExampleId02' }),
+  ])
+  assert.deepEqual(events.map(e => [e.source, e.automatic, e.queueSize]), [
+    ['douyin', false, 2], ['youtube', false, 3],
+  ])
+})
+
 test('繁忙时接受失败重试，排队期间保留记录，停止轮询后仍会实际执行', { timeout: 4000 }, async t => {
   const root = mkdtempSync(join(tmpdir(), 'seen-queued-retry-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))

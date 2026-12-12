@@ -1,6 +1,6 @@
 # Seen Core · 视频知识引擎
 
-拾影（Seen）的应用核心：检测前台浏览器视频 → 学科分类 → 抓取字幕/弹幕/评论 → LLM 总结 → 渲染 Obsidian Markdown。
+拾影（Seen）从浏览器识别视频，按收录偏好筛选，获取字幕并生成 Obsidian 笔记。今天、轻复习、探索与回顾共用本地学习记录。
 
 纯 ESM、零 npm 依赖，可单独 import 和测试；外部可执行文件（yt-dlp、ffmpeg、whisper-cli）按需探测，yt-dlp 与 ffmpeg 缺失时会自动下载并校验，whisper-cli 与本地模型由面板引导安装。
 
@@ -15,18 +15,19 @@ const controller = apply(ctx, { autoStart: false, exposeController: true })
 await controller.ready // 等待笔记目录准备完成
 ```
 
-`apply` 返回控制器：
+传入 `exposeController: true` 后可以调用以下常用接口。完整清单见[控制器契约](../docs/contracts.md#libindexjs)。
 
 ```
 start() / stop() / setPollInterval(ms) / setNoteLayout(layout) / setEditorPass(enabled) / setModel({ provider, model }) / setMnemonEnabled(enabled)
 scan({ url, force }) / scanBatch(inputs) / refreshHistory({ limit, onProgress }) / retryFailure(key)
 rebuildKnowledgePages() / resummarizeNote({ notePath }) / reprobeVault()
-getReviews() / recordReview({ notePath, rating }) / askLibrary({ question }) / setNoteType({ notePath, contentType })
+study.read(action, args) / study.write(action, args) / study.menu() / study.prefs()
+getReviews() / recordReview({ notePath, rating }) / askLibrary({ question, notePaths, mode }) / setNoteType({ notePath, contentType })
 renameTag({ from, to }) / getStatus() / getSnapshot() / getHistory() / getConfig() / getEvents()
 onEvent(fn) / isReadOnly() / isStarted()
 ```
 
-事件类型：`foreground / stable / detected / fetching / progress / content / classified / transcript / summarizing / summarized / saved / skipped / pending / pending-resolved / pending-failed / pending-full / refresh / error / status`。
+`study.read('today')` 读取当天推荐，`study.read('cards')` 获取逐题队列。`getReviews()` 与 `recordReview()` 兼容旧版整篇评分。
 
 ## 主要模块（节选）
 
@@ -41,10 +42,12 @@ onEvent(fn) / isReadOnly() / isStarted()
 | `lib/grounding.js` | 概念/术语/资源/原话/数字的字幕接地检查 |
 | `lib/render.js` | Markdown 渲染（笔记、手册、总览） |
 | `lib/note-content.js` | 内容类型、类型模板字段、术语与质量分标准化 |
-| `lib/review-schedule.js` | 间隔复习调度与到期队列 |
+| `lib/study.js` `learning.js` | 今日重温、逐题排期、回顾、收录偏好和材料补全 |
+| `lib/note-versions.js` `note-edits.js` | 校验笔记归属、保护手写内容、版本回退与学科调整 |
+| `lib/review-schedule.js` | 本地日期与旧版整篇复习 |
 | `lib/note-check.js` | 笔记结构的离线解析与校验 |
 | `lib/topic-pages.js` `rebuild.js` | 概念页/主题页与知识库全量重建 |
-| `lib/ask.js` | 问笔记库的检索、回答与引用 |
+| `lib/retrieval.js` `ask.js` | 从登记的视频和字幕、概念与主题自动区选段，生成问答、对照与深入回顾，核对引用 |
 | `lib/transcript-note.js` | 字幕存档读写 |
 | `lib/obsidian.js` | vault 写入与 AUTO 区块更新 |
 | `lib/vault-path.js` `vault-access.js` | vault 路径边界校验、权限守卫与串行队列 |
@@ -53,7 +56,7 @@ onEvent(fn) / isReadOnly() / isStarted()
 | `lib/whisper.js` | 音频工具与本地转写：ffmpeg 缺失自动下载、Whisper 模型由面板按推荐安装，调 whisper.cpp 转写 |
 | `lib/download.js` | 下载候选地址：官方优先，GitHub release 追加镜像兜底 |
 | `lib/foreground*.js` | 前台窗口检测（优先读菜单栏应用的 AX 快照；空白页时扫描同浏览器其他窗口；多 Chrome 实例按 PID 回退 System Events） |
-| `lib/state.js` | 状态持久化与去重记录 |
+| `lib/state.js` `instance-lock.js` | 状态快照、去重和服务与维护脚本共享的写锁 |
 | `lib/mnemon.js` | 可选的本地记忆库写入 |
 | `lib/index-note.js` `review.js` `notify.js` | 视频/概念/标签索引、每周回顾、系统通知 |
 | `lib/classify-type.js` | 结构证据、固定决策表、模板 traits 与补充 H2（纯函数） |

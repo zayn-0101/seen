@@ -1,4 +1,4 @@
-import { readRegistered, digest, noteKey } from './note-versions.js'
+import { readRegistered, digest, manualStart, noteKey } from './note-versions.js'
 import { writeVaultText, readVaultText } from './obsidian.js'
 import { parseNoteMarkdown } from './note-check.js'
 import { manualNoteLinkTarget } from './paths.js'
@@ -17,12 +17,7 @@ function patchMeta(text, patch) {
 export function reflection(text, value) {
   const clean = String(value || '').trim()
   if (!clean || clean.length > 2000 || /<!--|-->/u.test(clean)) throw new Error('请填写 1～2000 字的纯文字')
-  if (
-    !MANUAL.test(text) ||
-    text.split('<!-- MANUAL:START -->').length !== 2 ||
-    text.split('<!-- MANUAL:END -->').length !== 2
-  )
-    throw new Error('未找到唯一手写区，请在 Obsidian 核对')
+  if (manualStart(text) < 0) throw new Error('未找到唯一手写区，请在 Obsidian 核对')
   return text.replace(
     MANUAL,
     (_, body) =>
@@ -38,14 +33,7 @@ export function reflection(text, value) {
 
 export function restoreContent(text, item, row) {
   const current = text.match(MANUAL)
-  if (
-    !current ||
-    !MANUAL.test(item.text) ||
-    [text, item.text].some(
-      (t) => t.split('<!-- MANUAL:START -->').length !== 2 || t.split('<!-- MANUAL:END -->').length !== 2
-    )
-  )
-    throw new Error('手写区不完整，无法安全恢复')
+  if (manualStart(text) < 0 || manualStart(item.text) < 0) throw new Error('手写区不完整，无法安全恢复')
   const next = item.text.replace(MANUAL, () => current[0])
   return patchMeta(next, { review: row.review })
 }

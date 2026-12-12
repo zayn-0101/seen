@@ -34,15 +34,18 @@ export function readCards(markdown, row) {
   return [...cards.values()]
 }
 
+// 写入前要求手写区唯一且闭合。只允许在起始标记之前调整生成的章节。
+export function manualStart(text) {
+  const begin = '<!-- MANUAL:START -->'
+  const end = '<!-- MANUAL:END -->'
+  const at = text.indexOf(begin)
+  const until = text.indexOf(end)
+  return at >= 0 && until > at && at === text.lastIndexOf(begin) && until === text.lastIndexOf(end) ? at : -1
+}
+
 export function contentLoss(original, next, row) {
   const prev = parseNoteMarkdown(original)
-  if (
-    prev.isV5 &&
-    (original.split('<!-- MANUAL:START -->').length !== 2 ||
-      original.split('<!-- MANUAL:END -->').length !== 2 ||
-      !/<!-- MANUAL:START -->[\s\S]*?<!-- MANUAL:END -->/.test(original))
-  )
-    return '手写区标记异常'
+  if (prev.isV5 && manualStart(original) < 0) return '手写区标记异常'
   if (prev.contentQuality === 'full' && parseNoteMarkdown(next).contentQuality !== 'full')
     return '本次缺少字幕'
   if (readCards(original, row).length > readCards(next, row).length) return '复习卡片减少'

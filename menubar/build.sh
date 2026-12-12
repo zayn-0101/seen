@@ -19,6 +19,7 @@ DIST_DIR="${SEEN_DIST_DIR:-dist}"
 APP="$DIST_DIR/Seen.app"
 NODE_VERSION="24.15.0"
 RUNTIME_CACHE="$BUILD_DIR/node-runtime/v$NODE_VERSION"
+VERSION="$(cd "$REPO" && node -p "require('./package.json').version")"
 
 BUNDLE=0
 INSTALL=0
@@ -37,10 +38,14 @@ mkdir -p "$BUILD_DIR" "$DIST_DIR"
 
 bash scripts/make-icons.sh
 
+# 两个架构的 Node 24.15.0 都将最低系统标为 13.5。开发版保留原有目标。
+MACOS_TARGET="$(plutil -extract LSMinimumSystemVersion raw Resources/Info.plist)"
+if [ "$BUNDLE" = "1" ]; then MACOS_TARGET=13.5; fi
+
 compile_arch() {
   local target_arch="$1"
   local out="$2"
-  swiftc -target "${target_arch}-apple-macosx13.0" -Onone Sources/*.swift -o "$out" -framework AppKit -framework SwiftUI -framework ServiceManagement -framework UserNotifications
+  swiftc -target "${target_arch}-apple-macosx${MACOS_TARGET}" -Onone Sources/*.swift -o "$out" -framework AppKit -framework SwiftUI -framework ServiceManagement -framework UserNotifications
 }
 
 if [ "$BUNDLE" = "1" ] && [ "$ARCH_MODE" = "universal" ]; then
@@ -66,11 +71,12 @@ fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BUILD_DIR/Seen" "$APP/Contents/MacOS/Seen"
 
-VERSION="$(cd "$REPO" && node -p "require('./package.json').version" 2>/dev/null || echo "0.0.0")"
 PLIST="$APP/Contents/Info.plist"
 cp Resources/Info.plist "$PLIST"
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$PLIST"
+plutil -replace CFBundleVersion -string "${VERSION%%[-+]*}" "$PLIST"
 if [ "$BUNDLE" = "1" ]; then
+  plutil -replace LSMinimumSystemVersion -string "$MACOS_TARGET" "$PLIST"
   plutil -remove SeenRepoPath "$PLIST"
 else
   plutil -replace SeenRepoPath -string "$REPO" "$PLIST"

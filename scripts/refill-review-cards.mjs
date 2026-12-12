@@ -19,7 +19,7 @@ import { readVaultText, resolveVaultPath, writeVaultText } from '../core/lib/obs
 import { withInstanceLock } from '../core/lib/instance-lock.js'
 import { loadState } from '../core/lib/state.js'
 import { parseNoteMarkdown } from '../core/lib/note-check.js'
-import { digest, managedText, matchesNote, readCards } from '../core/lib/note-versions.js'
+import { digest, managedText, manualStart, matchesNote, readCards } from '../core/lib/note-versions.js'
 import { normalizeReviewCards } from '../core/lib/note-content.js'
 import { spaceCjk } from '../core/lib/text.js'
 import { callLlm, parseJson } from '../core/lib/analyze.js'
@@ -127,7 +127,7 @@ function renderBlock(cards) {
   return lines
 }
 
-function replaceReviewBlock(text, block, cards) {
+function replaceReviewBlock(block, cards) {
   const lines = block.lines.slice(0, block.start).concat(renderBlock(cards))
   if (block.end < block.lines.length) lines.push('')
   lines.push(...block.lines.slice(block.end))
@@ -192,10 +192,6 @@ async function generateCards(client, config, title, context) {
   throw new Error('模型没有返回可用的问答')
 }
 
-function countQuestions(text) {
-  return (text.match(/^> \?$/gm) || []).length
-}
-
 function stamp() {
   const date = new Date()
   const pad = (value) => String(value).padStart(2, '0')
@@ -238,7 +234,9 @@ async function main() {
       continue
     }
     if (!matchesNote(text, note.video, {strict:true})) throw new Error('笔记身份不一致：'+note.relPath)
-    const block = findReviewBlock(text)
+    const boundary = manualStart(text)
+    if (boundary < 0) throw new Error('手写区标记异常，未修改笔记：' + note.relPath)
+    const block = findReviewBlock(text.slice(0, boundary))
     if (!block) {
       log('[' + (index + 1) + '/' + notes.length + '] 跳过（没有复习卡片 callout）：' + note.relPath)
       continue
@@ -256,8 +254,10 @@ async function main() {
     } else {
       log('[' + (index + 1) + '/' + notes.length + '] 用缓存：' + title)
     }
-    const next = replaceReviewBlock(text, block, cards)
-    if (readCards(next,note.video).length < readCards(text,note.video).length)
+    const next = replaceReviewBlock(block, cards) + text.slice(boundary)
+    const count = readCards(next, note.video).length
+    if (count !== cards.length) throw new Error('问答格式异常或重复，已保留原稿：' + note.relPath)
+    if (count < readCards(text, note.video).length)
       throw new Error('新卡片数量减少，已保留原稿：'+note.relPath)
     prepared.push({ ...note, title, original: text, cards, next })
     cards.forEach((card, cardIndex) => {
@@ -290,7 +290,7 @@ async function main() {
     if (!written.ok) throw new Error('写入失败：' + item.relPath + '：' + written.error)
     const verify = await readVaultText({ vaultPath, relPath: item.relPath })
     if (!verify.ok) throw new Error('写入后读回失败：' + item.relPath + '：' + verify.error)
-    const count = countQuestions(verify.text)
+    const count = readCards(verify.text, item.video).length
     if (count !== item.cards.length) throw new Error('写入后卡片数量不对：' + item.relPath + '，期望 ' + item.cards.length + '，实际 ' + count)
     log('[' + (index + 1) + '/' + prepared.length + '] 已写：' + item.relPath + '（' + count + ' 张）')
   }
