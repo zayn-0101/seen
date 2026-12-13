@@ -1,5 +1,6 @@
 /* global EventSource */
 import { renderMarkdown } from './markdown.js'
+import { setupStorage } from './storage.js'
 
 const $ = (id) => document.getElementById(id)
 const state = {
@@ -153,6 +154,9 @@ async function api(path, options = {}) {
 }
 
 function readOnlyDetail(status = {}) {
+  if (status.readOnlyReason?.startsWith('storage-')) {
+    return { label: '只读 · 请核对笔记库', title: status.readOnlyMessage || '请打开设置中的「数据与恢复」' }
+  }
   if (status.readOnlyReason === 'state-unreadable') {
     return { label: '只读（状态文件无法读取）', title: '请检查 state.json 的权限或从备份恢复，然后重启拾影' }
   }
@@ -1887,7 +1891,10 @@ function currentForm() {
   }
 }
 
-async function openSettings() {
+const showSettingsSection = setupStorage({ $, api, el, closeSettingsDialog })
+
+async function openSettings(event) {
+  const modelButton = event?.currentTarget === $('llmPill')
   try {
     const data = await api('/api/llm')
     settingsState.providers = data.providers || []
@@ -1917,6 +1924,10 @@ async function openSettings() {
     $('mnemonHint').textContent = data.mnemonDisabled ? '已由环境变量停用'
       : data.mnemonAvailable ? '开启后将新摘要写入本机 mnemon' : '未检测到 mnemon CLI'
 
+    const reason = state.snapshot?.status?.readOnlyReason
+    const storage = !modelButton &&
+      (reason?.startsWith('storage-') || reason === 'state-unreadable')
+    showSettingsSection(Boolean(storage))
     $('settingsDialog').showModal()
   } catch (error) {
     showToast('读取设置失败：' + error.message)
@@ -1998,6 +2009,7 @@ $('navSettings').addEventListener('click', openSettings)
 $('navUpdate').addEventListener('click', checkForUpdates)
 $('closeSettings').addEventListener('click', closeSettingsDialog)
 $('settingsDialog').addEventListener('close', () => {
+  $('apiKeyInput').value = ''
   if (location.hash === '#settings') {
     history.replaceState(null, '', location.pathname + location.search)
   }

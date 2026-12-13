@@ -139,13 +139,32 @@ export function atomicWrite(file, content, { mode = 0o666 } = {}) {
   }
 }
 
+// 离线回退演练和真实状态文件共用解析与校验，不需要把候选状态写入磁盘。
+export function parseState(text, { strict = false } = {}) {
+  const parsed = JSON.parse(text)
+  if (strict) {
+    const tables = ['subjects', 'learning', 'removed', 'pendingVideos', 'pendingReviews', 'subjectAliases']
+    if (!isPlainObject(parsed) || ('version' in parsed && ![1, 2].includes(parsed.version)) ||
+        tables.some(key => key in parsed && !isPlainObject(parsed[key]))) throw new Error('状态结构无效')
+    for (const group of Object.values(parsed.subjects || {})) {
+      if (!isPlainObject(group) || ('videos' in group &&
+        (!Array.isArray(group.videos) || group.videos.some(row => !isPlainObject(row)))))
+        throw new Error('笔记登记无效')
+    }
+    const learning = parsed.learning || {}
+    for (const key of ['notes', 'cards']) {
+      if (key in learning && (!isPlainObject(learning[key]) ||
+        Object.values(learning[key]).some(item => !isPlainObject(item)))) throw new Error('学习记录无效')
+    }
+    if ('sessions' in learning && (!Array.isArray(learning.sessions) ||
+      learning.sessions.some(item => !isPlainObject(item)))) throw new Error('答题记录无效')
+  }
+  return mergeState(parsed)
+}
+
 function readStateDocument(file, strict) {
   const text = readFileSync(file, 'utf8')
-  const parsed = JSON.parse(text)
-  if (strict && (!isPlainObject(parsed) || ('subjects' in parsed && !isPlainObject(parsed.subjects)))) {
-    throw new Error('状态结构无效')
-  }
-  return { text, state: mergeState(parsed) }
+  return { text, state: parseState(text, { strict }) }
 }
 
 /** 首次运行使用默认状态。strict 让写入方区分已有文件损坏与首次运行。 */

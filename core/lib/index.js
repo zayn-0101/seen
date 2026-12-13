@@ -39,6 +39,7 @@ import { cleanDisplayTitle, pickOriginalTitle } from './text.js'
 import { findRelatedVideos } from './concept.js'
 import { buildTagVocabulary, mergeNoteTags, mergeTags, mergeTagInVideos, rememberTags } from './tags.js'
 import { buildHistoryFromState, findDuplicateVideos, rebuildKnowledgePages as rebuildPages, writeKnowledgeIndexes } from './rebuild.js'
+import { checkStorage, storageReasons } from './storage-guard.js'
 import { ask } from './retrieval.js'
 import { searchVault, listMarkdownFiles, listMarkdownFilesDetailed } from './vault-search.js'
 import { contentTypeDisplayLabel, isContentType, normalizeContentType, scoreNoteQuality } from './note-content.js'
@@ -154,24 +155,29 @@ export function apply(ctx, rawConfig = {}) {
     'lock-write-failed': '实例锁写入失败',
     'lock-stale-unlink-failed': '旧实例锁无法清理',
   }
-  const readOnlyLabel = reasonLabels[readOnlyReason] || '另一个实例持有锁'
-  const readOnlyMessage = readOnly ? readOnlyLabel + '，当前为只读模式' : ''
-  // 先留下升级前的有效状态，再做任何归一化写盘。
-  if (!readOnly) {
+  const fixedReason = readOnlyReason
+  let readOnlyLabel, readOnlyMessage
+  function setProtection(reason) {
+    readOnlyReason = reason
+    readOnly = Boolean(reason)
+    readOnlyLabel = storageReasons[reason] || reasonLabels[reason] || '另一个实例持有锁'
+    readOnlyMessage = readOnly ? readOnlyLabel + '，当前为只读模式' : ''
+  }
+  setProtection(fixedReason || 'storage-checking')
+
+  function prepareLocalState() {
+    // 通过保护检查后先留下有效状态，再做归一化。
+    if (readOnly) return
     try { seedStateBackup(statePath) } catch (error) {
       logger.log('state.backup.error ' + (error.code || error.message))
     }
-  }
-  const normalizedAuxPaths = normalizeStateAuxPaths(state, { vaultPath, noteRoot: config.noteRoot })
-  if (normalizedAuxPaths > 0) {
-    logger.log('state.aux-path.normalized count=' + normalizedAuxPaths)
-    if (!readOnly) {
-      try {
-        persistState()
-        logger.log('state.aux-path.saved count=' + normalizedAuxPaths)
-      } catch (error) {
-        logger.log('state.aux-path.save.error msg=' + (error?.message || error))
-      }
+    const normalizedAuxPaths = normalizeStateAuxPaths(state, { vaultPath, noteRoot: config.noteRoot })
+    if (!normalizedAuxPaths) return
+    try {
+      persistState()
+      logger.log('state.aux-path.saved count=' + normalizedAuxPaths)
+    } catch (error) {
+      logger.log('state.aux-path.save.error msg=' + (error?.message || error))
     }
   }
 
@@ -188,16 +194,49 @@ export function apply(ctx, rawConfig = {}) {
   // 只在取得实例锁之后准备笔记目录，并让调用方能够等待初始化结束。
   // 首次启动 TCC 授权超时、之后 reprobe 成功的路径也必须补跑恢复，且与 ready 共用同一个任务。
   let recoveryPromise = null
-  function schedulePendingRecovery({ ensureDirs = true } = {}) {
-    if (readOnly || vaultGuard.isBlocked()) return Promise.resolve()
+  // 补记先留在内存。库中仍有未登记原文时，权限重试也不能先提交局部结果。
+  let stagedRecovery = null
+  let disposed = false
+  function schedulePendingRecovery() {
+    if (fixedReason || disposed) return Promise.resolve()
     if (recoveryPromise) return recoveryPromise
+    setProtection('storage-checking')
     recoveryPromise = (async () => {
-      if (ensureDirs) await ensureVaultDirs({ vaultPath, noteRoot: config.noteRoot, stateDir: config.stateDir })
-      await reconcilePendingState()
+      const configForCheck = { vaultPath, noteRoot: config.noteRoot }
+      const reason = vaultGuard.isBlocked() ? 'storage-unavailable' : await checkStorage(configForCheck, state)
+      if (disposed) return
+      if (reason) {
+        if (started) stop()
+        setProtection(reason)
+        return
+      }
+      const hadPending = Object.keys(state.pendingVideos).length > 0
+      const changes = await reconcilePendingState()
+      if (changes) stagedRecovery = { rebuild: changes.rebuild || Boolean(stagedRecovery?.rebuild) }
+      if (hadPending) {
+        const remaining = await checkStorage(configForCheck, { ...state, pendingVideos: {} })
+        if (remaining) {
+          if (started) stop()
+          setProtection(remaining)
+          return
+        }
+      }
+      if (disposed) return
+      await ensureVaultDirs({ ...configForCheck, stateDir: config.stateDir })
+      if (disposed) return
+      setProtection('')
+      prepareLocalState()
+      const recovered = stagedRecovery
+      if (recovered) {
+        persistState()
+        stagedRecovery = null
+      }
       await study.recover()
+      if (recovered?.rebuild && !disposed) await rebuildKnowledgePages()
     })().catch((error) => {
-      if (error && error.vaultBlocked) return
-      console.error('[seen-core] 准备笔记目录失败：', error)
+      setProtection('storage-unavailable')
+      if (started) stop()
+      if (!error?.vaultBlocked) logger.log('storage.check.failed ' + (error.code || 'unknown'))
     }).finally(() => { recoveryPromise = null })
     return recoveryPromise
   }
@@ -520,18 +559,7 @@ export function apply(ctx, rawConfig = {}) {
     }
     rebuildPendingFullKeys()
 
-    if (changed && !readOnly) {
-      if (!save()) {
-        logger.log('state.pending.reconcile.save.error')
-      } else if (restored) {
-        // 恢复出来的笔记要立刻回到索引、手册和概念页，否则这篇会长期缺席。
-        try {
-          await rebuildKnowledgePages()
-        } catch (error) {
-          logger.log('state.pending.reconcile.rebuild.error msg=' + (error?.message || error))
-        }
-      }
-    }
+    return changed ? { rebuild: restored } : null
   }
 
   function identifyInput(input) {
@@ -1713,6 +1741,7 @@ export function apply(ctx, rawConfig = {}) {
       pollIntervalMs: config.pollIntervalMs,
       readOnly,
       readOnlyReason,
+      readOnlyMessage,
       outputDir,
       vaultPath,
       vault: vaultGuard.status(),
@@ -2562,20 +2591,21 @@ export function apply(ctx, rawConfig = {}) {
 
   // ---- 轮询定时器 ----
   ctx.effect(() => {
-    if (readOnly) {
-      logger.log('readonly reason=' + readOnlyReason)
-      emit('status', { polling: false, pollIntervalMs: config.pollIntervalMs, readOnly: true, readOnlyReason })
-    } else if (config.autoStart) {
-      start()
-    }
+    ready.then(() => {
+      if (disposed) return
+      if (readOnly) {
+        logger.log('readonly reason=' + readOnlyReason)
+        emit('status', { polling: false, pollIntervalMs: config.pollIntervalMs, readOnly, readOnlyReason })
+      } else if (config.autoStart) start()
+    })
     return () => {
+      disposed = true
       stop()
       if (lock.ok) releaseInstanceLock(lockPath)
     }
   }, 'seen-core: poll timer')
 
   logger.log('apply pollIntervalMs=' + config.pollIntervalMs + ' autoStart=' + config.autoStart + ' vault=' + vaultPath + ' noteRoot=' + config.noteRoot + ' mnemon=' + config.enableMnemon + (readOnly ? ' readonly' : ''))
-  if (!readOnly && config.autoStart) console.log('[seen-core] 已启动：每 ' + config.pollIntervalMs + 'ms 轮询前台窗口，输出 ' + outputDir)
 
   /** 当前 vault 访问状态。 */
   function getVaultStatus() {
@@ -2603,19 +2633,17 @@ export function apply(ctx, rawConfig = {}) {
     }
     const result = await probeVaultAccess(vaultPath)
     vaultGuard.apply(result)
-    if (result.ok && !readOnly) {
-      try {
-        await ensureVaultDirs({ vaultPath, noteRoot: config.noteRoot, stateDir: config.stateDir })
-        await schedulePendingRecovery({ ensureDirs: false })
-        await updateChangedPages()
-      } catch (error) {
-        if (!(error && error.vaultBlocked)) console.error('[seen-core] 重试准备笔记目录失败：', error)
-      }
+    if (result.ok) {
+      await schedulePendingRecovery()
+      if (!readOnly) await updateChangedPages()
+    } else if (!fixedReason) {
+      if (started) stop()
+      setProtection('storage-unavailable')
     }
     return vaultGuard.status()
   }
 
-  const study=createStudy({state,config,ctx,vaultPath,versions,persistState,getHistory,readOnly,blocked:()=>vaultGuard.isBlocked(),
+  const study=createStudy({state,config,ctx,vaultPath,versions,persistState,getHistory,readOnly:()=>readOnly,blocked:()=>vaultGuard.isBlocked(),
     rebuild:rebuildKnowledgePages,
     submit:localEdit=>processQueue.submit({localEdit}),
     repair:(row,part)=>part==='summary'?resummarizeNote(row):processQueue.submit({...row,repairPart:part,refresh:true,force:true,previousNotePath:row.notePath})})

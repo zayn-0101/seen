@@ -24,6 +24,10 @@ function baseNameOf(relPath) {
   return name.replace(HASH_SUFFIX, '')
 }
 
+export function transcriptNameMatches(path, owner) {
+  return baseNameOf(owner) === baseNameOf(path)
+}
+
 function cleanNotePath(value) {
   return toPosix(value).replace(/^\.\/+/, '').replace(/\/+/g, '/')
 }
@@ -153,7 +157,7 @@ export async function auditTranscripts({ vaultPath, noteRoot, state } = {}) {
       issues.push(makeIssue('warn', 'archive-owner-missing', row.relPath, '', '字幕存档没有所属笔记信息（旧存档）：' + row.relPath))
     } else if (!notes.has(row.owner)) {
       issues.push(makeIssue('warn', 'archive-owner-unknown', row.relPath, row.owner, '字幕存档指向的笔记不在状态里：' + row.owner))
-    } else if (baseNameOf(row.owner) !== row.base) {
+    } else if (!transcriptNameMatches(row.relPath, row.owner)) {
       issues.push(makeIssue('error', 'archive-owner-mismatch', row.relPath, row.owner, '字幕存档名与所属笔记不一致：' + row.relPath + ' → ' + row.owner))
     }
     const key = row.owner ? 'owner:' + row.owner : 'base:' + row.base

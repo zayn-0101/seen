@@ -30,7 +30,7 @@
  *   node scripts/migrate-vault.mjs --state-only  # 只修正 state.json 里的路径
  *   node scripts/migrate-vault.mjs --state-only --apply
  */
-import { withInstanceLock } from '../core/lib/instance-lock.js'
+import { withStorageLock } from '../core/lib/storage-guard.js'
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { resolveConfig } from '../core/lib/config.js'
@@ -395,7 +395,7 @@ function main(config) {
 
 const config = readConfig()
 try {
-  await (apply ? withInstanceLock(config.stateDir, () => main(config)) : main(config))
+  await (apply ? withStorageLock(config, () => main(config)) : main(config))
 } catch (error) {
   console.error(error.message)
   process.exitCode = 1

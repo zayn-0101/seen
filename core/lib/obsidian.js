@@ -530,12 +530,12 @@ export async function readTranscriptNote({ vaultPath, noteRoot, noteName, owner 
 }
 
 /** 读取一篇 vault 内的 Markdown（relPath 相对 vault 根）。 */
-export function readVaultText({ vaultPath, relPath } = {}) {
+export function readVaultText({ vaultPath, relPath, strictUtf8 = false } = {}) {
   const rel = toPosix(String(relPath ?? '')).replace(/^\/+/, '')
   if (!rel) return Promise.resolve({ ok: false, error: '缺少文件路径' })
   return runVaultTask(async () => {
     try {
-      return { ok: true, relPath: rel, text: await safeReadFile({ vaultPath, relPath: rel }) }
+      return { ok: true, relPath: rel, text: await safeReadFile({ vaultPath, relPath: rel, strictUtf8 }) }
     } catch (error) {
       const code = String(error?.code || '')
       // vault 根不存在不是「这篇笔记不存在」：要保留恢复意图，等笔记库重新可访问再试。

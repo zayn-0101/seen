@@ -8,7 +8,7 @@
  *
  * 不重新转写、不重新调用模型；内容来自 state.json 里已有的视频记录。
  */
-import { withInstanceLock } from '../core/lib/instance-lock.js'
+import { withStorageLock } from '../core/lib/storage-guard.js'
 import { DEFAULTS, resolveConfig } from '../core/lib/config.js'
 import { resolveVaultPath, ensureVaultDirs } from '../core/lib/obsidian.js'
 import { buildHistoryFromState, rebuildKnowledgePages } from '../core/lib/rebuild.js'
@@ -64,7 +64,7 @@ async function maintainVault() {
 }
 
 try {
-  await (dryRun ? maintainVault() : withInstanceLock(config.stateDir, maintainVault))
+  await (dryRun ? maintainVault() : withStorageLock(config, maintainVault))
 } catch (error) {
   console.error(error.message)
   process.exitCode = 1

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { parseNoteMarkdown } from './note-check.js'
 import { readVaultText } from './obsidian.js'
 import { videoIdentity } from './source.js'
+import { explicitPage } from './bilibili.js'
 
 export const digest = (text) => createHash('sha256').update(text).digest('hex')
 export const noteKey = (row) => digest(JSON.stringify([videoIdentity(row), row.notePath]))
@@ -66,10 +67,12 @@ export function contentLoss(original, next, row) {
 export function matchesNote(text, row, { strict = false } = {}) {
   const parsed = parseNoteMarkdown(text)
   if (strict && !['video', 'video-note'].includes(parsed.type)) return false
+  const page = explicitPage(parsed.url)
+  if (page && parsed.meta.page && page !== Number(parsed.meta.page) && row.bvid) return false
   const id = videoIdentity({
     ...parsed.meta,
     source: parsed.source || row.source,
-    page: parsed.meta?.page || row.page,
+    page: parsed.meta?.page || page || row.page,
     url: parsed.url,
   })
   const expected = videoIdentity(row)

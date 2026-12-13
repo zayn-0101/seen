@@ -16,7 +16,7 @@ import { basename, dirname, join } from 'node:path'
 import { resolveConfig } from '../core/lib/config.js'
 import { loadState, saveState } from '../core/lib/state.js'
 import { resolveVaultPath, safeFilename, toPosix } from '../core/lib/obsidian.js'
-import { withInstanceLock } from '../core/lib/instance-lock.js'
+import { withStorageLock } from '../core/lib/storage-guard.js'
 import { checkNoteShape, parseNoteMarkdown } from '../core/lib/note-check.js'
 import { cleanDisplayTitle, spaceCjkMarkdown } from '../core/lib/text.js'
 import { conceptKey } from '../core/lib/concept.js'
@@ -621,7 +621,7 @@ async function main() {
   }
 }
 
-const run = apply ? withInstanceLock(stateDir, main) : main()
+const run = apply ? withStorageLock(config, main) : main()
 run.catch((error) => {
   console.error(error?.stack || error?.message || String(error))
   process.exit(1)

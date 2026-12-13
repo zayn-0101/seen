@@ -313,7 +313,7 @@ export function createStudy({
   }
 
   async function write(action, args = {}) {
-    if (readOnly || blocked()) throw new Error('当前不可写，请检查权限和实例锁')
+    if ((typeof readOnly === 'function' ? readOnly() : readOnly) || blocked()) throw new Error('当前不可写，请检查权限和实例锁')
     if (action === 'feedback' || action === 'grade') {
       const card =
         action === 'grade' ? (await pool([find(args.notePath)])).find((c) => c.cardId === args.cardId) : null

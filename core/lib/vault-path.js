@@ -165,8 +165,10 @@ export async function ensureVaultRoot(vaultPath) {
 }
 
 /** 安全读取 vault 内的文本文件。 */
-export async function safeReadFile({ vaultPath, relPath } = {}) {
+export async function safeReadFile({ vaultPath, relPath, strictUtf8 = false } = {}) {
   const file = await resolveVaultPath({ vaultPath, relPath, forWrite: false })
+  // 档案需要逐字节核对。保留 BOM，拒绝有损解码，原文已有的 U+FFFD 合法。
+  if (strictUtf8) return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await readFile(file))
   return readFile(file, 'utf8')
 }
 

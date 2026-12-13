@@ -10,7 +10,7 @@
  *
  * 只读笔记正文前 3000 字做判断，不重跑转写和总结。
  */
-import { withInstanceLock } from '../core/lib/instance-lock.js'
+import { withStorageLock } from '../core/lib/storage-guard.js'
 import { randomUUID } from 'node:crypto'
 import { join, relative } from 'node:path'
 
@@ -250,7 +250,7 @@ async function retagNotes() {
 }
 
 try {
-  await (apply ? withInstanceLock(config.stateDir, retagNotes) : retagNotes())
+  await (apply ? withStorageLock(config, retagNotes) : retagNotes())
 } catch (error) {
   console.error(error.message)
   process.exitCode = 1

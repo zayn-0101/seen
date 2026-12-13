@@ -1,0 +1,432 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdtemp, mkdir, readFile, readdir, symlink, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { fileURLToPath } from 'node:url'
+import { apply } from '../lib/index.js'
+import { searchVault } from '../lib/vault-search.js'
+import { renderVideoNote, renderVideoNoteV5 } from '../lib/render.js'
+import { renderTranscriptNote } from '../lib/transcript-note.js'
+import { feedback, grade } from '../lib/learning.js'
+import { noteKey, readCards } from '../lib/note-versions.js'
+import { buildBaseline, restoreBaseline } from '../lib/learning-archive.js'
+import { previewStorage } from '../lib/storage-preview.js'
+
+const noteRoot = '我的笔记'
+const notePath = noteRoot + '/笔记/地理/经度.md'
+async function fixture(t) {
+  const root = await mkdtemp(join(tmpdir(), 'seen-verify-'))
+  const vaultPath = join(root, 'vault')
+  const stateDir = join(root, 'state')
+  await mkdir(join(vaultPath, noteRoot, '笔记/地理'), { recursive: true })
+  await mkdir(stateDir)
+  const options = { vaultPath, noteRoot, stateDir, exposeController: true, autoStart: false, enableMnemon: false }
+  const boot = async (opts = {}) => {
+    const api = apply({
+      effect(fn) { const dispose = fn(); if (dispose) t.after(dispose) },
+      tools: { register: () => () => {} },
+      llm: { listProviders: () => [] },
+    }, { ...options, ...opts })
+    await api.ready
+    return api
+  }
+  return { ...options, root, boot }
+}
+
+test('新机没有登记时先保护已有库，自动轮询、重建和学习写入均不能启动', async t => {
+  const f = await fixture(t)
+  await writeFile(join(f.vaultPath, notePath), '我的旧笔记')
+  const index = join(f.vaultPath, noteRoot, '视频索引.md')
+  await writeFile(index, '原来的索引')
+  const api = await f.boot({ autoStart: true })
+  assert.equal((await api.getStatus()).readOnlyReason, 'storage-unregistered')
+  assert.equal(api.isStarted(), false)
+  assert.equal((await api.rebuildKnowledgePages()).ok, false)
+  await assert.rejects(api.study.write('preferences', { mode: 'manual' }), /不可写/)
+  assert.equal(await readFile(index, 'utf8'), '原来的索引')
+  assert.equal((await readdir(f.stateDir)).includes('state.json'), false)
+})
+
+test('学习档案残缺时拒绝旧版写入，常规全文搜索不索引档案', async t => {
+  const f = await fixture(t)
+  const dir = join(f.vaultPath, noteRoot, '资料/学习记录/初始记录')
+  await mkdir(dir, { recursive: true })
+  await writeFile(join(dir, '001.md'), '私有评分标记')
+  await writeFile(join(f.vaultPath, notePath), '普通笔记')
+  await writeFile(join(f.stateDir, 'state.json'), JSON.stringify({ subjects: { 地理: { videos: [{ notePath }] } } }))
+  const api = await f.boot()
+  assert.equal((await api.getStatus()).readOnlyReason, 'storage-archive')
+  assert.deepEqual(await searchVault({ ...f, query: '私有评分标记' }), [])
+  assert.equal((await searchVault({ ...f, query: '普通笔记' })).length, 1)
+  assert.equal((await api.rebuildKnowledgePages()).ok, false)
+})
+
+test('空登记时命令行维护可预览，实际重建必须被阻止', async t => {
+  const f = await fixture(t)
+  const index = join(f.vaultPath, noteRoot, '视频索引.md')
+  await writeFile(index, '保存好的索引')
+  const script = fileURLToPath(new URL('../../scripts/maintain-vault.mjs', import.meta.url))
+  const run = (...args) => spawnSync(process.execPath, [script, ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, SEEN_NOTE_ROOT: noteRoot, SEEN_VAULT: f.vaultPath, SEEN_STATE_DIR: f.stateDir },
+  })
+  assert.equal(run('--dry-run').status, 0)
+  const failure = run()
+  assert.equal(failure.status, 1)
+  assert.match(failure.stderr, /没有匹配/)
+  assert.equal(await readFile(index, 'utf8'), '保存好的索引')
+})
+
+function sample() {
+  const date = Date.parse('2025-12-31T11:00:00+08:00')
+  const later = date + 86400000 * 2
+  const row = {
+    subject: '地理', notePath, title: '经度', source: 'youtube', videoId: 'Journey0000',
+    url: 'https://www.youtube.com/watch?v=Journey0000', createdAt: date - 86400000, quality: 5,
+    transcriptPath: noteRoot + '/资料/字幕/经度.md', contentQuality: 'full', summary: '从地方时推算经度。',
+    review: { due: '2026-01-07', interval: 7, ease: 2.5, reps: 2, lastAt: date },
+    token: '不应导出', contentTypeLocked: true,
+  }
+  const copy = { ...row, notePath: notePath.replace('经度.md', '经度二.md'), transcriptPath: '', quality: 1 }
+  const text = renderVideoNoteV5({ ...row, noteRoot, reviewCards: [
+    { question: '一小时是多少度？', answer: '十五度' }, { question: '使用什么工具？', answer: '航海钟' },
+  ] }).replace('<!-- MANUAL:START -->', '<!-- MANUAL:START -->\n私密手写内容')
+  const documents = new Map([[notePath, text], [copy.notePath, renderVideoNoteV5({ ...copy, noteRoot, contentQuality: 'metadata-only' })],
+    [row.transcriptPath, renderTranscriptNote({ ...row, transcript: '字幕原文' })], [noteRoot + '/资料/回顾/一月.md', '当时的想法']])
+  const learning = {}
+  const [one, two] = readCards(text, row).map(card => ({ ...card, notePath }))
+  grade(one, learning, { rating: 'again', revision: 0 }, date)
+  grade(one, learning, { rating: 'easy', revision: 1 }, later)
+  grade(one, learning, { rating: 'pin', revision: 2 }, later)
+  grade(two, learning, { rating: 'skip', revision: 0 }, date)
+  grade(two, learning, { rating: 'pause', revision: 1 }, later)
+  feedback([row], learning, { notePath, action: 'open' }, later)
+  feedback([row], learning, { notePath, action: 'star' }, later)
+  const state = {
+    subjects: { 地理: { videos: [row, copy] } }, learning, removed: { [copy.notePath]: { ...copy, removedAt: later } },
+    subjectAliases: { 地学: '地理' }, subjectMerge: { from: '地学', to: '地理', at: date, oldAlias: '', ids: [noteKey(row)] },
+    seen: { secret: { title: '浏览流水' }, 'youtube:Journey8000': { ignored: true, reason: 'user-ignored', at: date, title: '不应导出' } },
+    lastForeground: '/Users/PRIVATE', pendingCandidates: {}, version: 2,
+  }
+  return { documents, state, row, copy }
+}
+
+test('隔离恢复仅用原文与初始卷，保留同源两篇、跨年评分和整理决定，不带私密内容', () => {
+  const { documents, state, copy } = sample()
+  const parts = buildBaseline({ documents, state, noteRoot })
+  const encoded = [...parts.values()].join('')
+  assert.doesNotMatch(encoded, /不应导出|浏览流水|PRIVATE|私密手写|十五度|字幕原文|当时的想法/)
+  const restored = restoreBaseline({ documents, parts, noteRoot })
+  assert.deepEqual(restored, restoreBaseline({ documents, parts, noteRoot }))
+  assert.equal(new Set(Object.values(restored.noteIds)).size, 2)
+  assert.equal(Object.keys(restored.cardIds).length, 2)
+  assert.deepEqual(restored.state.learning, state.learning)
+  assert.deepEqual(restored.state.subjectAliases, state.subjectAliases)
+  assert.deepEqual(restored.state.subjectMerge, state.subjectMerge)
+  assert.equal(restored.state.removed[copy.notePath].removedAt, state.removed[copy.notePath].removedAt)
+  assert.equal(restored.state.seen['youtube:Journey8000'].ignored, true)
+  assert.equal(restored.state.subjects.地理.videos[0].summary, '从地方时推算经度。')
+  assert.deepEqual(restored.state.subjects.地理.videos[0].review, state.subjects.地理.videos[0].review)
+})
+
+async function installFiles(f, files) {
+  for (const [path, text] of files) {
+    const target = join(f.vaultPath, path)
+    await mkdir(join(target, '..'), { recursive: true })
+    await writeFile(target, text)
+  }
+}
+
+test('只读预览逐项对账，报告不带私密值，空主目录仅凭库副本可以重复恢复', async t => {
+  const { state, documents } = sample()
+  const source = await fixture(t)
+  await installFiles(source, documents)
+  const raw = JSON.stringify(state)
+  await writeFile(join(source.stateDir, 'state.json'), raw)
+  const report = await previewStorage(source)
+  assert.deepEqual(report.issues, [])
+  assert.equal(report.mode, 'legacy')
+  assert.equal(report.rehearsal.ok, true)
+  assert.ok(report.rehearsal.bytes > 0)
+  assert.equal(report.counts.notes, 2)
+  assert.equal(report.counts.removed, 1)
+  assert.equal(report.counts.cards, 2)
+  assert.equal(report.counts.sessions, 2)
+  assert.equal(report.counts.revisits, 1)
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE|不应导出|经度|私密手写|Journey|\.md|浏览流水/)
+  assert.deepEqual(await readdir(source.stateDir), ['state.json'])
+  assert.equal(await readFile(join(source.stateDir, 'state.json'), 'utf8'), raw)
+  assert.deepEqual((await readdir(join(source.vaultPath, noteRoot, '资料'))).sort(), ['回顾', '字幕'])
+  const destination = await fixture(t)
+  await installFiles(destination, documents)
+  await installFiles(destination, buildBaseline({ state, documents, noteRoot }))
+  const restored = await previewStorage(destination)
+  assert.equal(restored.mode, 'archive')
+  assert.deepEqual(restored.issues, [])
+  assert.equal(restored.rehearsal.ok, true)
+  assert.deepEqual(restored.counts, report.counts)
+  assert.deepEqual(await previewStorage(destination), restored)
+  assert.deepEqual(await readdir(destination.stateDir), [])
+})
+
+test('清单缺卷、内容变动、错归属或未知格式均无法通过校验', () => {
+  const { documents, state } = sample()
+  const parts = buildBaseline({ documents, state, noteRoot })
+  const [volume, manifest] = parts.keys()
+  const restore = (changes) => restoreBaseline({ documents, parts, noteRoot, ...changes })
+  assert.throws(() => restore({ parts: new Map([[manifest, parts.get(manifest)]]) }))
+  assert.throws(() => restore({ parts: new Map(parts).set(volume, parts.get(volume) + 'changed') }))
+  assert.throws(() => restore({ parts: new Map(parts).set(manifest, parts.get(manifest).replace('"version":1', '"version":9')) }))
+  assert.throws(() => restore({ parts: new Map(parts).set(volume + '.md', parts.get(volume)) }))
+  assert.throws(() => restore({ documents: new Map(documents).set(notePath, documents.get(notePath) + '手写修改') }))
+  assert.throws(() => restore({ documents: new Map([...documents].slice(1)) }))
+  state.learning.sessions[0].notePath = '别的笔记'
+  assert.throws(() => buildBaseline({ documents, state, noteRoot }))
+})
+
+test('体检报告分别统计改题、缺文、字幕串联与待完成的本机操作', async t => {
+  const f = await fixture(t)
+  const { state, documents, row, copy } = sample()
+  documents.set(notePath, documents.get(notePath).replace('十五度', '十五度左右'))
+  documents.set(row.transcriptPath, renderTranscriptNote({ ...copy, transcript: '错误归属' }))
+  await installFiles(f, [...documents].filter(([path]) => path !== copy.notePath))
+  state.pendingEdit = { notePath }
+  await writeFile(join(f.stateDir, 'state.json'), JSON.stringify(state))
+  const result = await previewStorage(f)
+  assert.equal(result.rehearsal.ok, false)
+  assert.deepEqual(result.issues.map(i => i.code).sort(), ['missing', 'orphan', 'pending', 'transcript'])
+  assert.equal(result.issues.find(i => i.code === 'orphan').count, 3)
+})
+
+test('未来版登记不能降级成 v2，启动与只读检查均停止', async t => {
+  const f = await fixture(t)
+  const raw = JSON.stringify({ version: 99, subjects: {} })
+  await writeFile(join(f.stateDir, 'state.json'), raw)
+  const api = await f.boot({ autoStart: true })
+  assert.equal((await api.getStatus()).readOnlyReason, 'state-unreadable')
+  assert.equal((await previewStorage(f)).issues[0]?.code, 'state')
+  assert.equal(await readFile(join(f.stateDir, 'state.json'), 'utf8'), raw)
+})
+
+test('区分原有替换字符和无效的 UTF-8 字节，校验保留 BOM', async t => {
+  const f = await fixture(t)
+  const { state, documents } = sample()
+  const path = noteRoot + '/资料/回顾/一月.md'
+  documents.set(path, '\uFEFF原文有\uFFFD')
+  await installFiles(f, documents)
+  await installFiles(f, buildBaseline({ state, documents, noteRoot }))
+  assert.equal((await previewStorage(f)).rehearsal.ok, true)
+  await writeFile(join(f.vaultPath, path), Buffer.of(0xc0, 0xab))
+  assert.equal((await previewStorage(f)).issues[0].code, 'inaccessible')
+})
+
+test('发现字幕有登记外副本、名称不符或缺登记时不能误报完整', async t => {
+  const f = await fixture(t)
+  const { state, documents, row } = sample()
+  documents.set(noteRoot + '/资料/字幕/另一份.md', documents.get(row.transcriptPath))
+  await installFiles(f, documents)
+  await writeFile(join(f.stateDir, 'state.json'), JSON.stringify(state))
+  const result = await previewStorage(f)
+  assert.equal(result.rehearsal.ok, false)
+  assert.ok(result.issues.some(item => item.code === 'transcript'))
+})
+
+test('相同路径换成另一视频或未来格式时，启动先停写，不提前更新本机备份', async t => {
+  for (const replacement of [text => text.replaceAll('Journey0000', 'Journey1111'), text => text.replace(/"format":\s*5/, '"format":35')]) {
+    const { state, documents } = sample()
+    const f = await fixture(t)
+    documents.set(notePath, replacement(documents.get(notePath)))
+    await installFiles(f, documents)
+    const raw = JSON.stringify(state)
+    await writeFile(join(f.stateDir, 'state.json'), raw)
+    const api = await f.boot({ autoStart: true })
+    assert.equal((await api.getStatus()).readOnlyReason, 'storage-conflict')
+    assert.equal(api.isStarted(), false)
+    assert.equal(await readFile(join(f.stateDir, 'state.json'), 'utf8'), raw)
+    assert.equal((await readdir(f.stateDir)).some(file => file.includes('backup')), false)
+  }
+})
+
+test('只读预演拒绝执行参数，已有档案也不能用旧版命令直接覆盖本机登记', async t => {
+  const f = await fixture(t)
+  const { documents, state } = sample()
+  await installFiles(f, documents)
+  await installFiles(f, buildBaseline({ state, documents, noteRoot }))
+  const raw = JSON.stringify({ version: 2, subjects: {} })
+  await writeFile(join(f.stateDir, 'state.json'), raw)
+  await writeFile(join(f.stateDir, 'state.json.backup.latest'), JSON.stringify(state))
+  const run = (name, ...args) => spawnSync(process.execPath, [
+    fileURLToPath(new URL('../../scripts/' + name + '.mjs', import.meta.url)), ...args,
+  ], { encoding: 'utf8', env: {
+    HOME: f.root, SEEN_VAULT: f.vaultPath, SEEN_STATE_DIR: f.stateDir, SEEN_NOTE_ROOT: noteRoot,
+  } })
+  const preview = run('storage-preview')
+  assert.equal(preview.status, 0, preview.stdout)
+  assert.equal(JSON.parse(preview.stdout).counts.sessions, 2)
+  assert.equal(run('storage-preview', '--apply').status, 2)
+  assert.equal(run('restore-state').status, 0)
+  const result = run('restore-state', '--apply')
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /学习档案/)
+  assert.equal(await readFile(join(f.stateDir, 'state.json'), 'utf8'), raw)
+})
+
+test('分卷初始记录在新主目录断网复原，旧版可读的回退预演保留评分顺序和排期', async t => {
+  const { documents, state } = sample()
+  // 通过真正的评分动作跨过分卷边界，保证尝试次数与历史一致。
+  const card = { ...readCards(documents.get(notePath), state.subjects.地理.videos[0])[0], notePath }
+  for (let i = 0; i < 1800; i++) {
+    grade(card, state.learning, { rating: 'easy', revision: 3 + i }, Date.UTC(2026, 0, 4) + i * 1000)
+  }
+  const parts = buildBaseline({ documents, state, noteRoot })
+  assert.ok(parts.size >= 3)
+  assert.ok([...parts.values()].every(text => Buffer.byteLength(text) <= 256 * 1024))
+  const target = await fixture(t)
+  await installFiles(target, documents)
+  await installFiles(target, parts)
+  const script = fileURLToPath(new URL('../../scripts/storage-preview.mjs', import.meta.url))
+  const run = () => spawnSync(process.execPath, ['--input-type=module', '-e', [
+    "import { pathToFileURL } from 'node:url'",
+    "import net from 'node:net'",
+    "const block = () => { throw Error('禁止联网') }",
+    "net.Socket.prototype.connect = block",
+    "globalThis.fetch = block",
+    "await import(pathToFileURL(process.argv[1]))",
+  ].join('\n'), script], {
+    encoding: 'utf8', cwd: target.root, env: { HOME: target.root, SEEN_VAULT: target.vaultPath, SEEN_NOTE_ROOT: noteRoot },
+  })
+  const a = run()
+  assert.equal(a.status, 0, a.stderr + a.stdout)
+  const report = JSON.parse(a.stdout)
+  assert.equal(report.rehearsal.comparedLocal, false)
+  assert.equal(report.rehearsal.v2Compatible, true)
+  assert.equal(report.counts.sessions, 1802)
+  assert.deepEqual(JSON.parse(run().stdout), report)
+  assert.deepEqual((await readdir(target.root)).sort(), ['state', 'vault'])
+  assert.deepEqual(restoreBaseline({ documents, parts, noteRoot }).state.learning, state.learning)
+})
+
+test('本机状态损坏时仍能独立核对完整档案，并指出本机无法对账', async t => {
+  const f = await fixture(t)
+  const { documents, state } = sample()
+  await installFiles(f, documents)
+  await installFiles(f, buildBaseline({ state, documents, noteRoot }))
+  await writeFile(join(f.stateDir, 'state.json'), '{')
+  const report = await previewStorage(f)
+  assert.equal(report.mode, 'archive')
+  assert.equal(report.counts.sessions, 2)
+  assert.equal(report.rehearsal.comparedLocal, false)
+  assert.equal(report.rehearsal.v2Compatible, true)
+  assert.equal(report.rehearsal.ok, false)
+  assert.equal(report.issues[0].code, 'state')
+})
+
+test('多分 P 核对优先用原文明确标注的分集，不能只靠旧登记补值', async t => {
+  const f = await fixture(t)
+  const row = { subject: '地理', notePath, title: '经度', source: 'bilibili', page: 1, bvid: 'BV1test12345',
+    url: 'https://www.bilibili.com/video/BV1test12345?p=1', createdAt: 1 }
+  const state = { subjects: { 地理: { videos: [row] } } }
+  const other = renderVideoNoteV5({ ...row, page: 2, url: row.url.replace('p=1', 'p=2') })
+  await installFiles(f, new Map([[notePath, other]]))
+  await writeFile(join(f.stateDir, 'state.json'), JSON.stringify(state))
+  assert.equal((await previewStorage(f)).issues[0]?.code, 'identity')
+  assert.equal((await f.boot()).isReadOnly(), true)
+})
+
+test('不相关的未完成任务不能让空登记绕过启动保护', async t => {
+  const f = await fixture(t)
+  const { documents } = sample()
+  await installFiles(f, documents)
+  const raw = JSON.stringify({ subjects: {}, pendingVideos: { queued: { source: 'youtube', videoId: 'Unrelated01' } } })
+  await writeFile(join(f.stateDir, 'state.json'), raw)
+  const api = await f.boot()
+  assert.equal(api.isReadOnly(), true)
+  assert.equal(await readFile(join(f.stateDir, 'state.json'), 'utf8'), raw)
+  assert.deepEqual((await readdir(f.stateDir)).filter(name => name.startsWith('state.json')), ['state.json'])
+})
+
+test('阻止符号链接和不可访问的目录，权限恢复后仍核对原有笔记', async t => {
+  const f = await fixture(t)
+  const { documents } = sample()
+  await installFiles(f, documents)
+  await symlink(f.stateDir, join(f.vaultPath, noteRoot, '外部目录'))
+  const api = await f.boot({ vaultAccess: { ok: false, code: 'denied' }, autoStart: true })
+  assert.equal((await api.getStatus()).readOnlyReason, 'storage-unavailable')
+  await api.reprobeVault()
+  assert.equal((await api.getStatus()).readOnlyReason, 'storage-symlink')
+  assert.equal(api.isStarted(), false)
+  assert.equal((await readdir(f.stateDir)).includes('state.json'), false)
+})
+
+test('缺少本机状态时区分可读取的备份与能匹配本库原文的备份，不自动套用', async t => {
+  const f = await fixture(t)
+  const { state, documents } = sample()
+  await installFiles(f, documents)
+  await writeFile(join(f.stateDir, 'state.json.backup.latest'), JSON.stringify(state))
+  const other = structuredClone(state)
+  other.subjects.地理.videos[0].videoId = 'Different01'
+  await writeFile(join(f.stateDir, 'state.json.backup.previous'), JSON.stringify(other))
+  const report = await previewStorage(f)
+  assert.equal(report.counts.backups, 2)
+  assert.equal(report.counts.matchingBackups, 1)
+  assert.equal(report.mode, 'content-only')
+  assert.equal(report.rehearsal.ok, false)
+  assert.equal((await readdir(f.stateDir)).includes('state.json'), false)
+})
+
+test('档案中有未知清单字段或无效排期时拒绝恢复', () => {
+  const { state, documents } = sample()
+  const parts = buildBaseline({ state, documents, noteRoot })
+  const manifest = noteRoot + '/资料/学习记录/清单.md'
+  const unknown = parts.get(manifest).replace('"lastSeq":0', '"lastSeq":0,"extra":true')
+  assert.throws(() => restoreBaseline({ documents, parts: new Map(parts).set(manifest, unknown), noteRoot }))
+  const first = Object.values(state.learning.cards)[0]
+  first.due = '2099-02-31'
+  assert.throws(() => buildBaseline({ state, documents, noteRoot }))
+})
+
+test('新机只有原文和字幕时提示找回登记，不把字幕误报为损坏', async t => {
+  const f = await fixture(t)
+  await installFiles(f, sample().documents)
+  const report = await previewStorage(f)
+  assert.equal(report.mode, 'content-only')
+  assert.equal(report.counts.transcripts, 1)
+  assert.deepEqual(report.issues.map(issue => issue.code), ['unregistered'])
+})
+
+test('旧版模板和扁平目录保留摘要、原收录时间以及整篇排期', async t => {
+  const f = await fixture(t)
+  const { row } = sample()
+  const legacy = { ...row, notePath: noteRoot + '/地理/经度.md', transcriptPath: '' }
+  const documents = new Map([[legacy.notePath, renderVideoNote({ ...legacy, noteRoot })]])
+  const state = { subjects: { 地理: { videos: [legacy] } } }
+  const parts = buildBaseline({ documents, state, noteRoot })
+  await installFiles(f, documents)
+  await installFiles(f, parts)
+  const report = await previewStorage(f)
+  assert.equal(report.rehearsal.ok, true)
+  assert.equal(report.counts.notes, 1)
+  const recovered = restoreBaseline({ documents, parts, noteRoot }).state.subjects.地理.videos[0]
+  assert.equal(recovered.createdAt, row.createdAt)
+  assert.equal(recovered.summary, row.summary)
+  assert.deepEqual(recovered.review, row.review)
+})
+
+test('只恢复了部分登记时不能提前重建索引或提交不完整状态', async t => {
+  const f = await fixture(t)
+  const { documents, row, copy } = sample()
+  documents.set(copy.notePath, documents.get(copy.notePath).replaceAll('Journey0000', 'Journey1111'))
+  const index = noteRoot + '/视频索引.md'
+  documents.set(index, '旧索引含个人补充')
+  await installFiles(f, documents)
+  const raw = JSON.stringify({ subjects: {}, pendingVideos: { queued: row } })
+  await writeFile(join(f.stateDir, 'state.json'), raw)
+  const api = await f.boot({ autoStart: true })
+  assert.equal(api.isReadOnly(), true)
+  assert.equal(api.isStarted(), false)
+  assert.equal(await readFile(join(f.vaultPath, index), 'utf8'), documents.get(index))
+  assert.equal(await readFile(join(f.stateDir, 'state.json'), 'utf8'), raw)
+  assert.deepEqual((await readdir(f.stateDir)).filter(name => name.startsWith('state.json')), ['state.json'])
+})

@@ -3,7 +3,9 @@ import { join } from 'node:path'
 
 import { resolveConfig } from '../core/lib/config.js'
 import { withInstanceLock } from '../core/lib/instance-lock.js'
-import { listStateBackups, restoreStateBackup } from '../core/lib/state.js'
+import { inventory, storageReasons } from '../core/lib/storage-guard.js'
+import { resolveVaultPath } from '../core/lib/obsidian.js'
+import { listStateBackups, loadState, restoreStateBackup } from '../core/lib/state.js'
 
 const args = process.argv.slice(2)
 const apply = args.includes('--apply')
@@ -15,11 +17,26 @@ if (!['latest', 'previous'].includes(slot) || args.some(arg => !allowed.has(arg)
   process.exit(2)
 }
 
-const { stateDir } = resolveConfig(process.env.SEEN_STATE_DIR ? { stateDir: process.env.SEEN_STATE_DIR } : {})
+const config = resolveConfig({
+  ...(process.env.SEEN_VAULT ? { vaultPath: process.env.SEEN_VAULT } : {}),
+  ...(process.env.SEEN_STATE_DIR ? { stateDir: process.env.SEEN_STATE_DIR } : {}),
+  ...(process.env.SEEN_NOTE_ROOT ? { noteRoot: process.env.SEEN_NOTE_ROOT } : {}),
+})
+const { stateDir } = config
 const statePath = join(stateDir, 'state.json')
 try {
   if (apply) {
-    const result = await withInstanceLock(stateDir, () => restoreStateBackup(statePath, slot))
+    const result = await withInstanceLock(stateDir, async () => {
+      // 当前登记可能已损坏。本命令仅恢复本机快照，不要求原文已同步齐全。新档案不得降级。
+      if (loadState(statePath).libraryId) throw new Error(storageReasons['storage-archive'])
+      const backup = listStateBackups(statePath).find(entry => entry.slot === slot && entry.valid)
+      if (!backup) throw new Error('所选状态备份不存在或无法读取')
+      const candidate = loadState(backup.path, { strict: true })
+      const scan = await inventory({ vaultPath: resolveVaultPath(config), noteRoot: config.noteRoot })
+      if (scan.archive || candidate.libraryId) throw new Error(storageReasons['storage-archive'])
+      if (!scan.complete) throw new Error(storageReasons['storage-symlink'])
+      return restoreStateBackup(statePath, slot)
+    })
     console.log('已从备份恢复：' + result.path)
     if (result.preservedPath) console.log('恢复前的原文件已保留：' + result.preservedPath)
   } else {

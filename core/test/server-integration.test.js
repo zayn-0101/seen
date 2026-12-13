@@ -12,7 +12,7 @@ import { renderVideoNoteV5 } from '../lib/render.js'
 const serverEntry = resolve(dirname(fileURLToPath(import.meta.url)), '../../server/index.js')
 const fixtureKey = 'fixture-key-do-not-use'
 
-async function startFixture({ video = true, videoCount = 1, locked = false, release, envModel = false, damaged = false, mnemon = null, pendingCandidates = null } = {}) {
+async function startFixture({ video = true, videoCount = 1, locked = false, release, envModel = false, orphan = false, damaged = false, mnemon = null, pendingCandidates = null } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'seen-server-test-'))
   const vault = join(root, 'vault')
   const stateDir = join(root, 'state')
@@ -53,6 +53,11 @@ async function startFixture({ video = true, videoCount = 1, locked = false, rele
   }
   if (pendingCandidates) initialState.pendingCandidates = pendingCandidates
   if (Object.keys(initialState).length) await writeFile(join(stateDir, 'state.json'), JSON.stringify(initialState))
+  if (orphan) {
+    await mkdir(join(vault, '视频笔记'), { recursive: true })
+    await writeFile(join(vault, '视频笔记/视频索引.md'), '原索引必须保留')
+    await writeFile(join(stateDir, 'ui.json'), JSON.stringify({ started: true }))
+  }
   if (damaged) {
     await writeFile(join(stateDir, 'state.json'), '{"subjects":')
     await mkdir(join(vault, '视频笔记'), { recursive: true })
@@ -455,4 +460,24 @@ test('个人学习接口使用本地权限和版本检查，读取不触发模�
     assert.equal((await post(readonly.base,path,{})).status,409,path)
   }
   assert.deepEqual(readonly.modelRequests.map(r=>r.path),['/v1/models'])
+})
+
+test('空状态接入已有库只读启动，暂停联网、自动收录与索引重建', async t => {
+  const f = await startFixture({ video: false, orphan: true })
+  t.after(() => f.stop())
+  const { status } = await (await fetch(f.base + '/api/status')).json()
+  assert.equal(status.readOnlyReason, 'storage-unregistered')
+  assert.match(status.readOnlyMessage, /没有匹配/)
+  const response = await fetch(f.base + '/api/storage/preview')
+  assert.equal(response.status, 200)
+  const report = await response.json()
+  assert.equal(report.mode, 'content-only')
+  assert.equal(report.rehearsal.ok, false)
+  assert.equal(report.issues[0].code, 'unregistered')
+  assert.doesNotMatch(JSON.stringify(report), /原索引|视频索引|vault|state.json/)
+  assert.equal((await fetch(f.base + '/api/storage/preview?apply=1')).status, 400)
+  assert.equal(status.polling, false)
+  assert.equal((await post(f.base, '/api/review')).status, 409)
+  assert.equal(await readFile(join(f.vault, '视频笔记/视频索引.md'), 'utf8'), '原索引必须保留')
+  assert.deepEqual(f.modelRequests, [])
 })

@@ -9,7 +9,7 @@
  * format 3 起视频笔记不再抓封面（视频的内容比封面重要），这个脚本清理已写出的旧笔记。
  * 只处理 frontmatter 里 type: video-note 的笔记，不碰索引、手册与回顾。
  */
-import { withInstanceLock } from '../core/lib/instance-lock.js'
+import { withStorageLock } from '../core/lib/storage-guard.js'
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 
@@ -68,7 +68,7 @@ async function stripCovers() {
 }
 
 try {
-  await (apply ? withInstanceLock(config.stateDir, stripCovers) : stripCovers())
+  await (apply ? withStorageLock(config, stripCovers) : stripCovers())
 } catch (error) {
   console.error(error.message)
   process.exitCode = 1

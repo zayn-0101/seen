@@ -15,6 +15,7 @@ import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import { atomicWrite } from '../core/lib/state.js'
 import { apply } from '../core/lib/index.js'
+import { previewStorage } from '../core/lib/storage-preview.js'
 import { DEFAULTS, resolveConfig } from '../core/lib/config.js'
 import { createNotifier } from '../core/lib/notify.js'
 import {
@@ -25,6 +26,7 @@ import {
   buildTranscribingNotification,
 } from './notification.js'
 import { buildWeeklyReview } from '../core/lib/review.js'
+import { readRegistered } from '../core/lib/note-versions.js'
 import { writeWeeklyReview } from '../core/lib/obsidian.js'
 import { VAULT_HINT, probeVaultAccess } from '../core/lib/vault-access.js'
 import { buildConceptIndex } from '../core/lib/concept.js'
@@ -110,15 +112,8 @@ const ui = {
 }
 if (!Number.isFinite(Number(ui.pollIntervalMs))) ui.pollIntervalMs = 15000
 
-const resolvedLlm = await resolveStartupLlm()
-let llmConfig = resolvedLlm.config
-let llmSource = resolvedLlm.source
-if (!llmConfig.model) {
-  llmSource = 'none'
-  console.warn('未检测到可用模型，服务先启动；请在面板「模型」里配置后再使用整理功能。')
-}
-const llm = createLlmClient(llmConfig)
-let llmHealth = await llm.health()
+// 先判定笔记库是否需要恢复，再连接模型。恢复预览不依赖网络。
+const llm = createLlmClient({})
 const mnemonBin = await findMnemon({})
 const mnemonAvailable = Boolean(mnemonBin)
 const mnemonDisabled = process.env.SEEN_DISABLE_MNEMON === '1'
@@ -132,8 +127,6 @@ const baseConfig = resolveConfig({
   pollIntervalMs: Number(ui.pollIntervalMs) || 15000,
   autoStart: false,
   exposeController: true,
-  provider: llmConfig.model && llmConfig.provider && llmConfig.provider !== 'none' ? llmConfig.provider : null,
-  model: llmConfig.model || null,
   enableMnemon: mnemonEnabled(),
   ...(process.env.SEEN_VAULT ? { vaultPath: process.env.SEEN_VAULT } : {}),
   ...(process.env.SEEN_STATE_DIR ? { stateDir: process.env.SEEN_STATE_DIR } : {}),
@@ -185,6 +178,20 @@ if (!engine || typeof engine.getStatus !== 'function') {
   process.exit(1)
 }
 await engine.ready
+
+function recoveryMode() {
+  const reason = engine.getConfig().readOnlyReason
+  return reason === 'state-unreadable' || reason.startsWith('storage-')
+}
+
+const resolvedLlm = recoveryMode()
+  ? await resolveLlmConfig({ detect: async () => ({ ok: false }) })
+  : await resolveStartupLlm()
+let llmConfig = resolvedLlm.config
+let llmSource = llmConfig.model ? resolvedLlm.source : 'none'
+llm.updateConfig(llmConfig)
+engine.setModel({ provider: llmSource === 'none' ? null : llmConfig.provider, model: llmConfig.model || null })
+let llmHealth = recoveryMode() ? { ok: false, detail: '恢复检查期间暂停联网' } : await llm.health()
 
 const sseClients = new Set()
 
@@ -399,6 +406,7 @@ const studyWrites = new Map([
   ['/api/recaps','save-recap'], ['/api/notes/comparison','comparison']
 ])
 
+let storagePreview = null
 const READ_ONLY_POSTS = new Set(['/api/ask', '/api/check', '/api/llm/models', '/api/llm/test', '/api/vault/probe', '/api/notes/open'])
 
 async function serveStatic(req, res, pathname) {
@@ -466,6 +474,12 @@ const server = createServer(async (req, res) => {
         if(result?.ok===false) return json(res,409,{...result,error:result.message})
         return json(res,200,{ok:true,...result})
       } catch(error) { return json(res,error.statusCode || 409,{error:error.message}) }
+    }
+
+    if (pathname === '/api/storage/preview' && req.method === 'GET') {
+      if (url.search) return json(res, 400, { error: '只读检查不接受参数' })
+      storagePreview ||= previewStorage(engine.getConfig()).finally(() => { storagePreview = null })
+      return json(res, 200, await storagePreview)
     }
 
     if (pathname === '/api/status' && req.method === 'GET') {
@@ -917,9 +931,19 @@ const server = createServer(async (req, res) => {
   }
 })
 
+async function startGeneratedPages() {
+  if (engine.isReadOnly()) return
+  const rows = engine.getHistory()
+  if (!rows.length) return
+  // 等待同步完成，不能根据一份脱离原文的本机快照写入空目录或覆盖既有页面。
+  for (const row of rows) await readRegistered(baseConfig.vaultPath, row, { strict: true })
+  await ensureLastWeekReview()
+  await rebuildIndexNote()
+}
+
 async function rebuildIndexNote() {
   try {
-    if (engine.isReadOnly()) return
+    if (engine.isReadOnly() || !engine.getHistory().length) return
     const status = await engine.getStatus()
     if (!status.vaultPath) return
     if (status.vault && status.vault.ok === false) return
@@ -933,7 +957,7 @@ async function rebuildIndexNote() {
 // 启动时补生成上周回顾（本周文件已存在时自动跳过）
 async function ensureLastWeekReview() {
   try {
-    if (engine.isReadOnly()) return
+    if (engine.isReadOnly() || !engine.getHistory().length) return
     const status = await engine.getStatus()
     if (!status.vaultPath) return
     if (status.vault && status.vault.ok === false) return
@@ -962,8 +986,8 @@ server.listen(PORT, HOST, () => {
   if (OPEN_BROWSER && process.platform === 'darwin') {
     spawn('open', [url], { detached: true, stdio: 'ignore' }).unref()
   }
-  ensureLastWeekReview().catch(() => {})
-  rebuildIndexNote().catch(() => {})
+  startGeneratedPages().catch(() => log('无法确认原笔记，暂不更新周报和索引'))
+  if (recoveryMode()) return
   checkUpdate().then((info) => {
     if (!info.available) return
     log('发现新版本 v' + info.latest + '（当前 v' + APP_VERSION + '）：' + info.url)

@@ -193,9 +193,13 @@
   </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <dialog id="settingsDialog" class="settings-dialog">
+  <dialog id="settingsDialog" class="settings-dialog" aria-label="设置">
+    <div class="settings-switch" role="group" aria-label="设置分类">
+      <button id="showModel" type="button" aria-pressed="true" aria-controls="settingsForm">模型设置</button>
+      <button id="showStorage" type="button" aria-pressed="false" aria-controls="storagePanel">数据与恢复</button>
+    </div>
     <form id="settingsForm" method="dialog">
-      <h2>模型设置</h2>
+      <h2>模型与服务</h2>
       <p id="settingsStatus" class="hint"></p>
 
       <label class="field">
@@ -243,6 +247,15 @@
         <button class="button primary" type="submit">保存</button>
       </div>
     </form>
+    <section id="storagePanel" hidden>
+      <h2>我的学习资料</h2>
+      <div id="storageResult" role="status" aria-live="polite"></div>
+      <div class="settings-actions">
+        <button id="checkStorage" type="button" class="button ghost">重新检查</button>
+        <span class="spacer"></span>
+        <button id="closeStorage" type="button" class="button quiet">关闭</button>
+      </div>
+    </section>
   </dialog>
   <script type="module" src="/app.js"></script>
 </body>

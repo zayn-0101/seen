@@ -514,3 +514,23 @@ textarea.url-input { display: block; resize: none; font: inherit; line-height: 1
 .pending-more { margin-top: 10px; }
 @media (max-width: 720px) { .pending-item { flex-direction: column; } .pending-actions { width: 100%; } }
 
+
+/* 数据与恢复和模型设置共用弹窗。只读报告不在提交模型的表单中。 */
+.settings-switch { display: flex; gap: 3px; background: var(--surface-soft); border-radius: 11px; padding: 4px; margin-bottom: 19px; }
+.settings-switch button { flex: 1; min-height: 34px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--muted); font-weight: 550; font-size: 13px; }
+.settings-switch button[aria-pressed=true] { background: var(--surface); color: var(--ink); border-color: var(--line); box-shadow: 0 1px 3px rgb(0 0 0 / .05); }
+#storageResult { font-size: 13px; line-height: 1.6; margin-top: 12px; }
+.storage-summary { border-radius: 11px; padding: 12px 15px; background: var(--amber-soft); color: var(--amber); }
+.storage-summary.passed { background: var(--success-soft); color: var(--success); }
+.storage-summary strong { font-size: 14px; }
+.storage-summary p { margin: 4px 0 0; }
+#storageResult h3 { font-size: 13px; font-weight: 600; margin: 17px 0 5px; }
+.storage-counts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 0; column-gap: 25px; }
+.storage-counts div { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; padding: 5px 0; border-bottom: 1px solid var(--line); }
+.storage-counts dt { color: var(--muted); }
+.storage-counts dd { margin: 0; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.storage-note, .storage-footnote { font-size: 12px; color: var(--muted); margin: 9px 0 0; }
+.storage-footnote { margin-top: 16px; }
+@media (max-width: 420px) {
+  .storage-counts { column-gap: 14px; font-size: 12px; }
+}

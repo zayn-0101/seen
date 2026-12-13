@@ -16,7 +16,7 @@ import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { resolveConfig } from '../core/lib/config.js'
 import { readVaultText, resolveVaultPath, writeVaultText } from '../core/lib/obsidian.js'
-import { withInstanceLock } from '../core/lib/instance-lock.js'
+import { withStorageLock } from '../core/lib/storage-guard.js'
 import { loadState } from '../core/lib/state.js'
 import { parseNoteMarkdown } from '../core/lib/note-check.js'
 import { digest, managedText, manualStart, matchesNote, readCards } from '../core/lib/note-versions.js'
@@ -297,7 +297,7 @@ async function main() {
   log('完成：' + prepared.length + ' 篇。')
 }
 
-;(apply ? withInstanceLock(config.stateDir,main) : main()).catch((error) => {
+;(apply ? withStorageLock(config,main) : main()).catch((error) => {
   console.error(error && error.stack ? error.stack : String(error))
   process.exitCode = 1
 })

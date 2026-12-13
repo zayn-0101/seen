@@ -216,6 +216,11 @@ export function extractBvid(input) {
 
 /** 解析分 P 参数（?p=2 / &page=2），默认 1。 */
 export function extractPage(input) {
+  return explicitPage(input) || 1
+}
+
+/** 原文未注明分 P 时保留缺省，调用方才能区分第一集与未记录。 */
+export function explicitPage(input) {
   const text = String(input ?? '')
   const query = text.match(/[?&](?:p|page)=(\d{1,4})(?:[&#]|$)/i)
   if (query) {
@@ -228,7 +233,7 @@ export function extractPage(input) {
     const n = Number(path[1])
     if (Number.isInteger(n) && n > 0) return n
   }
-  return 1
+  return null
 }
 
 function extractAvId(input) {

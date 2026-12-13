@@ -7,6 +7,7 @@
  */
 
 import { basename, join } from 'node:path'
+import { ARCHIVE_DIR } from './storage-guard.js'
 import { runVaultTask } from './obsidian.js'
 import { safeReadFile, safeReaddir, safeStat } from './vault-path.js'
 
@@ -51,7 +52,7 @@ async function walkMarkdown(vaultPath, rootRel, dirRel, bucket, depth = 0, stats
     if (entry.name.startsWith('.')) continue
     const childRel = (dirRel ? dirRel + '/' : '') + entry.name
     if (entry.isDirectory()) {
-      if (entry.name === '_备份') continue
+      if (entry.name === '_备份' || childRel === rootRel + '/' + ARCHIVE_DIR) continue
       await walkMarkdown(vaultPath, rootRel, childRel, bucket, depth + 1, stats)
     } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
       bucket.push(childRel.slice(rootRel.length + 1))
