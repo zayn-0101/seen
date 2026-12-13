@@ -647,7 +647,7 @@ export async function writeWeeklyReview({ vaultPath, noteRoot, label, markdown }
 export async function writeTranscriptNote({ vaultPath, noteRoot, noteName, content }): Promise<{ relPath, absPath }>
 export async function readTranscriptNote({ vaultPath, noteRoot, noteName, owner = '', allowUnowned = false }): Promise<string | null>
 // 无 owner 时只有 allowUnowned=true 才返回 base（无论 base 有无 owner）；有 owner 时先读 base 比对 frontmatter notePath，不匹配则扫描同目录 (字幕-hash) 副本，只有 notePath 精确匹配才返回；ENOENT/存档解析失败才继续扫描，VaultBlocked/EACCES 原样抛出
-export async function readVaultText({ vaultPath, relPath }): Promise<{ ok: boolean, relPath?: string, text?: string, code?: string, error?: string }>  // 读任意 vault 内文本（问笔记库用）；code 区分 not-found / vault-unavailable / vault-path-* / read-failed
+export async function readVaultText({ vaultPath, relPath, strictUtf8 = false }): Promise<{ ok: boolean, relPath?: string, text?: string, code?: string, error?: string }>  // 读任意 vault 内文本（问笔记库用）；code 区分 not-found / vault-unavailable / vault-path-* / read-failed
 export async function writeVaultText({ vaultPath, relPath, content, expectedText? }): Promise<{ ok: boolean, relPath?: string, error?: string }>  // 整篇覆盖写任意 vault 内 Markdown；走 vault 队列与 10 秒超时，内部原子替换
 // expectedText 存在时写前比对原文，发生冲突则停止。
 // backup 可传 { root, destRelPath }；同一写入任务先备份原文，再更新标签。
@@ -952,7 +952,7 @@ export async function rememberVideo({ config, title, subject, summary, keyPoints
 - `apply` 默认自动启动，只有 `exposeController:true` 才返回控制器。
 - 独立服务传 `autoStart: false, exposeController: true`，`apply` 返回控制器：
   `{ study, ready, start, stop, setPollInterval, setNoteLayout, setEditorPass, setModel, setMnemonEnabled, getVaultStatus, setVaultAccess, reprobeVault, scan, scanBatch, retryFailure, refreshHistory, resummarizeNote, setNoteType, rebuildKnowledgePages, getReviews, recordReview, askLibrary, excludedPaths, renameTag, getFailures, getStatus, getSnapshot, getHistory, listPendingCandidates, confirmPending, ignorePending, getConfig, getEvents, getLastForeground, onEvent, isReadOnly, isStarted }`。
-- 控制器的 `ready` 是目录准备完成后结束的 Promise；只读实例不会创建笔记目录。`getStatus()` 与 `getConfig()` 都返回 `readOnly` / `readOnlyReason`（`locked-by-other` / `lock-write-failed` / `lock-stale-unlink-failed` / `state-unreadable`），`getConfig()` 还返回 `readOnlyMessage`，状态消息里同步说明只读原因。
+- `ready` 等待启动检查和允许的恢复任务结束。调用方还须检查 `isReadOnly()`。`getStatus()` 和 `getConfig()` 都包含 `readOnly`、`readOnlyReason`、`readOnlyMessage`。原因包括实例锁、状态损坏和 `storage-*` 存储保护，具体文案由 `lib/storage-guard.js` 维护。
 - `refreshHistory({ limit, onProgress })` 按 createdAt 倒序重跑 state 里的视频，逐条通过共享队列调用 `processTitle({ refresh: true })`；重刷复用缓存，原档归属匹配时允许补用。遇模型失败或材料退化保留旧稿。返回 `{ ok, total, done, failed, kept, incomplete, updated, stateSaved, warnings }`，状态保存失败或单篇警告会汇总到 `warnings`；队满时返回 `code:"queue-full"`、实际完成数 `done` 与 `remaining`。
 - 写笔记前先把 `{ key, activeKey, title, subject, source, bvid, videoId, page, url, author, notePath, transcriptPath, createdAt, at }` 写入 `state.pendingVideos` 并落盘；首次落盘失败立即中止，不写笔记。启动后 `reconcilePendingState` 跨学科按 bvid+page / videoId+source 精确匹配（notePath 完全一致优先），唯一命中则从笔记回填 summary/question/answer/tags/concepts/quality/contentType/contentTypeLocked/contentTypeSource（锁定优先 user，否则按 genre=documentary 推 platform，其余 model）/review，合并同一路径的旧记录。其他路径只在确认文件缺失且身份唯一时重新关联，有原文件的各条记录继续保留。恢复后重建索引；扫描不完整或身份有歧义时保留 pending。`ready` 与 `reprobeVault()` 共用同一个恢复任务，首次权限不足时会在重新探测成功后补跑。
 - `state.pendingReviews[notePath] = { review, at }` 用于复习进度崩溃恢复；写入笔记前先落盘 pending，恢复时只有笔记里的 `review` 与 pending 完全一致才写回 state（format 5 读 seen-meta，format 4 读 frontmatter）。

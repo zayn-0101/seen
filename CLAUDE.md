@@ -41,6 +41,7 @@ seen/
 │   └── llm.js                供应商预设与 OpenAI-compatible 适配
 ├── web/                      前端（原生 HTML/CSS/JS，无构建）
 ├── scripts/
+│   ├── storage-preview.mjs       只读盘点与离线恢复预演
 │   ├── check-learning.mjs        只读检查字幕、复习题和离线检索覆盖
 │   ├── check-syntax.mjs          全仓 JavaScript 语法检查
 │   ├── export-icons.mjs          图标导出
@@ -90,6 +91,7 @@ seen/
 (cd core && node --test)        # 引擎测试
 (cd menubar && ./build.sh)      # 编译菜单栏应用 → menubar/dist/Seen.app
 npm run check                   # 语法检查
+npm run storage:preview         # 只读核对原文与学习记录，输出脱敏报告
 npm run self-check              # 体检笔记库（结构/标签/双链/状态），只读
 node scripts/check-learning.mjs --terms  # 离线检查本地材料覆盖
 npm run self-check:llm -- --online       # 显式联网，将缓存样本发送给已配置的模型

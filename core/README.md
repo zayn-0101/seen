@@ -12,7 +12,8 @@
 import { apply } from '../core/lib/index.js'
 
 const controller = apply(ctx, { autoStart: false, exposeController: true })
-await controller.ready // 等待笔记目录准备完成
+await controller.ready // 等待权限、存储归属和未完成操作检查
+if (controller.isReadOnly()) console.warn(controller.getConfig().readOnlyMessage)
 ```
 
 传入 `exposeController: true` 后可以调用以下常用接口。完整清单见[控制器契约](../docs/contracts.md#libindexjs)。
@@ -56,6 +57,7 @@ onEvent(fn) / isReadOnly() / isStarted()
 | `lib/whisper.js` | 音频工具与本地转写：ffmpeg 缺失自动下载、Whisper 模型由面板按推荐安装，调 whisper.cpp 转写 |
 | `lib/download.js` | 下载候选地址：官方优先，GitHub release 追加镜像兜底 |
 | `lib/foreground*.js` | 前台窗口检测（优先读菜单栏应用的 AX 快照；空白页时扫描同浏览器其他窗口；多 Chrome 实例按 PID 回退 System Events） |
+| `lib/storage-guard.js` `storage-preview.js` `learning-archive.js` | 启动写保护、库内文件盘点和分卷恢复核对。详见[数据与恢复](../docs/contracts.md#数据与恢复预览) |
 | `lib/state.js` `instance-lock.js` | 状态快照、去重和服务与维护脚本共享的写锁 |
 | `lib/mnemon.js` | 可选的本地记忆库写入 |
 | `lib/index-note.js` `review.js` `notify.js` | 视频/概念/标签索引、每周回顾、系统通知 |
