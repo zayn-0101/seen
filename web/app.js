@@ -1,4 +1,6 @@
 /* global EventSource */
+import { renderMarkdown } from './markdown.js'
+
 const $ = (id) => document.getElementById(id)
 const state = {
   snapshot: null,
@@ -683,33 +685,6 @@ async function askLibrary() {
   }
 }
 
-/** 回答里的轻量 Markdown：标题、列表、加粗与 [[双链]]，全部用 DOM 节点拼，避免注入。 */
-function askInline(text, citationsByPath) {
-  const nodes = []
-  const pattern = /(\*\*[^*]+\*\*|\[\[[^\]]+\]\])/g
-  let last = 0
-  for (const match of String(text || '').matchAll(pattern)) {
-    if (match.index > last) nodes.push(document.createTextNode(text.slice(last, match.index)))
-    const token = match[0]
-    if (token.startsWith('**')) {
-      const strong = document.createElement('strong')
-      strong.textContent = token.slice(2, -2)
-      nodes.push(strong)
-    } else {
-      const inner = token.slice(2, -2)
-      const [path, title] = inner.split('|')
-      const link = document.createElement('a')
-      link.className = 'ask-inline-link'
-      link.href = obsidianUrl(path)
-      link.textContent = (citationsByPath.get(path) || title || path.split('/').pop() || path).replace(/\.md$/i, '')
-      nodes.push(link)
-    }
-    last = match.index + token.length
-  }
-  if (last < String(text || '').length) nodes.push(document.createTextNode(text.slice(last)))
-  return nodes
-}
-
 function renderAskAnswer(data) {
   const box = $('askAnswer')
   if (!box) return
@@ -719,31 +694,7 @@ function renderAskAnswer(data) {
   }
   const citations = Array.isArray(data.citations) ? data.citations : []
   const citationsByPath = new Map(citations.map((item) => [item.notePath, item.title]))
-  const body = el('div', 'ask-body')
-  let list = null
-  for (const raw of String(data.answer || '').split(/\n+/)) {
-    const line = raw.trim()
-    if (!line) continue
-    if (line.startsWith('#')) {
-      const heading = document.createElement('h4')
-      heading.className = 'ask-heading'
-      heading.append(...askInline(line.replace(/^#+\s*/, ''), citationsByPath))
-      body.append(heading)
-      list = null
-      continue
-    }
-    if (/^[-*]\s+/.test(line) || /^\d+\.\s+/.test(line)) {
-      if (!list) { list = document.createElement('ul'); body.append(list) }
-      const item = document.createElement('li')
-      item.append(...askInline(line.replace(/^([-*]|\d+\.)\s+/, ''), citationsByPath))
-      list.append(item)
-      continue
-    }
-    const paragraph = document.createElement('p')
-    paragraph.append(...askInline(line, citationsByPath))
-    body.append(paragraph)
-    list = null
-  }
+  const body = renderMarkdown(data.answer, { el, obsidianUrl, citations: citationsByPath })
   box.replaceChildren(body)
   for (const source of data.sources || []) {
     const registered=state.history?.some(r=>r.notePath===source.notePath)

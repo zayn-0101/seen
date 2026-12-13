@@ -9,6 +9,7 @@
 - `GET /api/today` 返回当日条目、关联和探索问题。`POST /api/today/feedback` 接受 `{ notePath, action }`，`action` 可取 `open/seen/next/star/unstar/quiet/resume`。`seen` 消除提示，`open` 才计入重温记录。
 - `GET /api/reviews?scope=card` 接受 `more=1` 加练或 `notePath` 与 `all=1` 管理单篇。返回 `{ok,cards,done,more,total}`。`POST /api/reviews` 带 `{notePath,cardId,revision,rating}`，`again/hard/easy` 计次，`skip/pause/resume/pin/unpin` 只调整状态。相同操作重传上一修订号返回已有结果，其他过期写入返回 409。旧版不带 cardId 的整篇评分保留。
 - `GET /api/explore` 返回有效笔记，带 `notePath` 返回单篇详情。`GET /api/notes/versions` 列出历史版本，带 `id` 比较内容。`POST /api/notes/{reflection,subject,restore-version,remove,restore}` 分别追加补充、改学科、回退、移出与恢复。回退时带预览中的 `hash` 与版本 `id`。移出保留原文件和进度。
+- `GET /api/explore?notePath=…` 每次从库中读取原文件，`readingTitle` 优先用原笔记标题，`text` 是自动区，`manual` 是手写补充，`hash` 对应整篇原文。`POST /api/notes/open` 只使用 `{ notePath }`，严格核对登记路径和视频身份，再由 macOS 调用 Obsidian。成功返回 `{ ok: true }` 表示系统已接受打开请求。客户端不能指定程序、库路径或 URI。
 - `POST /api/notes/subject-merge` 先提交 `{from,to}` 或 `{undo:true}` 预览，确认时带回 `token` 和 `apply:true`，名单或正文发生变化返回冲突。仅撤销最近一次合并中仍属于目标学科的原成员。`POST /api/notes/alias` 用 `{from,to}` 指定以后收录的归属，空目标解除别名。
 - `GET /api/maintenance/issues` 返回材料问题、学科和已移出记录。`POST /api/maintenance/repair` 指定 `notePath` 与 `part`，可选 `transcript/timeline/keywords/cards/summary`。默认预览，`apply:true` 执行。补卡仅调整生成区的编号和内容，手写区标记缺失、重复或倒置时停止。
 - `POST /api/ask` 提交 `question` 发起问答，`notePaths` 选 2～5 篇对照，`mode: "recap"` 选 1～5 篇深入回顾。返回 `sources`，模型不可用时返回 `offline:true` 和本地材料。`POST /api/notes/comparison` 保存对照。`GET /api/recaps` 以 `period=week|month|year` 及可选的 `date=YYYY-MM-DD` 读取，`POST /api/recaps` 保存本地回顾，附选篇与答案时单独保存深入回顾。

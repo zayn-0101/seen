@@ -76,10 +76,10 @@ export function matchesNote(text, row, { strict = false } = {}) {
   return expected ? id === expected || (!strict && !id) : !strict || parsed.title === row.title
 }
 
-export async function readRegistered(vaultPath, row) {
+export async function readRegistered(vaultPath, row, options) {
   const file = await readVaultText({ vaultPath, relPath: row.notePath })
   if (!file.ok) throw new Error(file.error)
-  if (!matchesNote(file.text, row)) throw new Error('笔记与登记的视频身份不一致')
+  if (!matchesNote(file.text, row, options)) throw new Error('笔记与登记的视频身份不一致')
   return file.text
 }
 

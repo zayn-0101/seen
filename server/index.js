@@ -11,7 +11,8 @@ import { existsSync } from 'node:fs'
 import { join, dirname, extname, normalize, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { promisify } from 'node:util'
 import { atomicWrite } from '../core/lib/state.js'
 import { apply } from '../core/lib/index.js'
 import { DEFAULTS, resolveConfig } from '../core/lib/config.js'
@@ -398,7 +399,7 @@ const studyWrites = new Map([
   ['/api/recaps','save-recap'], ['/api/notes/comparison','comparison']
 ])
 
-const READ_ONLY_POSTS = new Set(['/api/ask', '/api/check', '/api/llm/models', '/api/llm/test', '/api/vault/probe'])
+const READ_ONLY_POSTS = new Set(['/api/ask', '/api/check', '/api/llm/models', '/api/llm/test', '/api/vault/probe', '/api/notes/open'])
 
 async function serveStatic(req, res, pathname) {
   const safe = pathname === '/' ? '/index.html' : pathname
@@ -434,6 +435,23 @@ const server = createServer(async (req, res) => {
       if (problem) return json(res, problem.status, { ok: false, error: problem.error })
       if (req.method === 'POST' && engine.isReadOnly() && !READ_ONLY_POSTS.has(pathname)) {
         return json(res, 409, { ok: false, error: engine.getConfig().readOnlyMessage })
+      }
+    }
+
+    // 内嵌浏览器可能不支持自定义协议。仅用户点击后由系统打开核对过的原文件。
+    if (pathname === '/api/notes/open' && req.method === 'POST') {
+      const { notePath } = await readBody(req)
+      let uri
+      try {
+        uri = await engine.study.read('obsidian', { notePath })
+      } catch (error) {
+        return json(res, 409, { error: error.message })
+      }
+      try {
+        await promisify(execFile)('open', ['-b', 'md.obsidian', uri], { timeout: 5000 })
+        return json(res, 200, { ok: true })
+      } catch {
+        return json(res, 503, { error: '无法启动 Obsidian，请确认本机已安装并能打开笔记库。' })
       }
     }
 

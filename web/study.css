@@ -260,32 +260,211 @@
   font-size: 14px;
 }
 #reading {
-  width: min(800px, 95vw);
-  max-height: 90dvh;
+  --gutter: clamp(18px, 4vw, 54px);
+  width: min(840px, 96vw);
+  max-width: 96vw;
+  max-height: 92dvh;
+  overscroll-behavior: contain;
+  scroll-padding-top: 68px;
   background: var(--bg);
   border: 1px solid var(--line);
-  border-radius: 20px;
-  padding: 0 4vw 32px;
+  border-radius: 18px;
+  padding: 0;
 }
 #reading::backdrop {
   background: rgb(13 32 21 / 0.48);
 }
-#reading form {
-  height: 30px;
-  position: sticky;
-  top: 12px;
-  text-align: right;
-  pointer-events: none;
+.reader-bar,
+#readerControls {
+  display: flex;
+  align-items: center;
+  gap: clamp(10px, 2vw, 20px);
 }
-#reading form button {
-  pointer-events: auto;
+.reader-bar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 10px var(--gutter);
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+}
+.reader-bar strong {
+  color: var(--muted);
+  white-space: nowrap;
+}
+#readerControls {
+  margin-left: auto;
+  font-size: 13px;
+}
+.reader-reload,
+.reader-open {
+  padding: 8px 0;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  text-decoration: none;
+}
+.reader-open {
+  color: var(--success);
+  font-weight: 600;
+}
+.reader-open::after,
+.note-wiki::after {
+  content: ' ↗';
+  font-size: .85em;
+}
+.reader-open:hover,
+.reader-reload:hover {
+  color: var(--accent-ink);
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.reader-close {
   border-radius: 50%;
+  flex: none;
   width: 34px;
   height: 34px;
   background: var(--surface);
   border: 1px solid var(--line);
   color: inherit;
   font-size: 20px;
+}
+#reader {
+  padding: 18px var(--gutter) 38px;
+}
+#reader .study-title {
+  font-size: clamp(23px, 2.4vw, 30px);
+  line-height: 1.45;
+  letter-spacing: -.02em;
+  margin-bottom: 16px;
+}
+.note-markdown {
+  font-size: 16px;
+  line-height: 1.85;
+  overflow-wrap: anywhere;
+  margin-block: 1.5em;
+}
+.note-markdown :is(h1,h2,h3,h4,h5,h6) {
+  font-weight: 650;
+  line-height: 1.55;
+  margin: 1.5em 0 .55em;
+  font-size: 1.1em;
+}
+.note-markdown :is(h1,h2) {
+  padding-top: 1.2em;
+  border-top: 1px solid var(--line);
+  font-size: 1.3em;
+}
+.note-markdown > :first-child {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+.note-markdown p {
+  margin: .6em 0;
+}
+.note-markdown :is(ol,ul) {
+  margin: .65em 0 1em;
+  padding-left: 1.45em;
+}
+.note-markdown li {
+  margin: .4em 0;
+}
+.note-markdown li::marker {
+  color: var(--success);
+}
+.note-markdown a {
+  color: var(--success);
+  text-underline-offset: .22em;
+  text-decoration-thickness: 1px;
+}
+.note-markdown a:hover {
+  color: var(--accent-ink);
+}
+.note-markdown .note-time {
+  font: 550 .86em var(--mono);
+  color: var(--accent-ink);
+  white-space: nowrap;
+  text-decoration: none;
+}
+.note-markdown blockquote,
+.note-callout {
+  margin: 1.1em 0;
+  padding: .15em 0 .15em 1.1em;
+  border-left: 3px solid var(--line-strong);
+}
+.note-markdown .note-callout {
+  background: var(--surface-soft);
+  border-radius: 0 10px 10px 0;
+  padding: .85em 1.25em;
+  border-color: var(--success);
+}
+.note-callout-title {
+  font-weight: 650;
+  color: var(--success);
+}
+.note-callout > :last-child {
+  margin-bottom: 0;
+}
+.note-callout summary {
+  cursor: pointer;
+}
+.note-markdown .note-warning {
+  border-color: var(--amber);
+  background: var(--amber-soft);
+}
+.note-warning .note-callout-title {
+  color: var(--amber);
+}
+.note-abstract p:has(> strong:only-child) {
+  margin: .75em 0 0;
+}
+.note-abstract p:has(> strong:only-child) + p {
+  margin-top: .05em;
+}
+.note-table {
+  overflow-x: auto;
+  margin-block: 1em;
+}
+.note-table table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: .94em;
+}
+.note-table :is(th, td) {
+  padding: .62em .85em;
+  border: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+  min-width: 5em;
+}
+.note-table th {
+  font-weight: 600;
+  background: var(--surface-soft);
+}
+.note-markdown code {
+  font: .9em/1.65 var(--mono);
+  background: var(--surface-soft);
+  padding: .12em .35em;
+  border-radius: .3em;
+}
+.note-markdown pre {
+  white-space: pre-wrap;
+  background: var(--surface-soft);
+  border-radius: 8px;
+  padding: .85em;
+}
+.note-markdown pre code {
+  padding: 0;
+}
+.note-markdown mark {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+.note-markdown hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 1.75em 0;
 }
 .changes {
   display: grid;
@@ -363,6 +542,20 @@
   }
 }
 @media (max-width: 650px) {
+  .reader-bar strong {
+    display: none;
+  }
+  #readerControls {
+    justify-content: space-between;
+    margin: 0;
+    flex: 1;
+  }
+  .note-markdown {
+    font-size: 15px;
+  }
+  .note-markdown .note-callout {
+    padding: .8em .9em;
+  }
   .feature:after {
     background-size: auto 180px;
     opacity: 0.25;

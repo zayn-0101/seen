@@ -1,3 +1,5 @@
+import { join } from 'node:path'
+import { spaceCjk } from './text.js'
 import { noteLink } from './review.js'
 import { dateKey } from './review-schedule.js'
 import { today, feedback, eligible, related, deck, grade, recap } from './learning.js'
@@ -146,7 +148,11 @@ export function createStudy({
       return { rows: rows.filter(eligible).map((r) => ({ ...r, preference: learning.notes?.[noteKey(r)] })) }
     if (action === 'recaps') return periodReview(rows, learning, args)
     const row = find(args.notePath)
-    const text = await readRegistered(vaultPath, row)
+    const text = await readRegistered(vaultPath, row, { strict: action === 'obsidian' })
+    if (action === 'obsidian') {
+      if (!/\.md$/i.test(row.notePath)) throw new Error('请检查 Obsidian 中的笔记文件格式')
+      return 'obsidian://open?path=' + encodeURIComponent(join(vaultPath, row.notePath))
+    }
     if (action === 'versions') {
       if (!args.id) return { versions: await versions.list(row) }
       const item = await versions.read(row, args.id)
@@ -156,6 +162,8 @@ export function createStudy({
       const archive = await archiveFor(vaultPath, row)
       const query = args.q || row.concepts[0] || row.keywords[0]
       return {
+        // 展示标题可能为了文件名截断，阅读时优先使用笔记保留的原题。
+        readingTitle: spaceCjk(parseNoteMarkdown(text).title) || row.title,
         row: { ...row, star: !!learning.notes?.[noteKey(row)]?.star },
         links: related(row, rows),
         manual: extractManualSection(text),

@@ -67,6 +67,14 @@ const os = require('node:os')
 const http = require('node:http')
 const { syncBuiltinESMExports } = require('node:module')
 os.homedir = () => process.env.SEEN_TEST_ROOT
+// 拦截系统打开请求，自动化测试不能操作用户正在使用的 Obsidian。
+const cp = require('node:child_process')
+const execFile = cp.execFile
+cp.execFile = (bin, args, options, done) => {
+  if (bin !== 'open') return execFile(bin, args, options, done)
+  require('node:fs').appendFileSync(process.env.SEEN_TEST_ROOT + '/open.jsonl', JSON.stringify(args) + '\\n')
+  done(null, '', '')
+}
 if (process.env.SEEN_TEST_RELEASE) {
   const originalFetch = globalThis.fetch
   globalThis.fetch = (input, options) => originalFetch(
@@ -122,6 +130,40 @@ syncBuiltinESMExports()
 function post(base, path, body = {}, headers = {}) {
   return fetch(base + path, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) })
 }
+
+test('阅读器重读 Obsidian 原文件，打开请求仅接受已登记且身份相符的笔记', async t => {
+  const f = await startFixture()
+  t.after(() => f.stop())
+  const notePath = '视频笔记/笔记/示例/示例视频.md'
+  const file = join(f.vault, notePath)
+  const path = '/api/notes/open'
+  const read = async () => (await fetch(f.base + '/api/explore?' + new URLSearchParams({ notePath }))).json()
+  await mkdir(dirname(file), { recursive: true })
+  const note = renderVideoNoteV5({ title: '示例视频', subject: '示例', summary: '第一版', contentQuality: 'full' })
+  await writeFile(file, note)
+  const first = await read()
+  assert.equal(first.readingTitle, '示例视频')
+  assert.match(first.text, /第一版/)
+  const edited = note.replace('第一版', '编辑后的正文').replace('<!-- MANUAL:START -->', '<!-- MANUAL:START -->\n- 手写 **想法**')
+  await writeFile(file, edited)
+  const next = await read()
+  assert.match(next.text, /编辑后的正文/)
+  assert.doesNotMatch(next.text, /手写|seen-meta/)
+  assert.match(next.manual, /手写/)
+  assert.notEqual(first.hash, next.hash)
+  assert.equal((await post(f.base, path, { notePath }, { Origin: 'https://other.example' })).status, 403)
+  for (const wrong of ['../不可读.md', '另一篇.md', 'https://example.org', '']) {
+    assert.equal((await post(f.base, path, { notePath: wrong })).status, 409)
+  }
+  const opened = await post(f.base, path, { notePath, vaultPath: '/tmp', url: 'https://other.example' })
+  assert.equal(opened.status, 200)
+  assert.equal(await readFile(file, 'utf8'), edited)
+  await writeFile(file, '普通私人笔记')
+  assert.equal((await post(f.base, path, { notePath })).status, 409)
+  const calls = (await readFile(join(f.root, 'open.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(calls, [['-b', 'md.obsidian', 'obsidian://open?path=' + encodeURIComponent(file)]])
+  assert.deepEqual(f.modelRequests.map(r => r.path), ['/v1/models'])
+})
 
 test('服务使用隔离数据：阻止跨站请求，模型密钥只发往匹配的服务', async t => {
   const f = await startFixture()
@@ -188,7 +230,9 @@ test('更新检查接口返回当前版本，关闭时明确标记', async t => 
   t.after(() => f.stop())
   const data = await (await fetch(f.base + '/api/update?force=1')).json()
   assert.equal(data.ok, true)
-  assert.match(data.current, /^\d+\.\d+\.\d+$/)
+  const pkg = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf8'))
+  assert.equal(data.current, pkg.version)
+  assert.match(data.current, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/)
   assert.equal(data.disabled, true)
   assert.equal(data.available, false)
   assert.equal(data.latest, '')

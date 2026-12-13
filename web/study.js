@@ -1,6 +1,7 @@
 import { toolsView } from './study-tools.js'
+import { renderMarkdown } from './markdown.js'
 
-// 系统颜色沿用网页主题，正文、输入和模型输出只用 textContent。
+// 阅读笔记使用本地 Markdown 视图。字幕、文件名和错误仍按纯文本显示。
 export function mount({
   api,
   el,
@@ -19,6 +20,7 @@ export function mount({
   const pending = $('pendingCard')
   const get = (path, params = {}) => api('/api/' + path + '?' + new URLSearchParams(params))
   const post = (path, data) => api('/api/' + path, { method: 'POST', body: JSON.stringify(data) })
+  const markdown = (text, options) => renderMarkdown(text, { el, obsidianUrl, ...options })
   const title = (text) => el('h1', 'study-title', text)
   const label = (text) => el('p', 'label', text)
   const day = (ms) =>
@@ -70,8 +72,30 @@ export function mount({
     for (const [value, text] of options) box.add(new Option(text, value, false, value === chosen))
     return box
   }
+  function openOriginal(notePath, cls = 'quiet') {
+    const a = link('在 Obsidian 中打开', obsidianUrl(notePath), cls)
+    a.removeAttribute('target')
+    a.onclick = async (event) => {
+      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+      event.preventDefault()
+      if (a.ariaBusy === 'true') return
+      a.ariaBusy = 'true'
+      try {
+        await post('notes/open', { notePath })
+      } catch (error) {
+        if (error.status === 503) {
+          a.onclick = null
+          a.textContent = '尝试用 Obsidian 链接打开'
+        }
+        warn(error)
+      } finally {
+        a.ariaBusy = 'false'
+      }
+    }
+    return a
+  }
   const drafts = new Map()
-  function reflection(notePath) {
+  function reflection(notePath, onSaved) {
     const input = el('textarea', 'thought')
     input.placeholder = '这次想到什么？写一句就好。'
     input.rows = 1
@@ -82,11 +106,13 @@ export function mount({
         input.focus()
         return
       }
-      await post('notes/reflection', { notePath, text: input.value })
-      drafts.delete(notePath)
-      input.value = ''
+      const text = input.value
+      await post('notes/reflection', { notePath, text })
+      if (drafts.get(notePath) === text) drafts.delete(notePath)
+      if (input.value === text) input.value = ''
       save.textContent = '已保存'
       setTimeout(() => (save.textContent = '写进笔记'), 1800)
+      if (onSaved) await onSaved()
     })
     return row(input, save)
   }
@@ -107,17 +133,19 @@ export function mount({
   let serial = 0,
     seq = 0,
     shortcut = null
-  async function open(notePath, q = '') {
+  dialog.addEventListener('close', () => { seq++ })
+  async function open(notePath, q = '', refresh = '') {
     const req = ++seq
     const data = await get('explore', { notePath, q })
     if (req !== seq) return
     const item = data.row
-    reader.replaceChildren(
-      label(item.subject + '　' + day(item.createdAt)),
-      title(item.title),
-      el('p', 'lead', item.summary)
-    )
-    const actions = row(link('打开原片', item.url), link('Obsidian', obsidianUrl(notePath)))
+    const renderNote = text => markdown(text, { frontmatter: true, notePath })
+    const readAgain = button('重新读取', () => open(notePath, q, 'reload'), 'reader-reload')
+    readAgain.title = '从 Obsidian 笔记库重新读取正文和补充'
+    $('readerControls').replaceChildren(readAgain, openOriginal(notePath, 'reader-open'))
+    const showManual = refresh === 'saved' || (refresh === 'reload' && reader.querySelector('.reader-manual')?.open)
+    reader.replaceChildren(label(item.subject + '　' + day(item.createdAt)), title(data.readingTitle || item.title))
+    const actions = row(link('打开原片', item.url))
     const slot = el('div')
     const gradeRow = async () => {
       const result = await get('reviews', { scope: 'card', all: '1', notePath })
@@ -147,8 +175,15 @@ export function mount({
       star.textContent = item.star ? '取消想记住' : '想记住'
     })
     actions.append(star)
-    reader.append(actions, reflection(notePath))
-    if (data.manual) reader.append(fold('我的补充', el('pre', 'reading-text', data.manual)))
+    reader.append(actions, reflection(notePath, async () => {
+      if (req === seq && dialog.open) await open(notePath, q, 'saved')
+    }))
+    if (data.manual) {
+      const manual = fold('我的补充', markdown(data.manual, { notePath }))
+      manual.classList.add('reader-manual')
+      manual.open = !!showManual
+      reader.append(manual)
+    }
     const evidence = data.evidence
     if (evidence)
       reader.append(
@@ -161,8 +196,7 @@ export function mount({
           )
         )
       )
-    const body = el('pre', 'reading-text', data.text.replace(/^---[\s\S]*?\n---\n/, ''))
-    reader.append(fold('阅读笔记', body))
+    reader.append(renderNote(data.text))
     if (data.transcript) {
       const source = el('pre', 'reading-text', data.transcript)
       const search = el('input', 'study-field')
@@ -227,8 +261,8 @@ export function mount({
               const diff = await get('notes/versions', { notePath, id: v.id })
               const box = el('div', 'changes')
               box.append(
-                group('当时', el('pre', 'reading-text', diff.previous)),
-                group('现在', el('pre', 'reading-text', diff.current))
+                group('当时', renderNote(diff.previous), fold('查看源文件', el('pre', 'reading-text', diff.previous))),
+                group('现在', renderNote(diff.current), fold('查看源文件', el('pre', 'reading-text', diff.current)))
               )
               link.after(
                 box,
@@ -281,10 +315,14 @@ export function mount({
       )
     )
     if (!dialog.open) dialog.showModal()
-    dialog.scrollTop = 0
+    if (refresh) {
+      readAgain.textContent = refresh === 'saved' ? '已保存' : '已重读'
+      setTimeout(() => (readAgain.textContent = '重新读取'), 1600)
+    } else dialog.scrollTop = 0
   }
 
   const tools = toolsView({
+    markdown,
     get,
     post,
     el,
@@ -335,6 +373,7 @@ export function mount({
         el('p', 'lead', item.answer || item.summary),
         row(
           button('展开看看', () => action('open'), 'solid'),
+          openOriginal(notePath),
           link('回到原片', item.url),
           button(data.star ? '已标记想记住' : '想记住', () => action(data.star ? 'unstar' : 'star')),
           button('换一条', () => action('next')),

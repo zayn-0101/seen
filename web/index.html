@@ -183,7 +183,14 @@
       </main>
     </div>
   </div>
-  <dialog id="reading" aria-label="笔记详情"><form method="dialog"><button type="submit" aria-label="关闭">×</button></form><article id="reader"></article></dialog>
+  <dialog id="reading" aria-label="笔记详情">
+    <form method="dialog" class="reader-bar">
+      <strong>阅读笔记</strong>
+      <div id="readerControls"></div>
+      <button class="reader-close" type="submit" aria-label="关闭" autofocus>×</button>
+    </form>
+    <article id="reader"></article>
+  </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <dialog id="settingsDialog" class="settings-dialog">
@@ -237,6 +244,6 @@
       </div>
     </form>
   </dialog>
-  <script src="/app.js"></script>
+  <script type="module" src="/app.js"></script>
 </body>
 </html>

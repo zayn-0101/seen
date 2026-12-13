@@ -1,5 +1,6 @@
 // 低频操作与日常翻卡分离。
 export function toolsView({
+  markdown,
   get,
   post,
   el,
@@ -41,7 +42,7 @@ export function toolsView({
         if (notePaths.length < 2 || notePaths.length > 5) throw new Error('请选择 2～5 篇')
         output.replaceChildren(label('正在整理各篇的观点和依据…'))
         const data = await post('ask', { notePaths })
-        output.replaceChildren(el('p', 'reading-text', data.answer))
+        output.replaceChildren(markdown(data.answer))
         for (const source of data.sources)
           output.append(noteButton(source, source.evidence?.text || source.snippet))
         if (data.offline) return
@@ -261,7 +262,7 @@ export function toolsView({
         button('深入回顾', async () => {
           const response = await post('ask', { notePaths, mode: 'recap' })
           result.replaceChildren(
-            el('p', 'reading-text', response.answer),
+            markdown(response.answer),
             ...response.sources.map((s) => noteButton(s, s.evidence?.text || s.snippet))
           )
           if (!response.offline)
