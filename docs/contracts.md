@@ -1,5 +1,11 @@
 # 模块接口契约
 
+## 本机外观
+
+- `web/themes.js` 是网页和菜单栏面板共用的内置色板。默认「松林暖白」跟随系统，主题和明暗模式独立选择。网页首屏使用本机保存的选择，缺失或不合法时回到默认。
+- `POST /api/appearance` 接受 `{ theme, mode }`。仅接受内置主题标识和 `system`、`light`、`dark`。只将这两个字段保存到本机 `ui.json` 的 `appearance`，与学习档案和 Obsidian 库无关。只读时可在当前页面预览，禁止写入。
+- 保存成功返回 `{ appearance, revision }` 并广播 `appearance` 事件。完整状态快照包含 `appearance` 和 `appearanceRevision`。序号只对本次服务有效，重连后按新快照同步。`GET /api/status?view=menubar` 另附所选主题的浅色、深色面板用色，供菜单栏随状态刷新。
+
 ## 数据与恢复预览
 
 - `GET /api/storage/preview` 和 `node scripts/storage-preview.mjs` 只读，检查当前库与 v2 登记。返回 `mode`、`counts`、`issues`、`rehearsal`。只报告数量、固定提示、校验结果和估算字节数。禁止返回原文、个人标记、文件路径、凭据和序列化档案。检查接口没有写入参数。网页另有 `device` 汇总设备模式、代次、最近序号、校验码和确认时间。
@@ -29,6 +35,7 @@
 
 保留本机 API、状态 v2 和笔记格式 4/5。笔记以已登记的 `notePath` 寻址。学习模块 GET 不写库、不调用模型。写入冲突返回明确错误。
 
+- `GET /api/status` 的完整快照包含 `appVersion`，取自根目录 `package.json`，即使停用更新检查也可在「设置 → 关于」查看当前版本。
 - `GET /api/status?view=menubar` 返回精简状态和模型是否配置。`status.today.capture` 表示收录模式允许自动采样，仍需同时满足正在轮询、有写权限。`#preferences` 直接定位到收录偏好。
 - `GET /api/preferences` 和 `POST /api/preferences` 使用 `{mode,authors,muted}`，模式为 `smart`、`authors` 或 `manual`。指定作者至少一人。
 - `GET /api/today` 返回当日条目、关联和探索问题。`POST /api/today/feedback` 接受 `{ notePath, action }`，`action` 可取 `open/seen/next/star/unstar/quiet/resume`。`seen` 消除提示，`open` 才计入重温记录。

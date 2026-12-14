@@ -1,0 +1,179 @@
+/* 首页与阅读器使用同一个半明半暗的外观入口。 */
+.open-appearance {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  background: transparent;
+  color: var(--muted);
+  border: 0;
+  border-radius: 50%;
+}
+.open-appearance::before {
+  content: "";
+  width: 14px;
+  height: 14px;
+  border: 1.6px solid currentColor;
+  border-radius: 50%;
+  background: linear-gradient(90deg, currentColor 50%, transparent 50%);
+}
+.open-appearance:hover {
+  background: var(--surface-soft);
+  color: var(--accent-ink);
+}
+#appearancePanel fieldset {
+  margin: 0;
+  padding: 0;
+  border: none;
+  min-inline-size: 0;
+}
+#appearancePanel fieldset + fieldset { margin-top: 20px; }
+#appearancePanel legend {
+  font-weight: 600;
+  padding: 0;
+  margin-bottom: 9px;
+}
+#appearancePanel label {
+  display: flex;
+  align-items: center;
+  position: relative;
+  cursor: pointer;
+  font-size: 13px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+}
+/* 保留原生单选按钮的键盘行走与读屏语义。 */
+#appearancePanel input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  clip-path: inset(50%);
+}
+#appearancePanel label:has(input:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.mode-switch {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 3px;
+  padding: 4px;
+  background: var(--surface-soft);
+  border-radius: 12px;
+}
+.mode-switch label {
+  min-height: 36px;
+  justify-content: center;
+  color: var(--muted);
+}
+.mode-switch label:hover { color: var(--ink); }
+.mode-switch label:has(:checked) {
+  color: var(--on-accent);
+  background: var(--accent);
+  font-weight: 600;
+}
+.theme-list {
+  display: grid;
+  gap: 7px;
+}
+#appearancePanel .theme-list label {
+  gap: 12px;
+  padding: 8px 14px 8px 9px;
+  border-color: var(--line);
+  border-radius: 12px;
+  font-weight: 550;
+}
+#appearancePanel .theme-list label:hover { border-color: var(--line-strong); }
+#appearancePanel .theme-list label:has(:checked) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
+  color: var(--accent-ink);
+}
+.theme-sample {
+  flex: none;
+  width: 98px;
+  height: 48px;
+  border-radius: 7px;
+  background-position: right bottom;
+  background-size: auto 100%;
+  background-repeat: no-repeat;
+  border-left: 17px solid var(--sample-nav);
+  outline: 1px solid rgb(120 128 118 / 16%);
+  outline-offset: -1px;
+}
+.theme-sample::before,
+.theme-sample::after {
+  content: "";
+  display: block;
+  margin: 12px 0 0 7px;
+  width: 30%;
+  height: 3px;
+  background: var(--sample-text);
+  border-radius: 4px;
+}
+.theme-sample::after {
+  width: 22%;
+  height: 6px;
+  background: var(--sample-action);
+}
+.default-theme {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.theme-check {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 19px;
+  height: 19px;
+  margin-left: auto;
+  border-radius: 50%;
+  border: 1px solid var(--line-strong);
+}
+input:checked ~ .theme-check {
+  color: var(--on-accent);
+  border-color: var(--accent);
+  background: var(--accent);
+}
+input:checked ~ .theme-check::before {
+  content: "";
+  width: 8px;
+  height: 4px;
+  border: solid currentColor;
+  border-width: 0 0 2px 2px;
+  transform: translateY(-1px) rotate(-45deg);
+}
+#appearanceResult {
+  flex: 1;
+  font-size: 12px;
+  color: var(--muted);
+}
+#appearanceResult.error { color: var(--red); }
+@media (pointer: coarse) {
+  .open-appearance { width: 44px; height: 44px; }
+  .mode-switch label { min-height: 44px; }
+}
+@media (max-width: 440px) {
+  .settings-head { gap: 6px; }
+  .settings-switch button { font-size: 12px; padding-inline: 2px; }
+  #appearancePanel .theme-list label { gap: 8px; padding-right: 10px; }
+  .theme-sample { width: 78px; height: 40px; border-left-width: 13px; }
+  .theme-sample::before { margin-top: 9px; }
+  .theme-sample::after { margin-top: 9px; }
+  #appearancePanel .settings-actions { gap: 4px; }
+  #appearancePanel .button { padding-inline: 9px; }
+  #appearanceResult { font-size: 11px; }
+  .reader-bar { gap: 4px; }
+  #readerControls { gap: 5px; font-size: 12px; }
+}
+@media (max-width: 358px) {
+  .reader-bar { padding-inline: 10px; }
+}
+@media (forced-colors: active) {
+  #appearancePanel label:has(:checked) { outline: 2px solid Highlight; }
+}

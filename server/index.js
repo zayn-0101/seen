@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
+import { appearanceCss, colorWoodland, defaultAppearance, menuAppearance, parseAppearance } from '../web/themes.js'
 import { atomicWrite } from '../core/lib/state.js'
 import { apply } from '../core/lib/index.js'
 import { previewStorage } from '../core/lib/storage-preview.js'
@@ -111,6 +112,9 @@ const ui = {
   ...(await readJson(uiPath, {})),
 }
 if (!Number.isFinite(Number(ui.pollIntervalMs))) ui.pollIntervalMs = 15000
+ui.appearance = parseAppearance(ui.appearance) || defaultAppearance
+// 只用于同一服务中多个窗口的响应排序，和学习档案无关。
+let appearanceRevision = 0
 
 // 先判定笔记库是否需要恢复，再连接模型。恢复预览不依赖网络。
 const llm = createLlmClient({})
@@ -321,6 +325,9 @@ async function snapshot() {
   return {
     ...data,
     refreshingHistory,
+    appearance: ui.appearance,
+    appearanceRevision,
+    appVersion: APP_VERSION,
     status: { ...data.status, lastForeground },
     update: updateInfo.available ? { ...updateInfo, current: APP_VERSION } : null,
     llm: {
@@ -409,7 +416,7 @@ const studyWrites = new Map([
 let storagePreview = null
 const READ_ONLY_POSTS = new Set(['/api/storage/prepare', '/api/storage/confirm', '/api/ask', '/api/check', '/api/llm/models', '/api/llm/test', '/api/vault/probe', '/api/notes/open'])
 
-async function serveStatic(req, res, pathname) {
+async function serveStatic(res, { pathname, searchParams }) {
   const safe = pathname === '/' ? '/index.html' : pathname
   const file = normalize(join(webRoot, safe))
   if (relative(webRoot, file).startsWith('..')) { json(res, 403, { error: 'forbidden' }); return }
@@ -427,8 +434,17 @@ async function serveStatic(req, res, pathname) {
       '.ico': 'image/vnd.microsoft.icon',
       '.webmanifest': 'application/manifest+json; charset=utf-8',
     }
+    let content = await readFile(file)
+    if (safe === '/index.html') {
+      // 首屏直接采用已保存的明暗模式，不等脚本、模型或学习资料载入。
+      const { theme, mode } = ui.appearance
+      const style = `<style id="appearance" data-theme="${theme}" data-mode="${mode}">${appearanceCss(ui.appearance)}</style>`
+      content = content.toString().replace('<!-- appearance -->', style)
+    } else if (safe === '/woodland.svg') {
+      content = colorWoodland(content.toString(), { theme: searchParams.get('theme'), mode: searchParams.get('mode') })
+    }
     res.writeHead(200, { 'Content-Type': types[ext] || 'application/octet-stream', 'Cache-Control': 'no-store, must-revalidate' })
-    res.end(await readFile(file))
+    res.end(content)
   } catch {
     json(res, 404, { error: 'not found' })
   }
@@ -496,9 +512,23 @@ const server = createServer(async (req, res) => {
       }
     }
 
+    if (pathname === '/api/appearance' && req.method === 'POST') {
+      const appearance = parseAppearance(await readBody(req))
+      if (!appearance) return json(res, 400, { error: '请选择内置主题和有效的明暗模式' })
+      saveUi({ ...ui, appearance })
+      ui.appearance = appearance
+      const revision = ++appearanceRevision
+      broadcast({ type: 'appearance', data: appearance, revision, at: Date.now() })
+      return json(res, 200, { appearance, revision })
+    }
+
     if (pathname === '/api/status' && req.method === 'GET') {
       if (url.searchParams.get('view') === 'menubar') {
-        return json(res, 200, { status: await engine.getStatus({ compact: true }), llm: { configured: llmSource !== 'none' } })
+        return json(res, 200, {
+          status: await engine.getStatus({ compact: true }),
+          llm: { configured: llmSource !== 'none' },
+          appearance: menuAppearance(ui.appearance),
+        })
       }
       return json(res, 200, await snapshot())
     }
@@ -936,7 +966,7 @@ const server = createServer(async (req, res) => {
     }
 
     if (pathname.startsWith('/api/')) return json(res, 404, { error: 'not found' })
-    return await serveStatic(req, res, pathname)
+    return await serveStatic(res, url)
   } catch (error) {
     const status = Number(error?.statusCode) || 500
     if (status >= 500) console.error('request error:', error)

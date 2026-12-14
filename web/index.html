@@ -11,18 +11,20 @@
   <link rel="manifest" href="/site.webmanifest">
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/study.css">
+  <link rel="stylesheet" href="/appearance.css">
+  <!-- appearance -->
 </head>
 <body>
   <a class="skip-link" href="#main">跳至主要内容</a>
   <div id="updateBanner" class="update-banner" hidden>
     <span id="updateText" class="update-text"></span>
     <a id="updateLink" class="update-link" href="#" target="_blank" rel="noreferrer">查看更新</a>
-    <button id="updateClose" class="update-close" type="button" aria-label="关闭提示">×</button>
+    <button id="updateClose" class="icon-close" type="button" aria-label="关闭更新提示"></button>
   </div>
   <div id="vaultBanner" class="vault-banner" role="alert" hidden>
     <span id="vaultText" class="vault-text"></span>
     <button id="vaultRetry" class="vault-retry" type="button">重新检测</button>
-    <button id="vaultClose" class="vault-close" type="button" aria-label="关闭提示">×</button>
+    <button id="vaultClose" class="icon-close" type="button" aria-label="关闭笔记库提示"></button>
   </div>
   <div class="app-shell">
     <aside class="sidebar" aria-label="主导航">
@@ -31,30 +33,45 @@
         <span class="brand-text"><strong>拾影</strong><span>Seen</span></span>
       </a>
       <nav class="sidebar-nav" aria-label="页面导航">
-        <a href="#today" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v2m0 14v2M3 12h2m14 0h2M5.6 5.6 7 7m10 10 1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0Z"/></svg><span>今天</span></a>
-        <a href="#cards" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 8h16v12H5zM2 16V4h15M9 12h8m-8 4h5"/></svg><span>轻复习</span></a>
-        <a href="#knowledge" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5q5-2 9 1 4-3 9-1v14q-5-2-9 1-4-3-9-1zM12 6v14"/></svg><span>知识库</span></a>
-        <a href="#explore" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM16 8l-2.5 5.5L8 16l2.5-5.5z"/></svg><span>探索</span></a>
-        <a href="#recaps" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v16H4zM4 10h16M8 3v4m8-4v4M8 14h3m2 0h3"/></svg><span>回顾</span></a>
-        <a href="#workspace" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14l3 11v4H2v-4zM3 14h5l2 3h4l2-3h5M12 2v9m-3-3 3 3 3-3"/></svg><span>收录与处理</span></a>
-        <a href="#pending" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4zM8 12l3 3 6-7"/></svg><span>待确认</span></a>
-        <a href="#repair" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h10l5 5v11H4zM9 14h6m-3-3v6"/></svg><span>材料补全</span></a>
-        <a href="#removed" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8v12h16V8M3 4h18v4H3zM9 12h6"/></svg><span>已移出</span></a>
-        <button id="navSettings" class="nav-link" type="button">
-          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M9.9 3.8h4.2l.45 1.9c.4.15.8.3 1.16.52l1.68-1.04 2.97 2.97-1.04 1.68c.22.37.37.76.52 1.16l1.9.45v4.2l-1.9.45c-.15.4-.3.8-.52 1.16l1.04 1.68-2.97 2.97-1.68-1.04c-.37.22-.76.37-1.16.52l-.45 1.9H9.9l-.45-1.9a6.5 6.5 0 0 1-1.16-.52l-1.68 1.04-2.97-2.97 1.04-1.68a6.5 6.5 0 0 1-.52-1.16l-1.9-.45v-4.2l1.9-.45c.15-.4.3-.8.52-1.16L3.64 8.15l2.97-2.97 1.68 1.04c.37-.22.76-.37 1.16-.52L9.9 3.8Z" transform="translate(0 -1.5) scale(1 .95)"/><circle cx="12" cy="12" r="3"/></svg><span>设置</span>
-        </button>
-        <button id="navUpdate" class="nav-link" type="button" title="检查更新" aria-label="检查更新">
-          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 16.5V4.5m0 0 4.5 4.5M12 4.5 7.5 9M4.5 19.5h15"/></svg><span id="navUpdateLabel">更新</span><span id="updateDot" class="nav-badge hidden" aria-hidden="true"></span>
-        </button>
+        <div class="nav-group" role="group" aria-labelledby="learnLabel">
+          <span id="learnLabel" class="nav-heading">日常学习</span>
+          <a href="#today" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v2m0 14v2M3 12h2m14 0h2M5.6 5.6 7 7m10 10 1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0Z"/></svg><span>今天</span></a>
+          <a href="#cards" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 8h16v12H5zM2 16V4h15M9 12h8m-8 4h5"/></svg><span>轻复习</span></a>
+          <a href="#recaps" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v16H4zM4 10h16M8 3v4m8-4v4M8 14h3m2 0h3"/></svg><span>回顾</span></a>
+        </div>
+        <div class="nav-group" role="group" aria-labelledby="notesLabel">
+          <span id="notesLabel" class="nav-heading">我的笔记</span>
+          <a href="#knowledge" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5q5-2 9 1 4-3 9-1v14q-5-2-9 1-4-3-9-1zM12 6v14"/></svg><span>知识库</span></a>
+          <div class="capture-link">
+            <a href="#workspace" class="nav-link"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14l3 11v4H2v-4zM3 14h5l2 3h4l2-3h5M12 2v9m-3-3 3 3 3-3"/></svg><span>收录</span></a>
+            <a id="pendingShortcut" href="#pending" hidden></a>
+          </div>
+        </div>
       </nav>
-      <div class="sidebar-foot" role="status" aria-live="polite"><span id="connectionDot" class="sidebar-dot" aria-hidden="true"></span><span id="connectionLabel">正在连接</span></div>
+      <div class="sidebar-bottom">
+        <button id="navSettings" class="nav-link" aria-haspopup="dialog" type="button">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M9.9 3.8h4.2l.45 1.9c.4.15.8.3 1.16.52l1.68-1.04 2.97 2.97-1.04 1.68c.22.37.37.76.52 1.16l1.9.45v4.2l-1.9.45c-.15.4-.3.8-.52 1.16l1.04 1.68-2.97 2.97-1.68-1.04c-.37.22-.76.37-1.16.52l-.45 1.9H9.9l-.45-1.9a6.5 6.5 0 0 1-1.16-.52l-1.68 1.04-2.97-2.97 1.04-1.68a6.5 6.5 0 0 1-.52-1.16l-1.9-.45v-4.2l1.9-.45c.15-.4.3-.8.52-1.16L3.64 8.15l2.97-2.97 1.68 1.04c.37-.22.76-.37 1.16-.52L9.9 3.8Z" transform="translate(0 -1.5) scale(1 .95)"/><circle cx="12" cy="12" r="3"/></svg><span>设置</span>
+          <span id="updateDot" class="nav-badge hidden" role="img" aria-label="有新版本"></span>
+        </button>
+        <div class="sidebar-foot" role="status" aria-live="polite"><span id="connectionDot" class="sidebar-dot" aria-hidden="true"></span><span id="connectionLabel">正在连接</span></div>
+      </div>
     </aside>
 
     <div class="workspace-shell">
       <header class="topbar">
         <div class="breadcrumb"><span>拾影</span><span aria-hidden="true">/</span><strong>今天</strong></div>
+        <nav class="section-nav" data-section="knowledge" aria-label="知识库" hidden>
+          <a href="#knowledge">全部笔记</a>
+          <a href="#explore">探索</a>
+          <a href="#removed">已移出</a>
+        </nav>
+        <nav class="section-nav" data-section="workspace" aria-label="收录" hidden>
+          <a href="#workspace">收录与处理</a>
+          <a href="#pending">待确认</a>
+          <a href="#repair">材料补全</a>
+        </nav>
         <div class="top-actions">
-          <button id="llmPill" class="pill neutral pill-button" type="button" title="点击打开模型设置">LLM 检测中</button>
+          <button type="button" class="open-appearance" aria-label="切换外观" title="切换外观" aria-haspopup="dialog"></button>
           <span id="readonlyPill" class="pill warn hidden" title="另一个 Seen 实例正在运行并持有状态锁">另一个实例占用中</span>
           <button id="toggle" class="toggle" type="button" aria-pressed="false">
             <span class="toggle-dot" aria-hidden="true"></span><span id="toggleLabel">启动轮询</span>
@@ -63,11 +80,23 @@
       </header>
 
       <main id="main" class="app" tabindex="-1">
-        <section id="study" aria-live="polite"></section>
-        <div id="workspace" hidden>
+        <section id="study" aria-live="polite"><p class="label">正在读取学习资料…</p></section>
+        <section id="pendingView" class="study-pane" hidden aria-labelledby="pendingTitle">
+          <h1 id="pendingTitle" class="study-title">待确认</h1>
+          <div id="pendingCard" hidden>
+            <p class="label">以下视频需要你确认，才会整理成笔记。</p>
+            <div id="pendingList" class="pending-list"></div>
+            <button id="pendingMore" type="button" class="button ghost pending-more" hidden>加载更多</button>
+          </div>
+          <p class="label pending-empty" role="status">目前没有需要确认的视频。</p>
+        </section>
+        <div id="captureView" hidden>
         <section class="intro" aria-labelledby="pageTitle">
-          <div><p class="eyebrow"></p><h1 id="pageTitle">收录与处理</h1><p class="intro-copy">自动识别依据前台停留，无法判断实际观看时长。</p></div>
-          <div class="intro-mark" aria-hidden="true"><span></span><i></i></div>
+          <div class="capture-title">
+            <h1 id="pageTitle">收录与处理</h1>
+            <button id="llmPill" class="pill neutral pill-button" type="button" title="点击打开模型设置" aria-haspopup="dialog">正在检测模型</button>
+          </div>
+          <p class="intro-copy">自动识别依据前台停留，无法判断实际观看时长。</p>
         </section>
 
         <div id="preferences"></div>
@@ -76,10 +105,11 @@
           <div class="manual-row">
             <div class="url-wrap">
               <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m10 14 4-4M8.25 16.75l-1 1a3.54 3.54 0 0 1-5-5l3.5-3.5a3.54 3.54 0 0 1 5 0M15.75 7.25l1-1a3.54 3.54 0 0 1 5 5l-3.5 3.5a3.54 3.54 0 0 1-5 0"/></svg>
-              <textarea id="manualUrl" class="url-input" rows="1" aria-label="视频链接或 B 站 BV 号" placeholder="粘贴 B站 / YouTube 链接或 B站 BV 号，抖音仅限精选页链接，每行一个" spellcheck="false"></textarea>
+              <textarea id="manualUrl" class="url-input" rows="1" aria-label="视频链接或 B 站 BV 号" aria-describedby="urlHint" placeholder="粘贴视频链接或 BV 号" spellcheck="false"></textarea>
             </div>
             <button id="scan" class="button primary" type="button">立即整理 <span aria-hidden="true">↗</span></button>
           </div>
+          <p class="hint" id="urlHint">支持 B 站、YouTube 和抖音精选页，每行一个链接。</p>
           <div class="control-row utility-row">
             <label class="field interval-field"><span>轮询间隔</span><span class="input-wrap"><input id="interval" type="number" min="2" max="600" step="1" value="15" aria-describedby="intervalHint"><span class="unit">秒</span></span></label>
             <button id="saveInterval" class="button text-button" type="button">保存</button>
@@ -124,14 +154,6 @@
             <div class="timeline"><div class="timeline-head"><span>最近活动</span><span id="lastPoll">尚未轮询</span></div><ol id="events" class="events"></ol></div>
           </section>
 
-          <section id="pendingCard" class="live-card pending-card" aria-labelledby="pendingTitle" hidden>
-            <div class="card-head">
-              <div><p class="section-kicker">NEEDS A DECISION</p><h2 id="pendingTitle">待确认</h2><p class="sub">系统不确定是不是知识视频；确认后才写笔记。</p></div>
-              <span id="pendingCount" class="state stopped">0 个</span>
-            </div>
-            <div id="pendingList" class="pending-list"></div>
-            <button id="pendingMore" type="button" class="button ghost pending-more" hidden>加载更多</button>
-          </section>
           <section id="failuresCard" class="live-card" aria-labelledby="failuresTitle" hidden>
             <div class="card-head">
               <div><p class="section-kicker">FAILED</p><h2 id="failuresTitle">失败记录</h2></div>
@@ -143,10 +165,10 @@
         </div>
 
         </div>
-        <section hidden id="knowledge" class="history-card" aria-labelledby="knowledgeTitle" tabindex="-1">
-          <div class="card-head history-head"><div><p class="section-kicker"></p><h2 id="knowledgeTitle">知识库</h2><p class="sub">一点一滴，留给未来的自己</p></div><span id="historyCount" class="history-count">0 个视频</span></div>
+        <section hidden id="libraryView" class="history-card" aria-labelledby="knowledgeTitle" tabindex="-1">
+          <div class="card-head history-head"><div><h1 id="knowledgeTitle">知识库</h1><p class="sub">一点一滴，留给未来的自己</p></div><span id="historyCount" class="history-count">0 个视频</span></div>
           <div class="history-tools">
-            <input id="historySearch" type="search" class="history-search" placeholder="搜索标题、学科、关键词…" autocomplete="off" />
+            <input id="historySearch" type="search" class="history-search" aria-label="搜索标题、学科、关键词" placeholder="搜索标题、学科、关键词…" autocomplete="off" />
             <select id="historySubject" class="history-subject" aria-label="按学科筛选">
               <option value="">全部学科</option>
             </select>
@@ -167,7 +189,7 @@
           <div id="conceptBrowse" class="concept-browse" hidden></div>
           <div id="tagBrowse" class="tag-browse" hidden></div>
           <div class="ask-bar">
-            <input id="askInput" type="text" class="ask-input" placeholder="问笔记库：例如「Obsidian 的双链和反链有什么区别？」" autocomplete="off" />
+            <input id="askInput" type="text" class="ask-input" aria-label="向笔记库提问" placeholder="向笔记库提问" autocomplete="off" />
             <button id="askButton" type="button" class="button ghost ask-button">提问</button>
           </div>
           <div id="askAnswer" class="ask-answer" hidden></div>
@@ -184,76 +206,123 @@
     </div>
   </div>
   <dialog id="reading" aria-label="笔记详情">
-    <form method="dialog" class="reader-bar">
-      <strong>阅读笔记</strong>
-      <div id="readerControls"></div>
-      <button class="reader-close" type="submit" aria-label="关闭" autofocus>×</button>
-    </form>
+    <header class="reader-head">
+      <form method="dialog" class="reader-bar">
+        <strong>阅读笔记</strong>
+        <div id="readerControls"></div>
+        <button type="button" class="open-appearance" aria-label="切换外观" title="切换外观" aria-haspopup="dialog"></button>
+        <button class="icon-close reader-close" type="submit" aria-label="关闭阅读笔记" autofocus></button>
+      </form>
+      <p id="readerNotice" class="reading-error" role="alert"></p>
+    </header>
     <article id="reader"></article>
   </dialog>
-  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <div id="toast" class="toast">
+    <span id="toastText" role="status" aria-live="polite"></span>
+    <button id="dismissToast" type="button" class="icon-close" aria-label="关闭提示"></button>
+  </div>
 
   <dialog id="settingsDialog" class="settings-dialog" aria-label="设置">
-    <div class="settings-switch" role="group" aria-label="设置分类">
-      <button id="showModel" type="button" aria-pressed="true" aria-controls="settingsForm">模型设置</button>
-      <button id="showStorage" type="button" aria-pressed="false" aria-controls="storagePanel">数据与恢复</button>
-    </div>
-    <form id="settingsForm" method="dialog">
-      <h2>模型与服务</h2>
-      <p id="settingsStatus" class="hint"></p>
-
-      <label class="field">
-        <span>供应商</span>
-        <select id="providerSelect"></select>
-      </label>
-
-      <label class="field">
-        <span>API Key</span>
-        <input id="apiKeyInput" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 API Key">
-      </label>
-
-      <label class="field">
-        <span>模型</span>
-        <select id="modelSelect"></select>
-      </label>
-      <div class="settings-row">
-        <button id="fetchModels" class="button ghost" type="button">获取模型列表</button>
-        <input id="customModel" type="text" placeholder="或直接输入模型 ID" spellcheck="false">
+    <header class="settings-head">
+      <div class="settings-switch" role="group" aria-label="设置分类">
+        <button id="showModel" type="button" aria-pressed="true" aria-controls="settingsForm">模型设置</button>
+        <button id="showStorage" type="button" aria-pressed="false" aria-controls="storagePanel">数据与恢复</button>
+        <button id="showAppearance" type="button" aria-pressed="false" aria-controls="appearancePanel">外观</button>
+        <button id="showAbout" type="button" aria-pressed="false" aria-controls="aboutPanel">关于</button>
       </div>
+      <button id="closeSettings" class="icon-close" type="button" aria-label="关闭设置"></button>
+    </header>
+    <form id="settingsForm" method="dialog">
+      <div class="settings-fields">
+        <h2>模型与服务</h2>
+        <p id="settingsStatus" class="hint"></p>
 
-      <label class="field">
-        <span>baseURL</span>
-        <input id="baseUrlInput" type="text" spellcheck="false" placeholder="https://…/v1">
-      </label>
+        <label class="field">
+          <span>供应商</span>
+          <select id="providerSelect"></select>
+        </label>
 
-      <label class="switch-row">
-        <input id="mnemonToggle" type="checkbox">
-        <span>写入 mnemon 记忆库</span>
-        <span id="mnemonHint" class="hint"></span>
-      </label>
+        <label class="field">
+          <span>API Key</span>
+          <input id="apiKeyInput" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 API Key">
+        </label>
 
-      <label class="switch-row">
-        <input id="settingsEditorPass" type="checkbox">
-        <span>发布前润色</span>
-        <span class="hint">多花一次模型调用，让摘要更顺</span>
-      </label>
+        <label class="field">
+          <span>模型</span>
+          <select id="modelSelect"></select>
+        </label>
+        <div class="settings-row">
+          <button id="fetchModels" class="button ghost" type="button">获取模型列表</button>
+          <input id="customModel" type="text" aria-label="自定义模型 ID" placeholder="输入模型 ID" spellcheck="false">
+        </div>
 
-      <p id="settingsResult" class="hint"></p>
+        <label class="field">
+          <span>baseURL</span>
+          <input id="baseUrlInput" type="text" spellcheck="false" placeholder="https://…/v1">
+        </label>
 
+        <label class="switch-row">
+          <input id="mnemonToggle" type="checkbox">
+          <span>写入 mnemon 记忆库</span>
+          <span id="mnemonHint" class="hint"></span>
+        </label>
+
+        <label class="switch-row">
+          <input id="settingsEditorPass" type="checkbox">
+          <span>发布前润色</span>
+          <span class="hint">多花一次模型调用，让摘要更顺</span>
+        </label>
+
+      </div>
+      <p id="settingsResult" class="hint" role="status"></p>
       <div class="settings-actions">
         <button id="testLlm" class="button ghost" type="button">测试连接</button>
         <span class="spacer"></span>
-        <button id="closeSettings" class="button quiet" type="button">关闭</button>
         <button class="button primary" type="submit">保存</button>
       </div>
     </form>
     <section id="storagePanel" hidden>
-      <h2>我的学习资料</h2>
-      <div id="storageResult" role="status" aria-live="polite"></div>
+      <div class="settings-fields">
+        <h2>我的学习资料</h2>
+        <div id="storageResult" role="status" aria-live="polite"></div>
+      </div>
       <div class="settings-actions">
         <button id="checkStorage" type="button" class="button ghost">重新检查</button>
         <span class="spacer"></span>
         <button id="closeStorage" type="button" class="button quiet">关闭</button>
+      </div>
+    </section>
+    <section id="appearancePanel" aria-label="外观" hidden>
+      <div class="settings-fields">
+        <fieldset id="appearanceModes">
+          <legend>明暗模式</legend>
+          <div class="mode-switch"></div>
+        </fieldset>
+        <fieldset id="appearanceThemes">
+          <legend>主题</legend>
+          <div class="theme-list"></div>
+        </fieldset>
+      </div>
+      <div class="settings-actions">
+        <span id="appearanceResult" role="status"></span>
+        <button id="resetAppearance" type="button" class="button quiet">恢复默认</button>
+        <button id="closeAppearance" type="button" class="button primary">完成</button>
+      </div>
+    </section>
+    <section id="aboutPanel" aria-label="关于拾影" hidden>
+      <div class="settings-fields">
+        <div class="about-brand">
+          <img src="/icons/squirrel.svg" width="48" height="48" alt="">
+          <div><h2>拾影 Seen</h2><span id="aboutVersion"></span></div>
+        </div>
+        <div class="about-update">
+          <div>
+            <strong>应用更新</strong>
+            <p id="aboutUpdateStatus" role="status">发现新版本时会在页面顶部提醒。</p>
+            <a id="aboutRelease" target="_blank" rel="noopener noreferrer" hidden>查看新版本 ↗</a>
+          </div>
+          <button id="navUpdate" type="button" class="button ghost">检查更新</button>
+        </div>
       </div>
     </section>
   </dialog>

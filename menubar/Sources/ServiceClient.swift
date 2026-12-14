@@ -1,7 +1,29 @@
 import Foundation
 
+/// 仅接收本机服务提供的两组 sRGB 色值。旧版服务没有此字段。
+struct PanelAppearance {
+    let mode: String
+    let light: [String: UInt32]
+    let dark: [String: UInt32]
+
+    init?(_ data: Any?) {
+        guard let values = data as? [String: Any],
+              let mode = values["mode"] as? String,
+              let light = values["light"] as? [String: String],
+              let dark = values["dark"] as? [String: String] else { return nil }
+        func rgb(_ hex: String) -> UInt32? {
+            guard hex.count == 7, hex.first == "#" else { return nil }
+            return UInt32(hex.dropFirst(), radix: 16)
+        }
+        self.mode = mode
+        self.light = light.compactMapValues(rgb)
+        self.dark = dark.compactMapValues(rgb)
+    }
+}
+
 /// 本地服务的只读快照（只解析面板需要的字段）。
 struct ServiceStatus {
+    var appearance: PanelAppearance?
     var polling = false
     var readOnly = false
     var ok = false
@@ -127,6 +149,7 @@ enum API {
               let ok = status["ok"] as? Bool else {
             throw ServiceError.badResponse("缺少有效的 status.ok 字段")
         }
+        result.appearance = PanelAppearance(root["appearance"])
         if let today = status["today"] as? [String: Any] {
             result.todayTitle = today["title"] as? String ?? ""
             result.todayHint = today["hint"] as? Bool ?? false

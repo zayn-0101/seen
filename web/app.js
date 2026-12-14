@@ -1,6 +1,7 @@
 /* global EventSource */
 import { renderMarkdown } from './markdown.js'
 import { setupStorage } from './storage.js'
+import { setupAppearance } from './appearance.js'
 
 const $ = (id) => document.getElementById(id)
 const state = {
@@ -126,11 +127,28 @@ function setPill(node, text, tone, title) {
 
 function showToast(message, stay = false) {
   const toast = $('toast')
-  toast.textContent = String(message || '')
+  // 原生模态框位于页面顶层。提示放入当前弹窗，才不会被遮罩挡住。
+  const host = $('settingsDialog').open ? $('settingsDialog') : document.querySelector('dialog[open]') || document.body
+  if (toast.parentElement !== host) host.append(toast)
+  $('toastText').textContent = String(message || '')
   toast.classList.add('show')
   clearTimeout(showToast.timer)
-  if (!stay) showToast.timer = setTimeout(() => toast.classList.remove('show'), 4200)
+  if (!stay) showToast.timer = setTimeout(hideToast, 4200)
 }
+
+function hideToast() {
+  clearTimeout(showToast.timer)
+  $('toast').classList.remove('show')
+}
+
+for (const dialog of document.querySelectorAll('dialog')) {
+  dialog.addEventListener('close', () => {
+    if (!dialog.contains($('toast'))) return
+    hideToast()
+    document.body.append($('toast'))
+  })
+}
+$('dismissToast').addEventListener('click', hideToast)
 
 function renderConnection(connected) {
   $('connectionDot').className = 'sidebar-dot ' + (connected ? 'online' : 'offline')
@@ -371,7 +389,7 @@ function renderSummary(data, stageText) {
     body.append(link)
   }
 
-  if (data.notePath && data.transcriptPath) {
+  if (data.notePath && data.transcriptPath && !state.snapshot?.status?.readOnly) {
     const action = el('button', 'button text-button', '用存档字幕重新整理')
     action.type = 'button'
     action.title = '使用本地字幕存档离线重跑总结，不重新抓取或转写'
@@ -611,9 +629,11 @@ function renderTags(rows) {
     return
   }
   const cloud = el('div', 'concept-cloud')
+  const readonly = Boolean(state.snapshot?.status?.readOnly)
   for (const item of themes) {
     const chip = el('button', 'concept-chip' + (item.name === tagActive ? ' active' : ''))
     chip.type = 'button'
+    chip.disabled = readonly
     chip.append(document.createTextNode(item.name), el('span', 'concept-count', String(item.count)))
     chip.addEventListener('click', () => {
       tagActive = tagActive === item.name ? '' : item.name
@@ -621,7 +641,9 @@ function renderTags(rows) {
     })
     cloud.append(chip)
   }
-  box.replaceChildren(el('p', 'concept-head', '共 ' + themes.length + ' 个主题标签，点一个可以合并到同义主题'), cloud)
+  box.replaceChildren(el('p', 'concept-head', '共 ' + themes.length + ' 个主题标签' +
+    (readonly ? '，只读时无法合并。' : '，点一个可以合并到同义主题')), cloud)
+  if (readonly) return
   const active = themes.find((item) => item.name === tagActive)
   if (!active) return
   const bar = el('div', 'tag-merge')
@@ -751,7 +773,9 @@ function renderQualityHint(history) {
     return
   }
   hint.hidden = false
-  hint.textContent = '有 ' + low.length + ' 篇笔记内容偏弱（质量 ≤2 分），可以点开用「存档字幕重新整理」或「重刷历史」再加工一次。'
+  const repair = el('a', '', '查看材料补全')
+  repair.href = '#repair'
+  hint.replaceChildren('有 ' + low.length + ' 篇笔记质量评分不超过 2 分。', repair)
 }
 
 function renderDuplicateNotes(groups = []) {
@@ -902,12 +926,18 @@ function stopStageClock() {
 function renderUpdate(update, options = {}) {
   const banner = $('updateBanner')
   const dot = $('updateDot')
+  const release = $('aboutRelease')
   if (!banner) return
   if (!update || !update.latest) {
     banner.hidden = true
+    if (!release.hidden) $('aboutUpdateStatus').textContent = '发现新版本时会在页面顶部提醒。'
+    release.hidden = true
     if (dot) dot.classList.add('hidden')
     return
   }
+  $('aboutUpdateStatus').textContent = '有新版本 v' + update.latest
+  release.href = update.url || 'https://github.com/zayn-0101/seen/releases'
+  release.hidden = false
   // 用户点过「关闭」的版本不再提示；手动点「检查更新」时强制显示
   let dismissed = ''
   try { dismissed = localStorage.getItem('seen.updateDismissed') || '' } catch { dismissed = '' }
@@ -917,35 +947,34 @@ function renderUpdate(update, options = {}) {
     return
   }
   banner.hidden = false
+  banner.dataset.latest = update.latest
   if (dot) dot.classList.remove('hidden')
   $('updateText').textContent = '发现新版本 v' + update.latest + '（当前 v' + (update.current || '') + '）'
-  $('updateLink').href = update.url || 'https://github.com/zayn-0101/seen/releases'
+  $('updateLink').href = release.href
 }
 
 async function checkForUpdates() {
   const button = $('navUpdate')
-  const label = $('navUpdateLabel')
-  if (!button || !label || button.disabled) return
-  const original = label.textContent
+  const status = $('aboutUpdateStatus')
+  if (button.disabled) return
   button.disabled = true
-  label.textContent = '检查中'
+  button.textContent = '检查中…'
   try {
     const data = await api('/api/update?force=1')
     if (data.disabled) {
-      showToast('更新检查已关闭（SEEN_DISABLE_UPDATE_CHECK=1）', true)
+      status.textContent = '本机已关闭更新检查。'
       return
     }
     if (data.available) {
-      renderUpdate({ ...data, current: data.current }, { ignoreDismissed: true })
-      showToast('发现新版本 v' + data.latest + '，可在顶部查看', true)
+      renderUpdate(data, { ignoreDismissed: true })
       return
     }
     renderUpdate(null)
-    showToast('已是最新版本 v' + (data.current || ''), true)
-  } catch (error) {
-    showToast('检查更新失败：' + error.message, true)
+    status.textContent = '已是最新版本。'
+  } catch {
+    status.textContent = '暂时无法检查更新，请稍后重试。'
   } finally {
-    label.textContent = original
+    button.textContent = '检查更新'
     button.disabled = false
   }
 }
@@ -965,14 +994,13 @@ function renderVaultBanner(vault) {
     return
   }
   banner.hidden = false
-  const reason = code === 'denied'
-    ? '没有「文稿文件夹」权限，笔记读不到也写不进去'
-    : code === 'missing'
-      ? '笔记库目录不存在'
-      : code === 'timeout'
-        ? '读取笔记库超时，多半是权限没给'
-        : '访问笔记库失败（' + code + '）'
-  $('vaultText').textContent = reason + '。打开 系统设置 → 隐私与安全性 → 文件与文件夹，给 Seen 打开「文稿文件夹」，然后点「重新检测」。'
+  banner.dataset.code = code
+  const help = {
+    denied: '拾影没有访问笔记库的权限。请在「系统设置 → 隐私与安全性 → 文件与文件夹」中允许 Seen 访问笔记所在目录。',
+    missing: '找不到笔记库。请确认目录仍在原位置，存放笔记的磁盘已连接。',
+    timeout: '读取笔记库超时。请确认笔记文件在本机可用，稍后重新检测。',
+  }
+  $('vaultText').textContent = help[code] || '暂时无法访问笔记库（' + code + '）。请检查笔记目录后重新检测。'
 }
 
 function renderFailures(failures) {
@@ -1001,7 +1029,7 @@ function renderFailures(failures) {
     item.appendChild(head)
     item.appendChild(el('p', 'failure-error', row.lastError || '未知错误'))
     const actions = el('div', 'failure-actions')
-    if (row.meta?.url || row.meta?.title) {
+    if (!state.snapshot?.status?.readOnly && (row.meta?.url || row.meta?.title)) {
       const retry = el('button', 'button text-button', '重试')
       retry.type = 'button'
       retry.addEventListener('click', () => retryFailure(row.key, retry))
@@ -1093,10 +1121,12 @@ function renderPending(items, count, hasMore) {
   state.pending = Array.isArray(items) ? items.slice() : []
   state.pendingCount = Number(count) || state.pending.length
   state.pendingHasMore = Boolean(hasMore)
-  card.hidden = state.pendingCount === 0
-  const countBadge = $('pendingCount')
-  countBadge.textContent = state.pendingCount + ' 个'
-  countBadge.className = 'state ' + (state.pendingCount > 0 ? 'warning' : 'stopped')
+  const shortcut = $('pendingShortcut')
+  const amount = state.pendingCount
+  shortcut.hidden = card.hidden = amount === 0
+  shortcut.textContent = amount > 99 ? '99+' : String(amount)
+  shortcut.title = amount + ' 个视频待确认'
+  shortcut.setAttribute('aria-label', shortcut.title)
   list.replaceChildren()
   for (const candidate of state.pending) {
     const row = el('div', 'pending-item')
@@ -1122,11 +1152,11 @@ function renderPending(items, count, hasMore) {
     const confirmLabel = candidate.processing ? '整理中…' : (candidate.lastError ? '重试整理' : '整理成笔记')
     const confirm = el('button', 'button primary', confirmLabel)
     confirm.type = 'button'
-    confirm.disabled = Boolean(candidate.processing)
+    confirm.disabled = Boolean(candidate.processing || state.snapshot?.status?.readOnly)
     confirm.addEventListener('click', () => pendingDecision(candidate.key, 'confirm', confirm))
     const ignore = el('button', 'button ghost pending-ignore', '以后都不自动整理')
     ignore.type = 'button'
-    ignore.disabled = Boolean(candidate.processing)
+    ignore.disabled = confirm.disabled
     ignore.addEventListener('click', () => pendingDecision(candidate.key, 'ignore', ignore))
     actions.append(confirm, ignore)
     row.append(actions)
@@ -1178,9 +1208,19 @@ function renderSnapshot(snap) {
   libraryRevision++
   conceptCache = null
   tagCache = null
+  const readonly = Boolean(snap.status?.readOnly)
+  if (readonly !== Boolean(state.snapshot?.status?.readOnly)) {
+    for (const id of ['scan', 'scanForce', 'manualUrl', 'interval', 'saveInterval', 'noteLayout', 'settingsEditorPass']) {
+      $(id).disabled = readonly
+    }
+    $('settingsForm').querySelector('[type=submit]').disabled = readonly
+    $('urlHint').textContent = readonly
+      ? '当前只能浏览，收录和修改设置已暂停。'
+      : '支持 B 站、YouTube 和抖音精选页，每行一个链接。'
+  }
   state.snapshot = snap
-  const pendingLink=document.querySelector('a[href="#pending"] span')
-  if(pendingLink) pendingLink.textContent='待确认'+(snap.pendingCount?' · '+snap.pendingCount:'')
+  appearance.setReadOnly(readonly)
+  $('aboutVersion').textContent = snap.appVersion ? '当前版本 v' + snap.appVersion : ''
   stopStageClock()
   state.events = Array.isArray(snap.events) ? snap.events.slice() : state.events
   renderToggle()
@@ -1257,6 +1297,7 @@ function stageForEvent(event) {
 
 function handleEvent(event) {
   if (!event || !event.type) return
+  if (event.type === 'appearance') return appearance.sync(event.data, event.revision)
   // 通知事件只给菜单栏应用消费；网页不需要显示。
   if (event.type === 'notification') return
   state.events.push(event)
@@ -1312,6 +1353,7 @@ function handleEvent(event) {
     showToast('笔记没有写入：' + String(event.data.hint || '笔记库不可访问'), true)
   }
   if (event.type === 'snapshot') {
+    appearance.sync(event.data.appearance, event.data.appearanceRevision)
     renderSnapshot(event.data)
     return
   }
@@ -1328,7 +1370,10 @@ function connect() {
   if (state.eventSource) state.eventSource.close()
   const source = new EventSource('/api/events')
   state.eventSource = source
-  source.onopen = () => renderConnection(true)
+  source.onopen = () => {
+    appearance.beginStream()
+    renderConnection(true)
+  }
   source.onmessage = (message) => {
     try { handleEvent(JSON.parse(message.data)) } catch { /* 忽略 */ }
   }
@@ -1619,6 +1664,10 @@ async function updateNoteType(data, select, status) {
       contentTypeDisplay: result.contentTypeDisplay,
       contentTypeLocked: result.contentTypeLocked === true,
     }
+    if (select.closest('#reader')) {
+      Object.assign(data, next)
+      status.textContent = (next.contentTypeLocked ? '已锁定 · ' : '自动判定 · ') + contentTypeDisplay(next)
+    }
     if (state.summary?.notePath === data.notePath) renderSummary(next, '类型已更新')
     if (Array.isArray(payload.history)) renderHistory(payload.history)
     const warnings = Array.isArray(result.warnings) ? result.warnings.filter(Boolean) : []
@@ -1633,6 +1682,7 @@ async function updateNoteType(data, select, status) {
 
 async function resummarizeNote(notePath, button) {
   if (!window.confirm('用这篇笔记的字幕存档重新整理？原笔记会先备份，「我的补充」会保留。')) return
+  const original = button.textContent
   button.disabled = true
   button.textContent = '重整理中…'
   try {
@@ -1645,12 +1695,13 @@ async function resummarizeNote(notePath, button) {
       const warnings = Array.isArray(result.warnings) ? result.warnings.filter(Boolean) : []
       showToast((result.message || '重整理完成') + (warnings.length ? '；' + warnings.join('；') : ''), warnings.length > 0)
       if (data.history) renderHistory(data.history)
+      return true
     }
   } catch (error) {
     showToast('重整理失败：' + (error?.message || error), true)
   } finally {
     button.disabled = false
-    button.textContent = '用存档字幕重新整理'
+    button.textContent = original
   }
 }
 
@@ -1756,7 +1807,8 @@ $('interval').addEventListener('keydown', (event) => { if (event.key === 'Enter'
 $('scan').addEventListener('click', () => scan(false))
 $('updateClose').addEventListener('click', () => {
   $('updateBanner').hidden = true
-  const latest = String($('updateText').textContent).match(/v([0-9.]+)/)?.[1] || ''
+  $('updateDot').classList.add('hidden')
+  const latest = $('updateBanner').dataset.latest
   if (latest) {
     try { localStorage.setItem('seen.updateDismissed', latest) } catch { /* 忽略 */ }
   }
@@ -1771,7 +1823,7 @@ $('vaultRetry').addEventListener('click', async () => {
     try { sessionStorage.removeItem('seen.vaultDismissed') } catch { /* 忽略 */ }
     renderSnapshot(data)
     const vault = data.vault || data.status?.vault || {}
-    showToast(vault.ok ? '笔记库已恢复' : '还是不行：' + (vault.code || '未知原因'), !vault.ok)
+    showToast(vault.ok ? '笔记库已恢复' : '仍然无法访问笔记库，请查看顶部提示。', !vault.ok)
   } catch (error) {
     showToast('检测失败：' + (error?.message || error), true)
   } finally {
@@ -1781,7 +1833,7 @@ $('vaultRetry').addEventListener('click', async () => {
 })
 $('vaultClose').addEventListener('click', () => {
   $('vaultBanner').hidden = true
-  const code = String(state.snapshot?.status?.vault?.code || '')
+  const code = $('vaultBanner').dataset.code
   if (code) {
     try { sessionStorage.setItem('seen.vaultDismissed', code) } catch { /* 忽略 */ }
   }
@@ -1809,9 +1861,10 @@ $('askButton')?.addEventListener('click', askLibrary)
 $('askInput')?.addEventListener('keydown', (event) => { if (event.key === 'Enter') askLibrary() })
 
 setInterval(updateStageClock, 1000)
-load()
+const appearance = setupAppearance({ $, el, api, showToast })
+const initialStatus = load()
 connect()
-handleSettingsHash()
+initialStatus.then(handleSettingsHash)
 
 // ---------------- 模型设置 ----------------
 const settingsState = { providers: [], groups: [] }
@@ -1891,12 +1944,41 @@ function currentForm() {
   }
 }
 
-const showSettingsSection = setupStorage({ $, api, el, closeSettingsDialog })
+const checkStorage = setupStorage({ $, api, el, closeSettingsDialog })
+const settingsTabs = document.querySelectorAll('.settings-switch button')
+let modelRequest = 0
+let modelLoaded = false
 
-async function openSettings(event) {
-  const modelButton = event?.currentTarget === $('llmPill')
+function showSettingsSection(tab) {
+  for (const button of settingsTabs) {
+    button.setAttribute('aria-pressed', String(button === tab))
+    const panel = $(button.getAttribute('aria-controls'))
+    panel.hidden = button !== tab
+    if (!panel.hidden) panel.querySelector('.settings-fields').scrollTop = 0
+  }
+  if (tab === $('showStorage')) checkStorage()
+  if (tab === $('showModel') && !modelLoaded) loadModelSettings()
+}
+
+function openSettings(event) {
+  const source = event?.currentTarget
+  const reason = state.snapshot?.status?.readOnlyReason
+  const recovery = reason?.startsWith('storage-') || reason === 'state-unreadable'
+  let tab = $('showModel')
+  if (source?.classList.contains('open-appearance')) tab = $('showAppearance')
+  else if (source !== $('llmPill') && recovery) tab = $('showStorage')
+  showSettingsSection(tab)
+  $('settingsDialog').showModal()
+  tab.focus({ preventScroll: true })
+}
+
+async function loadModelSettings() {
+  const request = ++modelRequest
+  $('settingsForm').inert = true
+  $('settingsStatus').textContent = '正在读取模型设置…'
   try {
     const data = await api('/api/llm')
+    if (request !== modelRequest) return
     settingsState.providers = data.providers || []
     settingsState.groups = data.groups || []
     renderProviderOptions()
@@ -1919,18 +2001,16 @@ async function openSettings(event) {
     }
 
     const mnemon = $('mnemonToggle')
-    mnemon.disabled = !data.mnemonAvailable || Boolean(data.mnemonDisabled)
+    mnemon.disabled = !data.mnemonAvailable || Boolean(data.mnemonDisabled || state.snapshot?.status?.readOnly)
     mnemon.checked = Boolean(data.enableMnemon)
+    if (state.snapshot?.status?.readOnly) $('settingsStatus').append('。只读模式，可测试连接，无法保存设置。')
     $('mnemonHint').textContent = data.mnemonDisabled ? '已由环境变量停用'
       : data.mnemonAvailable ? '开启后将新摘要写入本机 mnemon' : '未检测到 mnemon CLI'
 
-    const reason = state.snapshot?.status?.readOnlyReason
-    const storage = !modelButton &&
-      (reason?.startsWith('storage-') || reason === 'state-unreadable')
-    showSettingsSection(Boolean(storage))
-    $('settingsDialog').showModal()
-  } catch (error) {
-    showToast('读取设置失败：' + error.message)
+    modelLoaded = true
+    $('settingsForm').inert = false
+  } catch {
+    if (request === modelRequest) $('settingsStatus').textContent = '读取失败，点击「模型设置」重试。'
   }
 }
 
@@ -1971,6 +2051,7 @@ async function testCurrent() {
 
 async function saveSettings(event) {
   if (event) event.preventDefault()
+  if (state.snapshot?.status?.readOnly) return
   const form = currentForm()
   if (!form.baseURL || !form.model) {
     $('settingsResult').textContent = '请先确定 baseURL 和模型'
@@ -2006,9 +2087,14 @@ function updateNavigation() {
 
 $('llmPill').addEventListener('click', openSettings)
 $('navSettings').addEventListener('click', openSettings)
+for (const button of document.querySelectorAll('.open-appearance')) button.addEventListener('click', openSettings)
+for (const tab of settingsTabs) tab.addEventListener('click', () => showSettingsSection(tab))
+$('closeAppearance').addEventListener('click', closeSettingsDialog)
 $('navUpdate').addEventListener('click', checkForUpdates)
 $('closeSettings').addEventListener('click', closeSettingsDialog)
 $('settingsDialog').addEventListener('close', () => {
+  modelRequest++
+  modelLoaded = false
   $('apiKeyInput').value = ''
   if (location.hash === '#settings') {
     history.replaceState(null, '', location.pathname + location.search)
@@ -2023,5 +2109,7 @@ $('modelSelect').addEventListener('change', () => { $('customModel').value = '' 
 $('fetchModels').addEventListener('click', fetchModelList)
 $('testLlm').addEventListener('click', testCurrent)
 
-import('./study.js').then(({mount})=>mount({api,el,load,showToast,obsidianUrl,updateNoteType,resummarizeNote,types:CONTENT_TYPE_OPTIONS,state}))
+// 学习页首次绘制依赖只读状态与笔记库路径，和脚本并行加载。
+Promise.all([import('./study.js'), initialStatus])
+  .then(([{ mount }]) => mount({ api, el, load, showToast, obsidianUrl, updateNoteType, resummarizeNote, types: CONTENT_TYPE_OPTIONS, state }))
   .catch(error=>showToast('学习面板载入失败 · '+error.message,true))

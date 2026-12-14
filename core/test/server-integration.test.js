@@ -12,11 +12,12 @@ import { renderVideoNoteV5 } from '../lib/render.js'
 const serverEntry = resolve(dirname(fileURLToPath(import.meta.url)), '../../server/index.js')
 const fixtureKey = 'fixture-key-do-not-use'
 
-async function startFixture({ video = true, videoCount = 1, locked = false, release, envModel = false, orphan = false, damaged = false, mnemon = null, pendingCandidates = null } = {}) {
+async function startFixture({ video = true, videoCount = 1, locked = false, release, envModel = false, orphan = false, damaged = false, mnemon = null, pendingCandidates = null, ui = null } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'seen-server-test-'))
   const vault = join(root, 'vault')
   const stateDir = join(root, 'state')
   await Promise.all([mkdir(vault), mkdir(stateDir), mkdir(join(root, '.seen'))])
+  if (ui) await writeFile(join(stateDir, 'ui.json'), JSON.stringify(ui))
 
   const bin = join(root, 'bin')
   if (mnemon) {
@@ -225,6 +226,7 @@ test('空周不提前创建回顾文件，只读实例不写入笔记', async t 
   assert.equal((await post(readonly.base, '/api/reviews', { notePath: '视频笔记/笔记/示例/示例视频.md', rating: 'easy' })).status, 409)
   assert.equal((await post(readonly.base, '/api/reprocess')).status, 409)
   assert.equal((await post(readonly.base, '/api/config', { pollIntervalMs: 2000 })).status, 409)
+  assert.equal((await post(readonly.base, '/api/appearance', { theme: 'walnut', mode: 'dark' })).status, 409)
   // 模型列表只读外部服务，不写本地状态，只读实例也必须可用。
   assert.equal((await post(readonly.base, '/api/llm/models', { provider: 'fixture', baseURL: readonly.modelBase + '/v1', apiKey: '' })).status, 200)
   await assert.rejects(readFile(join(readonly.vault, '视频笔记', '视频索引.md')))
@@ -237,6 +239,8 @@ test('更新检查接口返回当前版本，关闭时明确标记', async t => 
   assert.equal(data.ok, true)
   const pkg = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf8'))
   assert.equal(data.current, pkg.version)
+  const status = await (await fetch(f.base + '/api/status')).json()
+  assert.equal(status.appVersion, pkg.version)
   assert.match(data.current, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/)
   assert.equal(data.disabled, true)
   assert.equal(data.available, false)
@@ -269,6 +273,43 @@ test('保存模型后，状态与下一次真实问答使用同一模型，同�
   const status = await (await fetch(f.base + '/api/status')).json()
   assert.equal(status.config.model, status.llm.model)
   assert.equal(status.config.provider, 'custom')
+})
+
+test('外观独立保存，首屏和菜单栏复用本机设置，不改轮询及其他偏好', async t => {
+  const f = await startFixture({ ui: { pollIntervalMs: 20000, appearance: { theme: 'unknown', mode: 'dark' } } })
+  t.after(() => f.stop())
+  const get = async path => (await fetch(f.base + path)).json()
+  const readUi = async () => JSON.parse(await readFile(join(f.stateDir, 'ui.json'), 'utf8'))
+  assert.deepEqual((await get('/api/status')).appearance, { theme: 'grove', mode: 'system' })
+  const choice = { theme: 'indigo', mode: 'dark' }
+  const result = await post(f.base, '/api/appearance', { ...choice, pollIntervalMs: 100, started: true })
+  assert.equal(result.status, 200)
+  const response = await result.json()
+  assert.deepEqual(response.appearance, choice)
+  assert.ok(response.revision > 0)
+  const saved = await readUi()
+  assert.deepEqual(saved.appearance, choice)
+  assert.equal(saved.pollIntervalMs, 20000)
+  assert.equal(saved.started, false)
+  const status = await get('/api/status')
+  assert.deepEqual(status.appearance, choice)
+  assert.equal(status.appearanceRevision, response.revision)
+  const compact = (await get('/api/status?view=menubar')).appearance
+  assert.equal(compact.theme, choice.theme)
+  assert.equal(compact.mode, choice.mode)
+  for (const path of ['/', '/index.html']) {
+    const html = await (await fetch(f.base + path)).text()
+    assert.match(html, /data-theme="indigo" data-mode="dark"/)
+    assert.ok(html.includes('--bg:' + compact.dark.bg))
+    assert.ok(!html.includes('prefers-color-scheme: dark'))
+  }
+  const svg = await (await fetch(f.base + '/woodland.svg?theme=indigo&mode=dark')).text()
+  assert.match(svg, /--sun:#[a-f0-9]{6}/)
+  assert.equal((await post(f.base, '/api/appearance', { theme: 'bad', mode: 'dark' })).status, 400)
+  assert.deepEqual(await readUi(), saved)
+  const next = await startFixture({ ui: saved })
+  t.after(() => next.stop())
+  assert.deepEqual((await (await fetch(next.base + '/api/status')).json()).appearance, choice)
 })
 
 test('菜单栏状态请求省略笔记和事件，默认接口仍提供完整历史', async t => {

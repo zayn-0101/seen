@@ -31,21 +31,40 @@ export function toolsView({
     input.setAttribute('aria-label', text)
     return input
   }
+  function switcher(name, options, value, choose) {
+    const bar = el('div', 'view-switch')
+    bar.setAttribute('role', 'group')
+    bar.setAttribute('aria-label', name)
+    for (const [key, text] of options) {
+      const item = button(text, () => choose(key), 'view-option')
+      item.setAttribute('aria-pressed', String(key === value))
+      bar.append(item)
+    }
+    return bar
+  }
   function compareBox() {
     const panel = el('div', 'comparison')
     const message = label('')
     const output = el('div')
     const send = button(
-      '对照阅读',
+      '开始对照',
       async () => {
         const notePaths = [...selection.keys()]
         if (notePaths.length < 2 || notePaths.length > 5) throw new Error('请选择 2～5 篇')
-        output.replaceChildren(label('正在整理各篇的观点和依据…'))
-        const data = await post('ask', { notePaths })
+        const loading = label('正在整理各篇的观点和依据…')
+        output.replaceChildren(loading)
+        let data
+        try {
+          data = await post('ask', { notePaths })
+        } catch (e) {
+          if (output.contains(loading)) output.replaceChildren(el('p', 'reading-error', e.message))
+          return
+        }
+        if (!output.contains(loading)) return
         output.replaceChildren(markdown(data.answer))
         for (const source of data.sources)
           output.append(noteButton(source, source.evidence?.text || source.snippet))
-        if (data.offline) return
+        if (data.offline || state.snapshot?.status?.readOnly) return
         output.append(
           button('保存到 Obsidian', async () => {
             const response = await post('notes/comparison', { notePaths, answer: data.answer })
@@ -56,9 +75,11 @@ export function toolsView({
       'solid'
     )
     const count = () => {
-      message.textContent = '选中 ' + selection.size + ' 篇，点击后将提交所选笔记的自动整理部分给模型'
+      message.textContent = '已选 ' + selection.size + ' 篇（可选 2～5 篇）。开始对照后只将自动整理的内容发给模型。'
       send.disabled = selection.size < 2
     }
+    message.setAttribute('role', 'status')
+    output.setAttribute('aria-live', 'polite')
     count()
     panel.append(row(message, send), output)
     const choose = (item) => {
@@ -86,17 +107,14 @@ export function toolsView({
     const { rows } = await get('explore')
     for (const key of selection.keys()) if (!rows.some((r) => r.notePath === key)) selection.delete(key)
     const draw = () => {
-      const nav = ['学科', '概念', '时间', '想记住', '对照阅读'].map((name) =>
-        button(
-          name,
-          () => {
-            view = name
-            draw()
-          },
-          view === name ? 'solid' : 'quiet'
-        )
-      )
-      box.replaceChildren(title('探索'), row(...nav))
+      const views = ['学科', '概念', '时间', '想记住', '对照阅读']
+      const nav = switcher('探索方式', views.map(name => [name, name]), view, name => {
+        if (view === name) return
+        view = name
+        draw()
+        box.querySelector('.view-option[aria-pressed=true]').focus({ preventScroll: true })
+      })
+      box.replaceChildren(title('探索'), nav)
       if (!rows.length) {
         box.append(label('有完整资料的笔记会出现在这里。'))
         return
@@ -113,13 +131,13 @@ export function toolsView({
           box.append(
             row(
               noteButton(r),
-              button(r.preference?.quietUntil ? '恢复推荐' : '取消标记', async () => {
+              ...(state.snapshot?.status?.readOnly ? [] : [button(r.preference?.quietUntil ? '恢复推荐' : '取消标记', async () => {
                 await post('today/feedback', {
                   notePath: r.notePath,
                   action: r.preference?.quietUntil ? 'resume' : 'unstar',
                 })
                 await explore(box)
-              })
+              })])
             )
           )
         }
@@ -143,36 +161,34 @@ export function toolsView({
         const map = el('div', 'concept-map')
         const keys = [...groups].sort((a, b) => b[1].length - a[1].length)
         const filter = field('查找一个概念')
-        const drawMap = () => {
-          const matches = keys.filter(([key]) => key.includes(filter.value.trim()))
-          map.replaceChildren(
-            ...matches.slice(0, 30).map(([name, notes]) =>
-              button(name + '  ' + notes.length, () => {
-                const neighbors = new Map()
-                for (const note of notes)
-                  for (const target of note.concepts)
-                    if (target !== name) neighbors.set(target, (neighbors.get(target) || 0) + 1)
-                result.replaceChildren(
-                  group(name, ...notes.map((r) => noteButton(r))),
-                  row(
-                    ...[...neighbors.keys()].slice(0, 29).map((key) =>
-                      button('↳ ' + key, () => {
-                        filter.value = key
-                        drawMap()
-                        map.firstChild?.click()
-                      })
-                    )
-                  )
-                )
-              })
-            )
-          )
-          if (!matches.length) map.append(label('没有找到这个概念'))
+        function showConcept(name, active) {
+          for (const chip of map.children) chip.setAttribute('aria-pressed', String(chip === active))
+          const notes = groups.get(name)
+          const neighbors = new Set(notes.flatMap(note => note.concepts))
+          neighbors.delete(name)
+          result.replaceChildren(group(name, ...notes.map(r => noteButton(r))))
+          if (neighbors.size) result.append(row(...[...neighbors].slice(0, 29).map(key =>
+            button(key, () => {
+              filter.value = key
+              drawMap()
+              map.firstChild.focus()
+            })
+          )))
+        }
+        function drawMap() {
+          const term = filter.value.trim().toLowerCase()
+          const matches = keys.filter(([name]) => name.toLowerCase().includes(term))
+          const exact = matches.findIndex(([name]) => name === filter.value.trim())
+          if (exact > 0) matches.unshift(...matches.splice(exact, 1))
+          map.replaceChildren(...matches.slice(0, 30).map(([name, notes]) =>
+            button(name + '　' + notes.length, item => showConcept(name, item))
+          ))
+          if (matches.length) showConcept(matches[0][0], map.firstChild)
+          else result.replaceChildren(label('没有找到这个概念，试试其他关键词。'))
         }
         filter.oninput = drawMap
         drawMap()
         box.append(filter, map, result)
-        map.firstChild?.click?.()
       } else {
         for (const [name, items] of groups) {
           const section = fold(
@@ -193,31 +209,40 @@ export function toolsView({
     draw()
   }
 
-  async function recaps(box) {
-    const data = await get('recaps', { period, date: anchor })
+  let recapRequest = 0
+  async function recaps(box, focus = '', request = { period, date: anchor }) {
+    const requestId = ++recapRequest
+    let data
+    try {
+      data = await get('recaps', request)
+    } catch (error) {
+      if (requestId !== recapRequest) return
+      const date = box.querySelector('input[type=date]')
+      if (date) date.value = anchor
+      throw error
+    }
+    if (requestId !== recapRequest) return
+    period = request.period
+    anchor = request.date
     const date = field('选择日期', anchor)
     date.type = 'date'
+    let selected = period
     date.onchange = () => {
-      anchor = date.value
-      recaps(box).catch((e) => showToast(e.message))
+      recaps(box, 'date', { period: selected, date: date.value }).catch((e) => showToast(e.message))
     }
     const options = [
       ['week', '周'],
       ['month', '月'],
       ['year', '年'],
-    ].map(([key, name]) =>
-      button(
-        name,
-        () => {
-          period = key
-          return recaps(box)
-        },
-        key === period ? 'solid' : 'quiet'
-      )
-    )
+    ]
+    const periods = switcher('回顾周期', options, period, key => {
+      if (key === period && key === selected) return
+      selected = key
+      return recaps(box, 'period', { period: key, date: date.value })
+    })
     box.replaceChildren(
       title('回顾'),
-      row(...options, date),
+      row(periods, date),
       el('h2', '', data.label),
       label(
         '收录 ' +
@@ -229,6 +254,7 @@ export function toolsView({
           ' 题。'
       )
     )
+    if (focus) (focus === 'date' ? date : periods.querySelector('[aria-pressed=true]')).focus({ preventScroll: true })
     if (data.unavailable?.length)
       box.append(label('有 ' + data.unavailable.length + ' 篇的补充未能读取，详见材料补全。'))
     if (data.subjects.length)
@@ -250,12 +276,12 @@ export function toolsView({
     if (data.undated?.length) box.append(fold('未标日期的补充', ...data.undated.map(r => noteButton(r, r.text))))
     if (data.revisited.length) box.append(fold('这段时间重温过', ...data.revisited.map((r) => noteButton(r))))
     if (data.rows.length) box.append(fold('全部收录', ...data.rows.map((r) => noteButton(r))))
-    const request = { period, date: anchor }
+    const readOnly = state.snapshot?.status?.readOnly
     const save = async (extra) => {
       const saved = await post('recaps', { ...request, ...extra })
       showToast(saved.skipped ? '这期已保存，原文件未更改' : '已保存回顾')
     }
-    const controls = row(button('保存回顾到 Obsidian', () => save({})))
+    const controls = row(readOnly ? label('只读浏览，暂时不能保存回顾。') : button('保存回顾到 Obsidian', () => save({})))
     const result = el('div')
     if (data.picks.length) {
       const notePaths = data.picks.map((r) => r.notePath)
@@ -266,7 +292,7 @@ export function toolsView({
             markdown(response.answer),
             ...response.sources.map((s) => noteButton(s, s.evidence?.text || s.snippet))
           )
-          if (!response.offline)
+          if (!response.offline && !readOnly)
             result.append(button('保存深入回顾', () => save({ notePaths, answer: response.answer })))
         }),
         label('深入回顾会将上方精选的 ' + notePaths.length + ' 篇自动整理内容发给模型，不含我的补充。')
@@ -277,6 +303,7 @@ export function toolsView({
 
   async function preferences(box) {
     const data = await get('preferences')
+    const readOnly = Boolean(state.snapshot?.status?.readOnly)
     const mode = select(
       [
         ['smart', '智能收录'],
@@ -287,6 +314,7 @@ export function toolsView({
     )
     mode.setAttribute('aria-label', '收录方式')
     const authors = field('作者名，用逗号分开', data.authors.join('，'))
+    mode.disabled = authors.disabled = readOnly
     mode.onchange = () => (authors.hidden = mode.value !== 'authors')
     mode.onchange()
     const muted = new Set(data.muted)
@@ -300,6 +328,7 @@ export function toolsView({
       const node = el('label')
       const input = el('input')
       input.type = 'checkbox'
+      input.disabled = readOnly
       input.checked = !muted.has(value)
       input.onchange = () => (input.checked ? muted.delete(value) : muted.add(value))
       node.append(input, name)
@@ -321,7 +350,7 @@ export function toolsView({
         '收录偏好与通知',
         row(mode, authors),
         label('接收这些阶段的通知'),
-        row(...choices, save),
+        row(...choices, readOnly ? label('只读浏览，暂时不能保存偏好。') : save),
         label(
           '检测作者需要先读取平台资料。分类、校对、总结和主动问答会向配置的模型发送相关内容。重温和翻卡只使用本地材料。'
         )
@@ -332,22 +361,27 @@ export function toolsView({
 
   async function issues(box, key) {
     const data = await get('maintenance/issues')
+    const readOnly = Boolean(state.snapshot?.status?.readOnly)
     box.replaceChildren(title(key === 'removed' ? '已移出' : '材料补全'))
     if (key === 'removed') {
       box.append(label(data.removed.length ? '保留了原笔记和学习记录。' : '目前没有移出的笔记。'))
-      for (const r of data.removed)
-        box.append(
-          row(
-            el('strong', '', r.title),
-            button('恢复收录', async () => {
-              await post('notes/restore', { notePath: r.notePath })
-              await load()
-              await route()
-            })
-          )
-        )
+      for (const r of data.removed) {
+        const item = row(el('strong', '', r.title))
+        if (!readOnly) item.append(button('恢复收录', async () => {
+          await post('notes/restore', { notePath: r.notePath })
+          await load()
+          await route()
+        }))
+        box.append(item)
+      }
       return
     }
+    if (readOnly) box.append(label('只读浏览，暂时不能调整学科或补全材料。'))
+    else subjectTools(box, data)
+    listIssues(box, data, readOnly)
+  }
+
+  function subjectTools(box, data) {
     const from = field('别名'),
       to = field('对应的已有学科')
     const alias = async (from, to) => {
@@ -415,6 +449,9 @@ export function toolsView({
       merge.append(preview)
       box.append(merge)
     }
+  }
+
+  function listIssues(box, data, readOnly) {
     const parts = {
       transcript: '补字幕',
       timeline: '补时间轴',
@@ -471,7 +508,7 @@ export function toolsView({
             : []),
           row(
             button('查看笔记', () => open(item.notePath)),
-            ...actions.map((part) => button(parts[part], () => repair(part)))
+            ...(readOnly ? [] : actions.map((part) => button(parts[part], () => repair(part))))
           )
         )
       )

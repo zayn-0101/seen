@@ -4,6 +4,7 @@ import SwiftUI
 /// 面板状态与动作。
 final class AppModel: ObservableObject {
     @Published var status: ServiceStatus?
+    private(set) var appearance: PanelAppearance?
     @Published var errorText: String?
     @Published var busy = false
     @Published var note: String?
@@ -16,6 +17,8 @@ final class AppModel: ObservableObject {
         do {
             let snapshot = try await API.status()
             await MainActor.run {
+                // 暂时断开连接时保留最近一次外观，避免面板在重连时闪回默认色。
+                self.appearance = snapshot.appearance
                 self.status = snapshot
                 self.errorText = nil
             }

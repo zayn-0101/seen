@@ -1,5 +1,7 @@
+import { setupNavigation } from './navigation.js'
 import { toolsView } from './study-tools.js'
 import { renderMarkdown } from './markdown.js'
+import { readerCards } from './reader-cards.js'
 
 // 阅读笔记使用本地 Markdown 视图。字幕、文件名和错误仍按纯文本显示。
 export function mount({
@@ -17,7 +19,7 @@ export function mount({
   const page = $('study'),
     dialog = $('reading'),
     reader = $('reader')
-  const pending = $('pendingCard')
+  const navigate = setupNavigation(document)
   const get = (path, params = {}) => api('/api/' + path + '?' + new URLSearchParams(params))
   const post = (path, data) => api('/api/' + path, { method: 'POST', body: JSON.stringify(data) })
   const markdown = (text, options) => renderMarkdown(text, { el, obsidianUrl, ...options })
@@ -47,22 +49,22 @@ export function mount({
   }
   function warn(error) {
     if (dialog.open) {
-      const message = el('p', 'reading-error', error.message)
-      reader.prepend(message)
-      dialog.scrollTop = 0
+      $('readerNotice').textContent = error.message
     } else showToast(error.message)
   }
   function button(text, fn, cls = 'quiet') {
     const b = el('button', cls, text)
     b.type = 'button'
     b.onclick = async () => {
-      b.disabled = true
+      // 保留键盘焦点。控件自身的 disabled（例如对照篇数不足）由对应表单负责。
+      if (b.ariaBusy === 'true' || b.disabled) return
+      b.ariaBusy = 'true'
       try {
         await fn(b)
       } catch (e) {
         warn(e)
       } finally {
-        b.disabled = false
+        b.ariaBusy = 'false'
       }
     }
     return b
@@ -100,6 +102,7 @@ export function mount({
     if (readOnly()) return label('只读浏览，可在 Obsidian 中查看原文。')
     const input = el('textarea', 'thought')
     input.placeholder = '这次想到什么？写一句就好。'
+    input.setAttribute('aria-label', '给这篇笔记写补充')
     input.rows = 1
     input.value = drafts.get(notePath) || ''
     input.oninput = () => drafts.set(notePath, input.value)
@@ -119,12 +122,13 @@ export function mount({
     return row(input, save)
   }
   function noteButton(item, reason = '') {
-    const b = button('', () => open(item.notePath), 'reading-link')
+    const detail = reason || item.reason
+    const b = button('', () => open(item.notePath), 'reading-link' + (detail ? '' : ' simple'))
     b.append(
       el('span', '', item.subject || '笔记'),
-      el('strong', '', item.title),
-      el('span', '', reason || item.reason || '查看')
+      el('strong', '', item.title)
     )
+    if (detail) b.append(el('span', '', detail))
     return b
   }
   const fold = (heading, ...nodes) => {
@@ -141,6 +145,7 @@ export function mount({
     const data = await get('explore', { notePath, q })
     if (req !== seq) return
     const item = data.row
+    $('readerNotice').textContent = ''
     const renderNote = text => markdown(text, { frontmatter: true, notePath })
     const readAgain = button('重新读取', () => open(notePath, q, 'reload'), 'reader-reload')
     readAgain.title = '从 Obsidian 笔记库重新读取正文和补充'
@@ -148,29 +153,6 @@ export function mount({
     const showManual = refresh === 'saved' || (refresh === 'reload' && reader.querySelector('.reader-manual')?.open)
     reader.replaceChildren(label(item.subject + '　' + day(item.createdAt)), title(data.readingTitle || item.title))
     const actions = row(link('打开原片', item.url))
-    const slot = el('div')
-    const gradeRow = async () => {
-      const result = await get('reviews', { scope: 'card', all: '1', notePath })
-      slot.replaceChildren()
-      for (const c of result.cards) {
-        const change = async (rating) => {
-          await rate(c, rating)
-          await gradeRow()
-        }
-        slot.append(
-          fold(
-            c.question,
-            el('p', 'lead', c.answer),
-            readOnly() ? label('只读浏览') : row(
-              button(c.pin ? '取消重点' : '重点复习', () => change(c.pin ? 'unpin' : 'pin')),
-              button(c.paused ? '恢复复习' : '暂停这题', () => change(c.paused ? 'resume' : 'pause')),
-              label(c.attempts ? '答过 ' + c.attempts + ' 次，连续记住 ' + c.streak + ' 次' : '尚未答过')
-            )
-          )
-        )
-      }
-      if (!result.cards.length) slot.append(label('还没有可用的问答。'))
-    }
     const star = button(item.star ? '取消想记住' : '想记住', async () => {
       await post('today/feedback', { notePath, action: item.star ? 'unstar' : 'star' })
       item.star = !item.star
@@ -187,22 +169,20 @@ export function mount({
       reader.append(manual)
     }
     const evidence = data.evidence
-    if (evidence)
-      reader.append(
-        group(
-          '字幕中的相关片段',
-          el('p', 'quote', evidence.text),
-          link(
-            Number.isFinite(evidence.time) && item.source !== 'douyin' ? '从这里播放' : '打开视频',
-            evidence.url
-          )
-        )
-      )
+    if (evidence) {
+      const excerpt = fold('字幕中的相关片段', el('p', 'quote', evidence.text))
+      // 从检索或复习进入时直接定位相关片段。日常阅读优先展示笔记摘要。
+      excerpt.open = Boolean(q)
+      if (Number.isFinite(evidence.time) && item.source !== 'douyin')
+        excerpt.append(link('从这里播放', evidence.url))
+      reader.append(excerpt)
+    }
     reader.append(renderNote(data.text))
     if (data.transcript) {
       const source = el('pre', 'reading-text', data.transcript)
       const search = el('input', 'study-field')
       search.placeholder = '在字幕里找一句话'
+      search.setAttribute('aria-label', search.placeholder)
       const results = el('div', 'find-lines')
       search.oninput = () => {
         results.replaceChildren()
@@ -228,12 +208,12 @@ export function mount({
       }
       reader.append(fold('查看字幕原文', search, results, source))
     }
-    const cards = fold('查看和管理复习卡片', slot)
-    cards.ontoggle = () => {
-      if (cards.open) gradeRow().catch(warn)
-    }
-    reader.append(cards)
-    for (const rel of data.links.slice(0, 4)) reader.append(noteButton(rel))
+    reader.append(readerCards({
+      el, rate, readOnly,
+      loadCards: () => get('reviews', { scope: 'card', all: '1', notePath }),
+    }))
+    if (data.links.length)
+      reader.append(group('相关笔记', ...data.links.slice(0, 4).map(rel => noteButton(rel))))
     const subject = el('input', 'study-field')
     subject.value = item.subject
     subject.setAttribute('aria-label', '学科')
@@ -243,6 +223,7 @@ export function mount({
     )
     type.setAttribute('aria-label', '类型')
     const status = label('')
+    status.setAttribute('role', 'status')
     type.onchange = () => updateNoteType(item, type, status)
     const versions = el('div')
     const versionPanel = fold('版本历史', versions)
@@ -257,16 +238,23 @@ export function mount({
             versions.append(label(v.reason))
             continue
           }
+          const comparison = el('div', 'version-comparison')
           const link = button(
             new Date(v.at).toLocaleString() + '　' + v.reason + '　' + v.cards + ' 张卡片',
             async () => {
+              if (comparison.childElementCount) {
+                comparison.replaceChildren()
+                link.setAttribute('aria-expanded', 'false')
+                return
+              }
               const diff = await get('notes/versions', { notePath, id: v.id })
               const box = el('div', 'changes')
               box.append(
                 group('当时', renderNote(diff.previous), fold('查看源文件', el('pre', 'reading-text', diff.previous))),
                 group('现在', renderNote(diff.current), fold('查看源文件', el('pre', 'reading-text', diff.current)))
               )
-              link.after(
+              link.setAttribute('aria-expanded', 'true')
+              comparison.append(
                 box,
                 button(
                   '恢复这一版，保留当前补充与答题进度',
@@ -281,7 +269,8 @@ export function mount({
               )
             }
           )
-          versions.append(link)
+          link.setAttribute('aria-expanded', 'false')
+          versions.append(link, comparison)
         }
       } catch (e) {
         warn(e)
@@ -303,8 +292,8 @@ export function mount({
         ),
         row(
           button('用存档重新整理', async (b) => {
-            await resummarizeNote(notePath, b)
-            await open(notePath)
+            const changed = await resummarizeNote(notePath, b)
+            if (changed && seq === req && dialog.open) await open(notePath)
           }),
           button('移出知识库', async () => {
             if (!confirm('移出后将暂停推荐和复习，保留原文件，可随时恢复。')) return
@@ -312,12 +301,13 @@ export function mount({
             dialog.close()
             await load()
             await route()
-          })
+          }, 'quiet danger')
         )
       )
     )
     if (!dialog.open) dialog.showModal()
     if (refresh) {
+      if (refresh === 'reload') readAgain.focus({ preventScroll: true })
       readAgain.textContent = refresh === 'saved' ? '已保存' : '已重读'
       setTimeout(() => (readAgain.textContent = '重新读取'), 1600)
     } else dialog.scrollTop = 0
@@ -379,19 +369,27 @@ export function mount({
         if (action === 'open') await open(notePath)
         else await route()
       }
+      const paths = row(
+        button('展开看看', () => action('open'), 'solid'),
+        openOriginal(notePath),
+        link('回到原片', item.url)
+      )
+      paths.classList.add('today-actions')
       feature.append(
         label(item.subject + '　' + day(item.createdAt) + ' 收录'),
         el('h2', '', item.title),
         el('p', 'lead', item.answer || item.summary),
-        row(
-          button('展开看看', () => action('open'), 'solid'),
-          openOriginal(notePath),
-          link('回到原片', item.url),
-          ...(readOnly() ? [] : [button(data.star ? '已标记想记住' : '想记住', () => action(data.star ? 'unstar' : 'star')),
-          button('换一条', () => action('next')),
-          button('少看 30 天', () => action('quiet'))])
-        )
+        paths
       )
+      if (!readOnly()) {
+        const choices = row(
+          button(data.star ? '取消想记住' : '想记住', () => action(data.star ? 'unstar' : 'star'), 'sub-action'),
+          button('换一条', () => action('next'), 'sub-action'),
+          button('少看 30 天', () => action('quiet'), 'sub-action')
+        )
+        choices.classList.add('today-choices')
+        feature.append(choices)
+      }
       if (data.hint && location.hash !== '#settings' && !state.snapshot?.status?.readOnly)
         post('today/feedback', { notePath, action: 'seen' }).catch(() => {})
     }
@@ -426,7 +424,6 @@ export function mount({
   async function cards(box, more = false) {
     const result = await get('reviews', { scope: 'card', more: more ? '1' : '0' })
     const list = result.cards
-    box.replaceChildren(title('轻复习'))
     let pos = 0
     const display = () => {
       shortcut = null
@@ -434,8 +431,9 @@ export function mount({
       const c = list[pos]
       if (!c) {
         box.append(el('p', 'lead', result.total ? '今天就到这里。' : '还没有可以翻看的问答。'))
-        if (result.more) box.append(button('再翻几张', () => cards(box, true), 'solid'))
-        box.append(link('探索知识库', '#explore'))
+        const actions = row(link('探索知识库', '#explore'))
+        if (result.more) actions.prepend(button('再翻几张', () => cards(box, true), 'solid'))
+        box.append(actions)
         return
       }
       const desk = el('section', 'feature flash')
@@ -474,7 +472,9 @@ export function mount({
               i === 2 ? 'solid' : 'quiet'
             )
           )
-          desk.append(el('p', 'answer', c.answer), row(...ratings))
+          const feedback = row(...ratings)
+          feedback.classList.add('rating-actions')
+          desk.append(el('p', 'answer', c.answer), feedback)
           shortcut = (event) => ratings[Number(event.key) - 1]?.click()
         },
         'solid'
@@ -500,22 +500,26 @@ export function mount({
     const id = ++serial
     shortcut = null
     if (dialog.open) dialog.close()
-    const preferences = location.hash === '#preferences'
-    const hash = preferences ? 'workspace' : location.hash.slice(1)
-    const nav = [...document.querySelectorAll('.sidebar-nav a[href]')]
-    const key = nav.some((a) => a.hash === '#' + hash) ? hash : 'today'
-    for (const a of nav) {
-      if (a.hash === '#' + key) {
-        a.setAttribute('aria-current', 'location')
-        document.querySelector('.breadcrumb strong').textContent = a.textContent.trim()
-      } else a.removeAttribute('aria-current')
-    }
-    if (key !== 'pending') $('workspace').querySelector('.grid').append(pending)
-    $('workspace').hidden = key !== 'workspace'
-    $('knowledge').hidden = key !== 'knowledge'
-    page.hidden = ['workspace', 'knowledge'].includes(key)
+    const { key, preferences } = navigate(location.hash)
+    $('pendingView').hidden = key !== 'pending'
+    $('captureView').hidden = key !== 'workspace'
+    $('libraryView').hidden = key !== 'knowledge'
+    page.hidden = ['workspace', 'knowledge', 'pending'].includes(key)
+    const changed = document.body.dataset.view !== key
     document.body.dataset.view = key
-    $('llmPill').hidden = key !== 'workspace'
+    if (key === 'knowledge' || key === 'pending') return
+    const target = key === 'workspace' ? $('preferences') : page
+    // 慢请求期间不保留上一个页面的操作。旧请求出错也不覆盖新页面。
+    if (changed) target.replaceChildren(label('正在读取…'))
+    try {
+      await showPage(key, id, preferences)
+    } catch (error) {
+      if (id !== serial) return
+      target.replaceChildren(row(el('p', 'reading-error', error.message), button('重新加载', () => route())))
+    }
+  }
+
+  async function showPage(key, id, preferences) {
     if (key === 'workspace') {
       const container = $('preferences')
       await tools.preferences(container)
@@ -525,11 +529,8 @@ export function mount({
       }
       return
     }
-    if (key === 'knowledge') return
     const box = el('div', 'study-pane')
-    if (key === 'pending') {
-      box.append(title('待确认'), label('拿不准是否值得留下的内容会出现在这里。'), pending)
-    } else if (key === 'today') await home(box)
+    if (key === 'today') await home(box)
     else if (key === 'cards') await cards(box)
     else if (key === 'explore') await tools.explore(box)
     else if (key === 'recaps') await tools.recaps(box)
@@ -560,7 +561,7 @@ export function mount({
     open(event.detail?.notePath || event.detail, event.detail?.q || '').catch(warn)
   )
   document.addEventListener('seen:route', () => {
-    window.scrollTo(0, 0)
+    window.scrollTo({ top: 0, behavior: 'instant' })
     route().catch(warn)
   })
   document.addEventListener('visibilitychange', () => {

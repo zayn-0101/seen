@@ -153,22 +153,11 @@ export function setupStorage({ $, api, el, closeSettingsDialog }) {
     }
   }
 
-  function showSettingsSection(storage) {
-    $('settingsForm').hidden = storage
-    $('storagePanel').hidden = !storage
-    $('showStorage').setAttribute('aria-pressed', String(storage))
-    $('showModel').setAttribute('aria-pressed', String(!storage))
-    $('settingsDialog').scrollTop = 0
-    if (storage) checkStorage()
-  }
-
   $('closeStorage').addEventListener('click', closeSettingsDialog)
-  $('showStorage').addEventListener('click', () => showSettingsSection(true))
-  $('showModel').addEventListener('click', () => showSettingsSection(false))
   $('checkStorage').addEventListener('click', checkStorage)
   $('settingsDialog').addEventListener('close', () => {
     storageRequest++
     $('storageResult').replaceChildren()
   })
-  return showSettingsSection
+  return checkStorage
 }

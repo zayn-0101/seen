@@ -9,6 +9,7 @@
 - 旧版整篇评分继续可读写。未启用学习档案的库按 v2 保存，启用后卡片与重温以库内已提交记录为准。个人补充不送模型。自检和维护清点默认离线。在线模型回归需 `--llm --online`，重打标签和补卡的模型预演需 `--online`，补卡 `--refresh` 和维护 `--apply` 也可能调用模型。
 - 先固定验收样本，生成候选并核验再写。写入型维护先拿锁再读。版本回退保留最新手写区和复习进度。禁止自动迁移存量。
 - 存储改造按 `docs/obsidian-storage-plan.md` 分段交付。启动保护和只读预演通过后接入日常写入与换机恢复。正式启用须重新核对预览、独立备份并经明确确认。跨设备仅允许一台写入。无登记的旧库、未支持或残缺的学习档案不得按空库自动重建。预览只返回汇总，禁止对真实库或本机状态写入演练数据。测试库放在下述临时验证目录的独立子目录中。
+- 网页侧栏按日常学习（今天、轻复习、回顾）和我的笔记（知识库、收录）分组。探索、已移出归知识库，待确认、材料补全归收录。保留既有页面锚点和菜单栏直达链接。
 - 仅手动收录时，网页和菜单栏的轮询入口直接打开收录偏好。重温与答题分开记录。模型检索只取已登记的视频正文、对应字幕和生成页的自动段。
 - 阅读器每次打开或重新读取时，从 Obsidian 库核对并读取已登记的原笔记。网页用 `web/markdown.js` 在本地构造 DOM，保留手写区与正文的区分。禁止执行笔记里的 HTML、自动加载外部资源或另存渲染副本。仅在用户明确点击打开时调用本机 Obsidian，服务端须验证登记路径和视频身份。
 - 每次打包用 `menubar/build/release-<版本>.<随机串>/`，下设 `image/` 只放签名应用和 Applications 链接。候选镜像放在 `image/` 外，验证通过后再写入根目录 `dist/`，同名旧包先备份到本轮暂存目录。临时验证使用系统临时目录 `seen-verify-<随机串>/`，存放脚本、隔离库、验收记录和发布说明草稿。保留旧构建和验证目录，不自动清理。
@@ -127,7 +128,7 @@ node server/index.js            # 独立服务，默认 http://127.0.0.1:4780
 - 字幕存档与重整理：有字幕或转写的视频，生成笔记时会把原文另存到 `<noteRoot>/资料/字幕/<笔记名>.md`，同名冲突时使用带标识的副本并记录实际路径（frontmatter `type: transcript`、`format: 1`，不参与索引/概念/标签）；`transcript-note.js` 的 `renderTranscriptNote` / `parseTranscriptNote` 负责读写。面板「用存档字幕重新整理」走 `POST /api/resummarize` → `engine.resummarizeNote({notePath})`，读存档后按 `refresh: true` 重跑 `processTitle`；存档模式不重新抓平台、不下载音频、不转写，缺元数据时从原笔记和状态补齐。重整理笔记的 `contentSource` 写 `archive`，同时用 `transcriptOrigin` 保留原始字幕来源；评分按 `transcriptOrigin` 计算，来源统计显示存档字数。字幕缓存 `transcriptCacheDays` 默认 30 天。
 - 概念页与主题页：`topic-pages.js` 的 `collectConceptPages` 只给出现 ≥2 篇笔记的概念建页，`collectTopicPages` 只给出现 ≥3 篇的主题标签建页，路径分别是 `<noteRoot>/资料/概念/<名字>.md`、`<noteRoot>/资料/主题/<名字>.md`；主题页的「相关概念」只链接真实存在的概念页。全量重建由 `rebuild.js` 的 `rebuildKnowledgePages` 完成（索引 → 概念页 → 主题页 → 手册 → 总览），`engine.rebuildKnowledgePages` 暴露给服务，`scripts/maintain-vault.mjs` 可直接按 state 重建（`--dry-run` 只统计）。`GET /api/quality` 汇总 history 的 quality：`{total, scored, low}`，面板知识库对 quality ≤2 的笔记出提示。
 - 笔记自检（离线）：core/lib/note-check.js 是纯函数、不碰文件系统，解析 markdown 后断版式区块与顺序、标签层级、章节时间轴、概念内容；v5 会额外解析中文属性、文末 `seen-meta`、编号 H2/H3 与概念表，控制标签 `flashcards`/`review` 不参与层级检查；旧 `类型/` 标签仍按旧规则兼容，不因新流程报错。scripts/self-check.mjs 负责读库与汇总。frontmatter 的 `format` 标记版式：当前生成 `format: 5`（`NOTE_FORMAT_V5 = 5`），旧 `renderVideoNote` 仍输出 `format: 4`；低于当前版本的旧笔记只按旧规则告警，没有该字段的旧笔记结构缺失降级为警告。当前格式还会反查封面、思维导图、「所属章节」是否回潮。旧笔记清理（去封面）用 core/lib/note-clean.js 的 `stripCover` 与 `scripts/strip-cover.mjs`（默认预演，`--apply` 才写并先备份）。`npm run self-check` 只读体检（笔记 + 四篇索引 + 手册 AUTO 区块 + state 的 notePath/标签/学科一致性）；`npm run self-check:llm -- --online` 会把 `~/.seen/cache/` 的样本发给配置的模型来测试分段与总结，不写笔记，每个用例跑 3 次（`--runs`），通过率低于 2/3 或出现空结果判失败。
-- 启动时查 GitHub Releases 最新 tag 比对版本（单进程缓存成功结果 24 小时；`SEEN_DISABLE_UPDATE_CHECK=1` 可关），落后时面板顶部显示提示条；侧栏「更新」走 `GET /api/update?force=1` 手动检查，`ignoreDismissed` 会重新打开被关闭的提示条。
+- 启动时查 GitHub Releases 最新 tag 比对版本（单进程缓存成功结果 24 小时；`SEEN_DISABLE_UPDATE_CHECK=1` 可关），落后时面板顶部显示提示条；「设置 → 关于 → 检查更新」走 `GET /api/update?force=1` 手动检查，`ignoreDismissed` 会重新打开被关闭的提示条。
 - 处理失败会记入 state.failures（含 title/url/source/bvid/videoId），面板「失败记录」可一键重试；`/api/retry` 先用保存的链接重跑，成功后清空记录。
 - B 站与 YouTube 的原生章节和知识点带 `t=` 时间链接；抖音没有原生章节，只有 AI 切出来的逻辑段。本地转写（whisper `-osrt`）会产出带时间戳的 `timedTranscript`，所以抖音/YouTube 的长视频同样能切段。
 - 菜单栏应用是独立 Swift 客户端，只通过 HTTP 调服务；登录自启优先 SMAppService，不可用时回退 LaunchAgent。

@@ -4,32 +4,53 @@ struct PanelView: View {
     @ObservedObject var model: AppModel
     @Environment(\.colorScheme) private var colorScheme
 
-    private let accent = Color(red: 200.0 / 255.0, green: 75.0 / 255.0, blue: 28.0 / 255.0)
-    private var isDark: Bool { colorScheme == .dark }
-    private var background: Color { isDark ? Color(red: 0.075, green: 0.12, blue: 0.09) : Color(red: 0.979, green: 0.98, blue: 0.964) }
-    private var surface: Color { isDark ? Color(red: 0.13, green: 0.19, blue: 0.15) : Color(red: 0.943, green: 0.953, blue: 0.925) }
-    private var secondary: Color { isDark ? Color(red: 0.74, green: 0.82, blue: 0.75) : Color(red: 0.35, green: 0.42, blue: 0.37) }
+    private var scheme: ColorScheme {
+        switch model.appearance?.mode {
+        case "light": return .light
+        case "dark": return .dark
+        default: return colorScheme
+        }
+    }
+    private var isDark: Bool { scheme == .dark }
+
+    // 初次连接前或旧版服务使用松林暖白。
+    private func color(_ key: String, _ light: UInt32, _ dark: UInt32) -> Color {
+        let palette = isDark ? model.appearance?.dark : model.appearance?.light
+        let rgb = palette?[key] ?? (isDark ? dark : light)
+        return Color(.sRGB, red: Double(rgb >> 16) / 255,
+                     green: Double((rgb >> 8) & 255) / 255, blue: Double(rgb & 255) / 255)
+    }
+    private var background: Color { color("bg", 0xfbfaf6, 0x1b1d20) }
+    private var surface: Color { color("surfaceSoft", 0xf0f1e9, 0x303638) }
+    private var ink: Color { color("ink", 0x252c2a, 0xf1f1e9) }
+    private var secondary: Color { color("muted", 0x565f5b, 0xbdc7c3) }
+    private var accent: Color { color("accent", 0x215c49, 0xa1d7bb) }
+    private var onAccent: Color { color("onAccent", 0xfffffb, 0x112f25) }
     private var green: Color { isDark ? Color(red: 0.70, green: 0.88, blue: 0.72) : Color(red: 0.21, green: 0.43, blue: 0.28) }
     private var amber: Color { isDark ? Color(red: 0.96, green: 0.79, blue: 0.54) : Color(red: 0.53, green: 0.32, blue: 0.04) }
     private var red: Color { isDark ? Color(red: 1, green: 0.68, blue: 0.62) : Color(red: 0.63, green: 0.17, blue: 0.14) }
-    private var rule: Color { isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.09) }
+    private var rule: Color { color("line", 0xdddfd5, 0x424b4a) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
-            divider.padding(.vertical, 15)
+            divider.padding(.vertical, 12)
 
             if let status = model.status {
                 if !status.todayTitle.isEmpty {
                     Text("今日重温").font(.caption).foregroundStyle(secondary)
-                    Text(status.todayTitle).font(.headline).lineLimit(2).padding(.vertical, 6)
-                    HStack {
-                        Button("打开看看") { model.page("today") }
-                        Button("换一条") { model.nextTopic() }.disabled(status.readOnly)
-                        Button(status.cardLabel) { model.page("cards") }
-                    }.padding(.bottom, 12)
+                    Text(status.todayTitle)
+                        .font(.headline).lineLimit(2).padding(.vertical, 6)
+                        .help(status.todayTitle)
+                    HStack(spacing: 6) {
+                        actionButton("打开看看", icon: "book") { model.page("today") }
+                        actionButton("换一条", icon: "shuffle") { model.nextTopic() }
+                            .disabled(status.readOnly || model.busy)
+                        actionButton(status.cardLabel, icon: "rectangle.stack") { model.page("cards") }
+                    }.padding(.bottom, 10)
                 } else {
-                    Button(status.cardLabel) { model.page("cards") }.padding(.bottom, 10)
+                    actionButton(status.cardLabel, icon: "rectangle.stack") { model.page("cards") }
+                        .padding(.bottom, 10)
                 }
                 statusCard(status)
                 if !status.llmConfigured {
@@ -47,7 +68,13 @@ struct PanelView: View {
             if model.status == nil {
                 primaryButton("启动服务", icon: "power") { model.startService() }
                     .padding(.top, 15)
-            } else if model.status?.capture == false && model.status?.readOnly == false {
+            } else if model.status?.readOnly == true {
+                Label("只读模式，可浏览笔记和复习卡片", systemImage: "lock")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 15)
+            } else if model.status?.capture == false {
                 primaryButton("仅手动收录 · 修改偏好", icon: "slider.horizontal.3", fill: surface, ink: secondary) {
                     model.page("preferences")
                 }
@@ -59,26 +86,30 @@ struct PanelView: View {
                 .padding(.top, 15)
             }
 
-            divider.padding(.vertical, 15)
+            divider.padding(.vertical, 11)
             quickActions
-            divider.padding(.vertical, 15)
+            divider.padding(.vertical, 11)
             autoStartRow
-            divider.padding(.vertical, 13)
+            divider.padding(.vertical, 10)
             footer
         }
         .padding(18)
         .frame(width: 336)
         .fixedSize(horizontal: false, vertical: true)
         .background(background)
+        .foregroundStyle(ink)
+        .environment(\.colorScheme, scheme)
     }
 
     private var header: some View {
         HStack(spacing: 10) {
-            Image("BrandIcon")
-                .resizable()
-                .scaledToFit()
-                .frame(width: 38, height: 38)
-                .accessibilityHidden(true)
+            if let icon = NSImage(named: "BrandIcon") {
+                Image(nsImage: icon)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 38, height: 38)
+                    .accessibilityHidden(true)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text("拾影").font(.system(size: 17, weight: .bold))
                 Text("Seen").font(.system(size: 10, weight: .medium)).foregroundStyle(secondary).tracking(0.8)
@@ -118,8 +149,7 @@ struct PanelView: View {
 
     private var pollingLabel: String {
         if model.busy { return "处理中…" }
-        if model.status?.readOnly == true { return "只读" }
-        return model.status?.polling == true ? "轮询中" : "已暂停"
+        return pollingActive ? "暂停自动收录" : "开启自动收录"
     }
 
     private var pollingActive: Bool {
@@ -131,7 +161,7 @@ struct PanelView: View {
     }
 
     private var pollingInk: Color {
-        pollingActive ? Color.white : secondary
+        pollingActive ? onAccent : secondary
     }
 
     private func statusCard(_ status: ServiceStatus) -> some View {
@@ -209,11 +239,11 @@ struct PanelView: View {
     @ViewBuilder
     private func statusNote(_ note: String) -> some View {
         let text = Text(note).font(.system(size: 11)).foregroundStyle(secondary)
-        if note.count > 120 {
+        if note.count > 100 || note.split(separator: "\n", omittingEmptySubsequences: false).count > 4 {
             ScrollView {
                 text.frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(height: 90)
+            .frame(height: 64)
         } else {
             text.fixedSize(horizontal: false, vertical: true)
         }
@@ -225,9 +255,12 @@ struct PanelView: View {
                 actionButton("知识库", icon: "books.vertical") { model.page("knowledge") }
                 actionButton("笔记目录", icon: "folder") { model.openNotes() }
                 actionButton("本周回顾", icon: "calendar") { model.weeklyReview() }
+                    .help("生成本周回顾并写入 Obsidian")
+                    .disabled(model.busy || model.status?.readOnly == true || model.status == nil)
             }
             HStack(spacing: 6) {
                 actionButton("添加视频", icon: "plus") { model.page("workspace") }
+                    .disabled(model.status?.readOnly == true)
                 actionButton("运行诊断", icon: "stethoscope") { model.diagnose() }
                 actionButton("设置", icon: "gearshape") { model.openSettings() }
             }
@@ -272,12 +305,12 @@ struct PanelView: View {
 
     private var divider: some View { Rectangle().fill(rule).frame(height: 1) }
 
-    private func primaryButton(_ title: String, icon: String, fill: Color? = nil, ink: Color = .white, action: @escaping () -> Void) -> some View {
+    private func primaryButton(_ title: String, icon: String, fill: Color? = nil, ink: Color? = nil, action: @escaping () -> Void) -> some View {
         let disabled = model.busy || model.status?.readOnly == true
         return Button(action: action) {
             HStack(spacing: 7) {
-                Image(systemName: icon).font(.system(size: 11, weight: .semibold)).foregroundColor(ink)
-                Text(title).font(.system(size: 12.5, weight: .semibold)).foregroundColor(ink)
+                Image(systemName: icon).font(.system(size: 11, weight: .semibold)).foregroundColor(ink ?? onAccent)
+                Text(title).font(.system(size: 12.5, weight: .semibold)).foregroundColor(ink ?? onAccent)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 10)
