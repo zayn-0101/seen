@@ -4,7 +4,8 @@ import { isDeepStrictEqual } from 'node:util'
 import { ARCHIVE_DIR, inventory, registeredNotes } from './storage-guard.js'
 import { readVaultText } from './obsidian.js'
 import { defaultState, loadState, listStateBackups, parseState } from './state.js'
-import { buildBaseline, restoreBaseline } from './learning-archive.js'
+import { initialize, manifestPath, readJournal } from './learning-journal.js'
+import { decode, restoreBaseline } from './learning-archive.js'
 import { buildHistoryFromState } from './rebuild.js'
 import { manualStart, matchesNote, noteKey, readCards, versionStore } from './note-versions.js'
 import { NOTE_FORMAT_V5, parseNoteMarkdown } from './note-check.js'
@@ -34,7 +35,7 @@ const messages = {
 
 const count = value => Object.keys(value || {}).length
 
-async function readFiles(scan, vaultPath) {
+export async function readFiles(scan, vaultPath) {
   const documents = new Map(), parts = new Map()
   for (const relPath of scan.files) {
     const file = await readVaultText({ vaultPath, relPath, strictUtf8: true })
@@ -64,7 +65,7 @@ function classify(documents, root, counts) {
   return { notes, subtitles }
 }
 
-function inspect(state, documents, { notes, subtitles }, counts, issue) {
+function inspect(state, documents, { notes, subtitles }, counts, issue, restored) {
   const rows = registeredNotes(state)
   const learning = state.learning || {}
   const paths = new Set(), keys = new Set(), cards = new Map(), transcripts = new Set()
@@ -97,6 +98,7 @@ function inspect(state, documents, { notes, subtitles }, counts, issue) {
       else transcripts.add(transcriptPath)
       subtitles.delete(transcriptPath)
     }
+    for (const key of restored?.owned?.get(restored.noteIds[noteKey(row)]) || []) cards.set(key, notePath)
     const items = readCards(text, row)
     for (const card of items) cards.set(card.cardId, notePath)
     if (eligible(row) && !state.removed?.[notePath]) counts.cards += items.length
@@ -190,12 +192,13 @@ export async function previewStorage({ vaultPath, noteRoot, stateDir }) {
     report.mode = scan.archive ? 'archive' : count(local.subjects) ? 'legacy' : documents.size ? 'content-only' : 'empty'
     if (scan.archive) {
       stage = 'archive'
-      restored = restoreBaseline({ ...options, parts })
+      const current = decode(parts.get(manifestPath(scan.root)), '清单').version === 2
+      restored = current ? readJournal({ ...options, parts }) : restoreBaseline({ ...options, parts })
       if (local.libraryId && local.libraryId !== restored.libraryId) issue('archive')
       state = restored.state
     } else if (local.libraryId) issue('archive')
     stage = 'invalid'
-    const rows = inspect(state, documents, catalog, counts, issue)
+    const rows = inspect(state, documents, catalog, counts, issue, restored)
     const versions = versionStore({ stateDir }, vaultPath)
     for (const row of rows) {
       const list = await versions.list(row)
@@ -203,12 +206,12 @@ export async function previewStorage({ vaultPath, noteRoot, stateDir }) {
       for (const version of list) if (version.invalid) issue('backup')
     }
     if (!rows.length || issues.some(item => item.code !== 'state')) return report
-    const archive = scan.archive ? parts : buildBaseline({ ...options, state })
+    const archive = scan.archive ? parts : initialize({ ...options, state })
     const rehearsal = report.rehearsal
     rehearsal.bytes = [...archive.values()].reduce((size, text) => size + Buffer.byteLength(text), 0)
-    rehearsal.volumes = archive.size - 1
+    rehearsal.volumes = [...archive.keys()].filter(path => /\/(?:初始记录|变更)\//.test(path)).length
     const now = Date.now()
-    restored ||= restoreBaseline({ ...options, parts: archive })
+    restored ||= readJournal({ ...options, parts: archive })
     stage = 'difference'
     const baseline = snapshot(restored.state, documents, now)
     const v2 = parseState(JSON.stringify(restored.state), { strict: true })

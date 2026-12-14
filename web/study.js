@@ -94,8 +94,10 @@ export function mount({
     }
     return a
   }
+  const readOnly = () => Boolean(state.snapshot?.status?.readOnly)
   const drafts = new Map()
   function reflection(notePath, onSaved) {
+    if (readOnly()) return label('只读浏览，可在 Obsidian 中查看原文。')
     const input = el('textarea', 'thought')
     input.placeholder = '这次想到什么？写一句就好。'
     input.rows = 1
@@ -159,7 +161,7 @@ export function mount({
           fold(
             c.question,
             el('p', 'lead', c.answer),
-            row(
+            readOnly() ? label('只读浏览') : row(
               button(c.pin ? '取消重点' : '重点复习', () => change(c.pin ? 'unpin' : 'pin')),
               button(c.paused ? '恢复复习' : '暂停这题', () => change(c.paused ? 'resume' : 'pause')),
               label(c.attempts ? '答过 ' + c.attempts + ' 次，连续记住 ' + c.streak + ' 次' : '尚未答过')
@@ -170,11 +172,11 @@ export function mount({
       if (!result.cards.length) slot.append(label('还没有可用的问答。'))
     }
     const star = button(item.star ? '取消想记住' : '想记住', async () => {
+      await post('today/feedback', { notePath, action: item.star ? 'unstar' : 'star' })
       item.star = !item.star
-      await post('today/feedback', { notePath, action: item.star ? 'star' : 'unstar' })
       star.textContent = item.star ? '取消想记住' : '想记住'
     })
-    actions.append(star)
+    if (!readOnly()) actions.append(star)
     reader.append(actions, reflection(notePath, async () => {
       if (req === seq && dialog.open) await open(notePath, q, 'saved')
     }))
@@ -285,7 +287,7 @@ export function mount({
         warn(e)
       }
     }
-    reader.append(
+    if (!readOnly()) reader.append(
       versionPanel,
       fold(
         '整理与管理',
@@ -342,8 +344,17 @@ export function mount({
     route,
     day,
   })
-  const rate = (c, rating) =>
-    post('reviews', { notePath: c.notePath, cardId: c.cardId, revision: c.revision, rating })
+  const attempts = new WeakMap()
+  async function rate(c, rating) {
+    let attempt = attempts.get(c)
+    if (attempt?.rating !== rating || attempt.revision !== c.revision) {
+      attempt = { notePath: c.notePath, cardId: c.cardId, revision: c.revision, rating, operationId: crypto.randomUUID() }
+      attempts.set(c, attempt)
+    }
+    const result = await post('reviews', attempt)
+    attempts.delete(c)
+    return result
+  }
   async function home(box) {
     const [data, reviews] = await Promise.all([get('today'), get('reviews', { scope: 'card' })])
     const item = data.item
@@ -363,7 +374,8 @@ export function mount({
     } else {
       const notePath = item.notePath
       const action = async (action) => {
-        await post('today/feedback', { notePath, action })
+        if (readOnly()) return open(notePath)
+        await post('today/feedback', { notePath, action, operationId: crypto.randomUUID() })
         if (action === 'open') await open(notePath)
         else await route()
       }
@@ -375,9 +387,9 @@ export function mount({
           button('展开看看', () => action('open'), 'solid'),
           openOriginal(notePath),
           link('回到原片', item.url),
-          button(data.star ? '已标记想记住' : '想记住', () => action(data.star ? 'unstar' : 'star')),
+          ...(readOnly() ? [] : [button(data.star ? '已标记想记住' : '想记住', () => action(data.star ? 'unstar' : 'star')),
           button('换一条', () => action('next')),
-          button('少看 30 天', () => action('quiet'))
+          button('少看 30 天', () => action('quiet'))])
         )
       )
       if (data.hint && location.hash !== '#settings' && !state.snapshot?.status?.readOnly)
@@ -443,13 +455,18 @@ export function mount({
       const nav = row(
         button('打开笔记', () => open(c.notePath, c.answer)),
         link('原片', c.url),
-        button('跳过', () => advance('skip')),
-        button('暂停这题', () => advance('pause'))
+        ...(readOnly() ? [] : [button('跳过', () => advance('skip')),
+          button('暂停这题', () => advance('pause'))])
       )
       const reveal = button(
         '查看答案',
         () => {
           reveal.remove()
+          if (readOnly()) {
+            shortcut = null
+            desk.append(el('p', 'answer', c.answer), button('下一题', () => { pos++; display() }))
+            return
+          }
           const ratings = ['again', 'hard', 'easy'].map((rating, i) =>
             button(
               ['1　忘了', '2　有点模糊', '3　记住了'][i],
@@ -473,7 +490,7 @@ export function mount({
         desk,
         nav,
         reflection(c.notePath),
-        label('空格查看答案，按 1、2、3 反馈。跳过不会影响成绩。')
+        label(readOnly() ? '只读浏览，不记录答题进度。' : '空格查看答案，按 1、2、3 反馈。跳过不会影响成绩。')
       )
     }
     display()

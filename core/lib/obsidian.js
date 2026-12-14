@@ -197,7 +197,7 @@ export function safeFilename(name, max = 80) {
 }
 
 /** 原子写：同目录临时文件写入后 rename 覆盖，所有路径都经过 vault 安全层。 */
-async function atomicWrite({ vaultPath, relPath, content } = {}) {
+async function atomicWrite({ vaultPath, relPath, content, exclusive = false } = {}) {
   const parts = toPosix(relPath).split('/').filter(Boolean)
   if (parts.length === 0) throw new Error('缺少文件路径')
   const dirRel = parts.slice(0, -1).join('/')
@@ -205,7 +205,7 @@ async function atomicWrite({ vaultPath, relPath, content } = {}) {
   const tmpRel = relPath + '.tmp.' + process.pid + '.' + Date.now() + '.' + Math.random().toString(36).slice(2, 8)
   try {
     await safeWriteFile({ vaultPath, relPath: tmpRel, content })
-    await safeRename({ vaultPath, fromRelPath: tmpRel, toRelPath: relPath })
+    await safeRename({ vaultPath, fromRelPath: tmpRel, toRelPath: relPath, exclusive })
   } catch (error) {
     try {
       await safeUnlink({ vaultPath, relPath: tmpRel })
@@ -552,8 +552,8 @@ export function writeVaultText({ vaultPath, relPath, content, expectedText } = {
   const rel = toPosix(String(relPath ?? '')).replace(/^\/+/, '')
   if (!rel) return Promise.resolve({ ok: false, error: '缺少文件路径' })
   return runVaultTask(async () => {
-    if (expectedText !== undefined && await safeReadFile({vaultPath,relPath:rel}) !== expectedText) throw new Error('正文已改变，请刷新后重试')
-    await atomicWrite({ vaultPath, relPath: rel, content: String(content ?? '') })
+    if (expectedText != null && await safeReadFile({vaultPath,relPath:rel}) !== expectedText) throw new Error('正文已改变，请刷新后重试')
+    await atomicWrite({ vaultPath, relPath: rel, content: String(content ?? ''), exclusive: expectedText === null })
     return { ok: true, relPath: rel }
   })
 }

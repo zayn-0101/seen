@@ -247,6 +247,7 @@ export function toolsView({
       box.append(group('学科之间', ...data.connections.map((r) => noteButton(r, r.from + ' · ' + r.reason))))
     if (data.thoughts.length)
       box.append(group('自己的想法', ...data.thoughts.map((r) => noteButton(r, r.text))))
+    if (data.undated?.length) box.append(fold('未标日期的补充', ...data.undated.map(r => noteButton(r, r.text))))
     if (data.revisited.length) box.append(fold('这段时间重温过', ...data.revisited.map((r) => noteButton(r))))
     if (data.rows.length) box.append(fold('全部收录', ...data.rows.map((r) => noteButton(r))))
     const request = { period, date: anchor }

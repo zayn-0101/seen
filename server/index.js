@@ -8,7 +8,7 @@
 import { createServer } from 'node:http'
 import { readFile, stat } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
-import { join, dirname, extname, normalize, relative } from 'node:path'
+import { basename, join, dirname, extname, normalize, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { execFile, spawn } from 'node:child_process'
@@ -407,7 +407,7 @@ const studyWrites = new Map([
 ])
 
 let storagePreview = null
-const READ_ONLY_POSTS = new Set(['/api/ask', '/api/check', '/api/llm/models', '/api/llm/test', '/api/vault/probe', '/api/notes/open'])
+const READ_ONLY_POSTS = new Set(['/api/storage/prepare', '/api/storage/confirm', '/api/ask', '/api/check', '/api/llm/models', '/api/llm/test', '/api/vault/probe', '/api/notes/open'])
 
 async function serveStatic(req, res, pathname) {
   const safe = pathname === '/' ? '/index.html' : pathname
@@ -479,7 +479,21 @@ const server = createServer(async (req, res) => {
     if (pathname === '/api/storage/preview' && req.method === 'GET') {
       if (url.search) return json(res, 400, { error: '只读检查不接受参数' })
       storagePreview ||= previewStorage(engine.getConfig()).finally(() => { storagePreview = null })
-      return json(res, 200, await storagePreview)
+      return json(res, 200, { ...await storagePreview, device: engine.storage.status() })
+    }
+
+    if (req.method === 'POST' && ['/api/storage/prepare', '/api/storage/confirm'].includes(pathname)) {
+      if (!req.headers.origin || url.search) return json(res, 403, { error: '请从本机设置页操作' })
+      const body = await readBody(req)
+      try {
+        if (pathname === '/api/storage/prepare') return json(res, 200, await engine.storage.prepare(body.action))
+        if (body.confirmed !== true) return json(res, 400, { error: '需要明确确认' })
+        const { backup, ...result } = await engine.storage.confirm(body.token)
+        return json(res, 200, { ...result, backup: basename(backup) })
+      } catch (error) {
+        const message = /^[一-鿿]/.test(error.message) ? error.message : '操作未完成，请检查权限、剩余空间和学习档案'
+        return json(res, 409, { error: message })
+      }
     }
 
     if (pathname === '/api/status' && req.method === 'GET') {
@@ -912,7 +926,7 @@ const server = createServer(async (req, res) => {
       if (status.vault && status.vault.ok === false) return json(res, 503, { error: VAULT_HINT })
       const review = buildWeeklyReview({ videos: engine.getHistory(), now: new Date() })
       if (review.count === 0) return json(res, 200, { ok: true, week: review.label, count: 0, skipped: true })
-      const written = await writeWeeklyReview({
+      const written = await engine.saveWeeklyReview({
         vaultPath: status.vaultPath,
         noteRoot: status.noteRoot,
         label: review.label,
@@ -932,7 +946,7 @@ const server = createServer(async (req, res) => {
 })
 
 async function startGeneratedPages() {
-  if (engine.isReadOnly()) return
+  if (engine.isReadOnly() || engine.storage.status().mode !== 'legacy') return
   const rows = engine.getHistory()
   if (!rows.length) return
   // 等待同步完成，不能根据一份脱离原文的本机快照写入空目录或覆盖既有页面。

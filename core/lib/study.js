@@ -182,23 +182,29 @@ export function createStudy({
     if (!Number.isFinite(now)) throw new Error('请选择日期')
     const report = recap(rows, learning, period, now)
     report.thoughts = []
+    report.undated = []
     for (const row of rows) {
-      const days = learning.notes?.[noteKey(row)]?.thoughtDays || []
-      if (!days.length) continue
       let text
       try {
-        text = extractManualSection(await readRegistered(vaultPath, row))
+        const source = await readRegistered(vaultPath, row, { strict: true })
+        if (source.includes('<!-- MANUAL:') && manualStart(source) < 0) throw new Error('手写区标记异常')
+        text = extractManualSection(source)
       } catch (error) {
         if (error.vaultBlocked) throw error
         ;(report.unavailable ||= []).push(row.title)
         continue
       }
-      for (const line of text.replace(/\n  /g, ' ').split('\n')) {
-        const match = line.match(/^- (\d{4}-\d{2}-\d{2})　(.+)/)
-        if (!match || !days.includes(match[1])) continue
-        const label = recap([], {}, period, new Date(match[1] + 'T12:00:00').getTime()).label
-        if (label === report.label)
-          report.thoughts.push({ title: row.title, notePath: row.notePath, text: match[2], date: match[1] })
+      for (const line of text.replace(/\r\n?/g, '\n').replace(/\n[ \t]+/g, ' ').split('\n')) {
+        const entry = line.trim().replace(/^[-*]\s+/, '')
+        if (!entry) continue
+        const match = entry.match(/^(\d{4}-\d{2}-\d{2})\s+(.+)/)
+        const at = match && new Date(match[1] + 'T12:00:00').getTime()
+        const source = { title: row.title, notePath: row.notePath }
+        if (!match || !Number.isFinite(at) || dateKey(at) !== match[1]) {
+          report.undated.push({ ...source, text: entry })
+        } else if (recap([], {}, period, at).label === report.label) {
+          report.thoughts.push({ ...source, text: match[2], date: match[1] })
+        }
       }
     }
     report.connections = report.picks.flatMap((r) =>
@@ -312,14 +318,18 @@ export function createStudy({
     return { ok: true }
   }
 
-  async function write(action, args = {}) {
+  async function write(action, args = {}, draft) {
+    const stage = (key, value) => {
+      if (draft) draft[key] = value
+      else saveField(key, value)
+    }
     if ((typeof readOnly === 'function' ? readOnly() : readOnly) || blocked()) throw new Error('当前不可写，请检查权限和实例锁')
     if (action === 'feedback' || action === 'grade') {
       const card =
         action === 'grade' ? (await pool([find(args.notePath)])).find((c) => c.cardId === args.cardId) : null
       const learning = structuredClone(state.learning || {})
       const result = action === 'grade' ? grade(card, learning, args) : feedback(getHistory(), learning, args)
-      saveField('learning', learning)
+      stage('learning', learning)
       return result
     }
     if (action === 'preferences') {
@@ -338,7 +348,7 @@ export function createStudy({
           throw new Error('请选择不同的已有学科')
         aliases[from] = args.to
       } else delete aliases[from]
-      saveField('subjectAliases', aliases)
+      stage('subjectAliases', aliases)
       return { ok: true }
     }
     if (action === 'repair') {

@@ -16,7 +16,7 @@ export const storageReasons = {
   'storage-unavailable': '暂时无法完整核对笔记库，请检查目录和访问权限',
   'storage-unregistered': '发现旧笔记，但没有匹配的本机登记。请在设置中查看数据与恢复',
   'storage-symlink': '笔记根目录内存在符号链接，无法完整核对资料',
-  'storage-archive': '发现学习档案，已暂停旧版写入。请在设置中查看数据与恢复',
+  'storage-archive': '当前设备暂停写入学习档案。请在设置中查看数据与恢复',
 }
 
 export function registeredNotes(state) {

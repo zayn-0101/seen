@@ -73,7 +73,7 @@ function safeName(value) {
 function select(input, fields) {
   const out = {}
   for (const key of fields.split(' ')) {
-    if (!Object.hasOwn(input, key)) continue
+    if (!Object.hasOwn(input, key) || input[key] === undefined) continue
     const value = input[key]
     validateProgress(key, value)
     for (const item of Array.isArray(value) ? value : [value]) {
@@ -106,7 +106,7 @@ function membership(state, rows, cards) {
     check(cards.has(session.cardId) && cards.get(session.cardId) === session.notePath)
 }
 
-function* records(state, documents, root, ids) {
+export function* records(state, documents, root, ids) {
   const learning = state.learning || {}
   const aliases = Object.entries(state.subjectAliases || {}).map(([a, b]) => [safeName(a), safeName(b)])
   const subjects = Object.entries(state.subjects).map(([key, group]) => [safeName(key), select(group, 'createdAt updatedAt')])
@@ -126,7 +126,7 @@ function* records(state, documents, root, ids) {
       check(transcript && transcriptNoteOwner(transcript) === row.notePath && transcriptNameMatches(row.transcriptPath, row.notePath))
     }
     const key = noteKey(row)
-    const id = ids ? ids.noteIds[key] : randomUUID()
+    const id = ids?.noteIds[key] || randomUUID()
     const removed = state.removed?.[row.notePath]
     yield {
       type: 'note', id, key, sourceId: videoIdentity(row), fields: select(row, rowFields),
@@ -134,10 +134,13 @@ function* records(state, documents, root, ids) {
       removedAt: removed ? removed.removedAt : null,
       progress: learning.notes?.[key] ? select(learning.notes[key], noteFields) : null,
     }
-    for (const { cardId } of readCards(text, row)) {
+    // 改题后旧卡继续用于核对历史，不进入由当前正文生成的题组。
+    const keys = new Set(readCards(text, row).map(card => card.cardId))
+    for (const old of ids?.owned?.get(id) || []) keys.add(old)
+    for (const cardId of keys) {
       cardPaths.set(cardId, row.notePath)
       yield {
-        type: 'card', id: ids ? ids.cardIds[cardId] : randomUUID(), key: cardId, noteId: id,
+        type: 'card', id: ids?.cardIds[cardId] || randomUUID(), key: cardId, noteId: id,
         progress: learning.cards?.[cardId] ? select(learning.cards[cardId], cardFields) : null,
       }
     }
@@ -153,11 +156,11 @@ function* records(state, documents, root, ids) {
   }
 }
 
-function encode(label, data) {
+export function encode(label, data) {
   return '# 拾影学习记录 · ' + label + '\n\n' + FENCE + 'json\n' + JSON.stringify(data) + '\n' + FENCE + '\n'
 }
 
-function decode(text, label) {
+export function decode(text, label) {
   check(typeof text === 'string')
   const data = JSON.parse(text.split('\n')[3])
   check(text === encode(label, data))
@@ -190,7 +193,7 @@ export function buildBaseline({ state, documents, noteRoot }) {
   return parts
 }
 
-function readRecords(parts, root) {
+export function readRecords(parts, root) {
   const folder = safeName(root) + '/' + ARCHIVE_DIR + '/'
   const manifest = decode(parts.get(folder + MANIFEST), '清单')
   exactKeys(manifest, 'version libraryId lastSeq parts')
@@ -230,6 +233,10 @@ function readRow(entry, documents, root) {
 // 恢复旧键和排期，不重放答题动作。所有引用只查调用方提供的内存表。
 export function restoreBaseline({ documents, parts, noteRoot }) {
   const { libraryId, entries } = readRecords(parts, noteRoot)
+  return restoreEntries({ documents, noteRoot, libraryId, entries })
+}
+
+export function restoreEntries({ documents, noteRoot, libraryId, entries, live = false, recovering = false }) {
   const header = entries[0]
   check(header?.type === 'library')
   const state = defaultState()
@@ -239,6 +246,7 @@ export function restoreBaseline({ documents, parts, noteRoot }) {
   for (const [subject, info] of header.subjects)
     state.subjects[safeName(subject)] = { ...select(info, 'createdAt updatedAt'), videos: [] }
   const ids = { noteIds: {}, cardIds: {} }
+  if (live) ids.owned = new Map()
   const used = new Set()
   const files = new Map()
   const notes = new Set()
@@ -246,7 +254,7 @@ export function restoreBaseline({ documents, parts, noteRoot }) {
     const { type, key, id, progress } = entry
     if (type === 'file') {
       const path = pathInRoot(entry.path, noteRoot)
-      check(documents.has(path) && !files.has(path) && digest(documents.get(path)) === entry.hash)
+      check(documents.has(path) && !files.has(path) && (live || digest(documents.get(path)) === entry.hash))
       files.set(path, documents.get(path))
     } else if (type === 'note' || type === 'card') {
       check(UUID.test(id) && !used.has(id) && /^[a-f0-9]{64}$/.test(key))
@@ -256,6 +264,7 @@ export function restoreBaseline({ documents, parts, noteRoot }) {
         check(Object.hasOwn(state.subjects, row.subject) && !ids.noteIds[key])
         ids.noteIds[key] = id
         notes.add(id)
+        ids.owned?.set(id, [])
         state.subjects[row.subject].videos.push(row)
         if (entry.removedAt !== null) {
           check(Number.isFinite(entry.removedAt))
@@ -265,6 +274,7 @@ export function restoreBaseline({ documents, parts, noteRoot }) {
       } else {
         check(notes.has(entry.noteId) && !ids.cardIds[key])
         ids.cardIds[key] = id
+        ids.owned?.get(entry.noteId).push(key)
         if (progress) (learning.cards ||= {})[key] = select(progress, cardFields)
       }
     } else if (type === 'session') {
@@ -275,8 +285,65 @@ export function restoreBaseline({ documents, parts, noteRoot }) {
       state.seen[safeName(key)] = { ...select(entry.fields, 'at source videoId bvid page'), ignored: true, reason: 'user-ignored', isCourse: false }
     } else check(false)
   }
+  if (live) {
+    for (const [path, text] of documents) {
+      if (files.has(path)) continue
+      if (!recovering) check(!path.startsWith(noteRoot + '/笔记/') && !path.startsWith(noteRoot + '/资料/字幕/'))
+      files.set(path, text)
+    }
+    const expected = indexRecords([...records(state, files, noteRoot, ids)])
+    for (const [key, value] of indexRecords(entries)) {
+      if (value.type === 'file') {
+        exactKeys(value, 'type path hash')
+        check(/^[0-9a-f]{64}$/.test(value.hash))
+      } else check(isDeepStrictEqual(value, expected.get(key)))
+    }
+    return { libraryId, state, ...ids }
+  }
   check(files.size === documents.size)
   // 从恢复结果独立重算所有文件、卡片与旧键的归属，拒绝漏卷、重复项与额外字段。
   check(isDeepStrictEqual(entries, [...records(state, files, noteRoot, ids)]))
   return { libraryId, state, ...ids }
+}
+
+export function indexRecords(entries) {
+  const map = new Map()
+  let ordinal = 0
+  for (const entry of entries) {
+    const key = entry.type + ':' + (entry.type === 'session' ? ordinal++ : entry.path ?? entry.key ?? '')
+    check(!map.has(key))
+    map.set(key, entry)
+  }
+  return map
+}
+
+// 日常评分由学习引擎核对当前原题。只挑出本次涉及的卡片、追加的历史或重温字段。
+export function progressChanges(map, before, learning, action, args) {
+  const put = []
+  function update(key, progress) {
+    const entry = map.get(key)
+    check(entry)
+    if (!isDeepStrictEqual(entry.progress, progress)) put.push([key, { ...entry, progress }])
+  }
+  if (action === 'grade') {
+    const key = 'card:' + args.cardId
+    if (!map.has(key)) return null // 外部新增的原题，需重新登记
+    update(key, select(learning.cards[args.cardId], cardFields))
+    const count = before.sessions?.length || 0
+    const sessions = learning.sessions || []
+    if (sessions.length > count) {
+      const entry = sessions[count]
+      check(sessions.length === count + 1 && entry.cardId === args.cardId && entry.notePath === args.notePath)
+      check(!map.has('session:' + count))
+      put.push(['session:' + count, { type: 'session', fields: select(entry, 'cardId notePath at rating') }])
+    }
+  } else {
+    const header = map.get('library:')
+    const daily = select(learning, dailyFields)
+    if (!isDeepStrictEqual(daily, header.daily)) put.push(['library:', { ...header, daily }])
+    for (const [key, info] of Object.entries(learning.notes || {})) {
+      if (!isDeepStrictEqual(before.notes?.[key], info)) update('note:' + key, select(info, noteFields))
+    }
+  }
+  return put
 }

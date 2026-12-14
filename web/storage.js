@@ -1,6 +1,73 @@
 // 数据与恢复独立于模型表单。用户进入本页才盘点，关闭后丢弃过期响应。
 export function setupStorage({ $, api, el, closeSettingsDialog }) {
-  function renderStorageReport({ mode, counts, issues, rehearsal }) {
+  const post = (action, body) => api('/api/storage/' + action, { method: 'POST', body: JSON.stringify(body) })
+
+  function actionPanel(action) {
+    const panel = el('div', 'storage-confirm')
+    const title = { enable: '启用学习档案', takeover: '在本机接管写入', handoff: '交接给其他设备' }[action]
+    const start = el('button', 'button ghost', '准备' + title)
+    start.type = 'button'
+    const message = el('p', 'storage-note')
+    panel.append(start, message)
+    start.onclick = async () => {
+      start.disabled = true
+      message.textContent = '正在重新核对资料…'
+      let offer
+      try {
+        offer = await post('prepare', { action })
+      } catch (error) {
+        start.disabled = false
+        message.textContent = error.message
+        return
+      }
+      if (!panel.isConnected) return
+      const summary = el('p', '', '会先在本机独立备份并逐项校验 ' + offer.files + ' 个文件。')
+      const description = {
+        enable: '将在笔记库的「资料/学习记录」中新增说明、初始记录和清单。评分、重温、标记和移出记录会随库同步。原笔记和字幕保持原样。待确认材料和私密旧稿留在本机。',
+        takeover: '请等全库同步完成，并核对最后记录和校验码。较旧的副本无法显示尚未同步的进度。两台离线设备的答题记录无法自动合并。',
+        handoff: '交接后本机只读。等待整个笔记库同步完成后，在新设备核对校验码并接管。',
+      }
+      const agree = el('label', 'storage-agree')
+      const check = el('input')
+      check.type = 'checkbox'
+      agree.append(check, el('span', '', action === 'takeover' ? '我已停用原设备的写入，确认这是最新完整副本'
+        : action === 'handoff' ? '我已完成本机操作，确认停止在本机写入' : '我同意将学习进度保存到这个 Obsidian 库'))
+      const submit = el('button', 'button primary', '确认' + title)
+      const cancel = el('button', 'button quiet', '取消')
+      submit.type = cancel.type = 'button'
+      submit.disabled = true
+      check.onchange = () => { submit.disabled = !check.checked }
+      cancel.onclick = checkStorage
+      submit.onclick = async () => {
+        if (!check.checked || submit.disabled) return
+        submit.disabled = cancel.disabled = check.disabled = $('checkStorage').disabled = true
+        message.textContent = '正在备份、写入并校验，请保持应用运行。'
+        try {
+          const result = await post('confirm', { token: offer.token, confirmed: true })
+          panel.replaceChildren(el('strong', '', result.mode === 'writer' ? '本机已接管写入' : '已交接，本机只读'),
+            el('p', 'storage-note', '记录 ' + result.lastSeq + ' · 校验码 ' + result.code),
+            el('p', 'storage-note', '本机备份保存在状态目录同级的 backups/' + result.backup))
+          const refresh = el('button', 'button primary', '刷新页面')
+          refresh.type = 'button'
+          refresh.onclick = () => location.reload()
+          panel.append(refresh)
+          if (!panel.isConnected) location.reload()
+        } catch (error) {
+          message.textContent = error.message
+          cancel.disabled = false
+          cancel.textContent = '重新检查'
+        } finally {
+          $('checkStorage').disabled = false
+        }
+      }
+      message.textContent = ''
+      panel.replaceChildren(el('strong', '', title), summary, el('p', '', description[action]), agree, submit, cancel, message)
+      panel.scrollIntoView({ block: 'nearest' })
+    }
+    return panel
+  }
+
+  function renderStorageReport({ mode, counts, issues, rehearsal, device }) {
     const result = $('storageResult')
     const stored = mode === 'archive'
     const summary = rehearsal.ok ? (stored ? '学习档案校验通过' : '恢复预演通过')
@@ -10,13 +77,18 @@ export function setupStorage({ $, api, el, closeSettingsDialog }) {
     if (rehearsal.ok) {
       const size = Math.ceil(rehearsal.bytes / 1024) + ' KiB'
       banner.append(el('p', '', stored
-        ? '已从库内档案读回记录。当前保持只读，尚未接管这个库。'
+        ? device?.mode === 'writer' ? '本机可写。学习进度已保存到笔记库。' :
+          device?.mode === 'reader' ? '已读回学习记录。本机只读，尚未接管写入。' : '本机暂停写入，请核对档案与设备状态。'
         : '原文与本机进度核对一致。预计新增 ' + size + '，尚未写入笔记库。'))
     }
     for (const item of issues) {
       banner.append(el('p', '', item.message + (item.count > 1 ? '（' + item.count + ' 处）' : '')))
     }
     result.replaceChildren(banner)
+    if (stored && device?.code) {
+      banner.append(el('p', '', '记录 ' + device.lastSeq + ' · 校验码 ' + device.code + ' · ' +
+        new Date(device.updatedAt).toLocaleString('zh-CN')))
+    }
     function group(title, entries) {
       const items = el('dl', 'storage-counts')
       for (const [label, value] of entries) {
@@ -48,6 +120,22 @@ export function setupStorage({ $, api, el, closeSettingsDialog }) {
     const hint = mode === 'legacy' && rehearsal.ok ? '换机前请同时备份完整笔记库和本机状态目录。只复制笔记库会遗漏学习进度。'
       : '本次检查只读取资料，不会改写文件，也不会调用模型。'
     result.append(el('p', 'storage-footnote', hint))
+    const download = el('button', 'button quiet', '导出核对报告')
+    download.type = 'button'
+    download.onclick = () => {
+      const data = JSON.stringify({ mode, counts, issues, rehearsal, device }, null, 2)
+      const url = URL.createObjectURL(new Blob([data], { type: 'application/json' }))
+      const link = el('a')
+      link.download = '拾影-核对报告-' + Date.now() + '.json'
+      link.href = url
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(url), 10000)
+    }
+    result.append(download)
+    if (rehearsal.ok) {
+      const action = { legacy: 'enable', writer: 'handoff', reader: 'takeover' }[device?.mode]
+      if (action) result.append(actionPanel(action))
+    }
   }
 
   let storageRequest = 0

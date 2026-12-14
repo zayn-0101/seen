@@ -531,6 +531,10 @@ textarea.url-input { display: block; resize: none; font: inherit; line-height: 1
 .storage-counts dd { margin: 0; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .storage-note, .storage-footnote { font-size: 12px; color: var(--muted); margin: 9px 0 0; }
 .storage-footnote { margin-top: 16px; }
+.storage-confirm { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 14px; overflow-wrap: anywhere; }
+.storage-confirm .button + .button { margin-inline-start: 6px; }
+.storage-agree { display: flex; gap: 8px; align-items: baseline; margin: 14px 0; cursor: pointer; }
+.storage-agree input { flex: none; width: auto; }
 @media (max-width: 420px) {
   .storage-counts { column-gap: 14px; font-size: 12px; }
 }

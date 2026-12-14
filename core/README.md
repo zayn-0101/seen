@@ -1,6 +1,6 @@
 # Seen Core · 视频知识引擎
 
-拾影（Seen）从浏览器识别视频，按收录偏好筛选，获取字幕并生成 Obsidian 笔记。今天、轻复习、探索与回顾共用本地学习记录。
+拾影（Seen）从浏览器识别视频，按收录偏好筛选，获取字幕并生成 Obsidian 笔记。今天、轻复习、探索与回顾共用学习记录。旧库默认保留本机进度，启用档案后从 Obsidian 恢复。
 
 纯 ESM、零 npm 依赖，可单独 import 和测试；外部可执行文件（yt-dlp、ffmpeg、whisper-cli）按需探测，yt-dlp 与 ffmpeg 缺失时会自动下载并校验，whisper-cli 与本地模型由面板引导安装。
 
@@ -25,6 +25,7 @@ rebuildKnowledgePages() / resummarizeNote({ notePath }) / reprobeVault()
 study.read(action, args) / study.write(action, args) / study.menu() / study.prefs()
 getReviews() / recordReview({ notePath, rating }) / askLibrary({ question, notePaths, mode }) / setNoteType({ notePath, contentType })
 renameTag({ from, to }) / getStatus() / getSnapshot() / getHistory() / getConfig() / getEvents()
+storage.status() / storage.prepare(action) / storage.confirm(token)
 onEvent(fn) / isReadOnly() / isStarted()
 ```
 
@@ -58,6 +59,7 @@ onEvent(fn) / isReadOnly() / isStarted()
 | `lib/download.js` | 下载候选地址：官方优先，GitHub release 追加镜像兜底 |
 | `lib/foreground*.js` | 前台窗口检测（优先读菜单栏应用的 AX 快照；空白页时扫描同浏览器其他窗口；多 Chrome 实例按 PID 回退 System Events） |
 | `lib/storage-guard.js` `storage-preview.js` `learning-archive.js` | 启动写保护、库内文件盘点和分卷恢复核对。详见[数据与恢复](../docs/contracts.md#数据与恢复预览) |
+| `lib/learning-journal.js` `storage-io.js` `storage-session.js` | 学习进度分卷、写入事务、备份、设备交接和只读恢复 |
 | `lib/state.js` `instance-lock.js` | 状态快照、去重和服务与维护脚本共享的写锁 |
 | `lib/mnemon.js` | 可选的本地记忆库写入 |
 | `lib/index-note.js` `review.js` `notify.js` | 视频/概念/标签索引、每周回顾、系统通知 |

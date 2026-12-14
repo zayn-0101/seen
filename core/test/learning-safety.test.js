@@ -98,7 +98,10 @@ test('按登记范围筛选再截取，后段原句能进入问答材料，离�
   assert.ok(!prompt.includes('私密文字'))
 })
 
-test('收录到重整、移出、恢复；不发送手写内容，不误伤另一张卡', async () => {
+test('收录到重整、移出、恢复；不发送手写内容，不误伤另一张卡', () => learningJourney(false))
+test('启用学习档案后收录、重整、移出、恢复、学科合并和保存回顾', () => learningJourney(true))
+
+async function learningJourney(portable) {
   const root = await mkdtemp(join(tmpdir(), 'seen-personal-'))
   const vaultPath = join(root, 'vault'),
     stateDir = join(root, 'state')
@@ -149,6 +152,10 @@ test('收录到重整、移出、恢复；不发送手写内容，不误伤另�
   })
   const read = () => readFile(join(vaultPath, notePath), 'utf8')
   const initial = await read()
+  if (portable) {
+    const offer = await engine.storage.prepare('enable')
+    await engine.storage.confirm(offer.token)
+  }
   fail = true
   assert.equal((await engine.resummarizeNote({ notePath })).code, 'kept')
   assert.equal(await read(), initial)
@@ -223,7 +230,15 @@ test('收录到重整、移出、恢复；不发送手写内容，不误伤另�
     true
   )
   assert.equal((await engine.study.read('cards')).done, 1)
-})
+  if (portable) {
+    const { previewStorage } = await import('../lib/storage-preview.js')
+    const check = await previewStorage(engine.getConfig())
+    assert.deepEqual(check.issues, [])
+    assert.equal(check.counts.sessions, 1)
+    assert.equal(check.counts.registered, 3)
+    assert.equal(check.counts.recaps, 1)
+  }
+}
 import { videosForManual } from '../lib/rebuild.js'
 import { proofreadTranscript } from '../lib/proofread.js'
 

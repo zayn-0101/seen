@@ -39,13 +39,14 @@ import { cleanDisplayTitle, pickOriginalTitle } from './text.js'
 import { findRelatedVideos } from './concept.js'
 import { buildTagVocabulary, mergeNoteTags, mergeTags, mergeTagInVideos, rememberTags } from './tags.js'
 import { buildHistoryFromState, findDuplicateVideos, rebuildKnowledgePages as rebuildPages, writeKnowledgeIndexes } from './rebuild.js'
+import { storageSession } from './storage-session.js'
 import { checkStorage, storageReasons } from './storage-guard.js'
 import { ask } from './retrieval.js'
 import { searchVault, listMarkdownFiles, listMarkdownFilesDetailed } from './vault-search.js'
 import { contentTypeDisplayLabel, isContentType, normalizeContentType, scoreNoteQuality } from './note-content.js'
 import { parseNoteMarkdown } from './note-check.js'
 import { normalizeNoteLayout, normalizeNoteRoot, normalizeStateAuxPaths, transcriptNoteRelPath, AUX_DIR, BACKUP_DIR, TRANSCRIPT_DIR, VIDEO_DIR } from './paths.js'
-import { writeVaultText, resolveVaultPath, ensureVaultDirs, writeVideoNote, writeTranscriptNote, readTranscriptNote, readVaultText, readNoteIdentity, updateNoteReview, updateNoteTags, updateNoteType, openInObsidian, setVaultGuard, drainVaultQueue, toPosix } from './obsidian.js'
+import { writeWeeklyReview, writeVaultText, resolveVaultPath, ensureVaultDirs, writeVideoNote, writeTranscriptNote, readTranscriptNote, readVaultText, readNoteIdentity, updateNoteReview, updateNoteTags, updateNoteType, openInObsidian, setVaultGuard, drainVaultQueue, toPosix } from './obsidian.js'
 import { parseTranscriptNote, renderTranscriptNote, transcriptNoteOwner } from './transcript-note.js'
 import { collectReviews, initialReview, nextReview, normalizeRating } from './review-schedule.js'
 import { VAULT_HINT, createVaultGuard, probeVaultAccess } from './vault-access.js'
@@ -197,6 +198,21 @@ export function apply(ctx, rawConfig = {}) {
   // 补记先留在内存。库中仍有未登记原文时，权限重试也不能先提交局部结果。
   let stagedRecovery = null
   let disposed = false
+  const storage = storageSession({
+    config: { vaultPath, noteRoot: config.noteRoot, stateDir: config.stateDir },
+    state, persistState,
+    async recoverEdits() {
+      await reconcilePendingState()
+      await study.recover()
+    },
+    protect(reason) {
+      if (reason && started) stop()
+      setProtection(reason)
+    },
+    busy: () => started || processQueue.size() || openBatches || stagedRecovery,
+    disabled: () => Boolean(fixedReason || disposed || recoveryPromise || vaultGuard.isBlocked() ||
+      (readOnly && readOnlyReason !== 'storage-archive')),
+  })
   function schedulePendingRecovery() {
     if (fixedReason || disposed) return Promise.resolve()
     if (recoveryPromise) return recoveryPromise
@@ -205,6 +221,7 @@ export function apply(ctx, rawConfig = {}) {
       const configForCheck = { vaultPath, noteRoot: config.noteRoot }
       const reason = vaultGuard.isBlocked() ? 'storage-unavailable' : await checkStorage(configForCheck, state)
       if (disposed) return
+      if (!vaultGuard.isBlocked() && await storage.open(reason === 'storage-archive')) return
       if (reason) {
         if (started) stop()
         setProtection(reason)
@@ -1396,7 +1413,7 @@ export function apply(ctx, rawConfig = {}) {
 
   // 轮询候选与显式操作按提交顺序共享处理器。
   const processQueue = createProcessQueue({
-    run: async item => {
+    run: item => storage.run(item.localEdit ? 'edit' : 'capture', {}, async () => {
       try {
         if (item.automatic && state.preferences?.mode==='manual') return {ok:true,skipped:true,message:'当前仅手动收录'}
         if (typeof item.localEdit==='function') {
@@ -1414,7 +1431,7 @@ export function apply(ctx, rawConfig = {}) {
       } finally {
         emit('queue',{size:Math.max(0,processQueue.size()-1),waiting:Math.max(0,processQueue.size()-2)})
       }
-    },
+    }),
     keyOf: item => item?.localEdit ? '' : item?.key || identifyInput(item).key,
     maxPending: 8,
     onError: (error, item) => {
@@ -1914,7 +1931,7 @@ export function apply(ctx, rawConfig = {}) {
     } finally {
       openBatches--
       if (openBatches === 0) {
-        const warning = await updateChangedPages()
+        const warning = await storage.run('pages', {}, updateChangedPages)
         if (warning && result) result.warnings = [...(result.warnings || []), warning]
       }
     }
@@ -2647,8 +2664,23 @@ export function apply(ctx, rawConfig = {}) {
     rebuild:rebuildKnowledgePages,
     submit:localEdit=>processQueue.submit({localEdit}),
     repair:(row,part)=>part==='summary'?resummarizeNote(row):processQueue.submit({...row,repairPart:part,refresh:true,force:true,previousNotePath:row.notePath})})
+  const store = (action, task) => (...args) => readOnly ? task(...args) : storage.run(action, {}, () => task(...args))
   const controller = {
-    study,
+    storage: storage.api,
+    saveWeeklyReview: store('weekly', ({ label, markdown }) => {
+      if (readOnly) throw new Error(readOnlyMessage)
+      return writeWeeklyReview({ label, markdown, vaultPath, noteRoot: config.noteRoot })
+    }),
+    study: {
+      ...study,
+      write(action, args) {
+        if (['grade', 'feedback', 'alias'].includes(action))
+          return storage.run(action, args, draft => study.write(action, args, draft), true)
+        if (['comparison', 'save-recap'].includes(action))
+          return storage.run(action, {}, () => study.write(action, args))
+        return study.write(action, args)
+      },
+    },
     ready,
     start,
     stop,
@@ -2670,20 +2702,20 @@ export function apply(ctx, rawConfig = {}) {
     retryFailure,
     refreshHistory,
     resummarizeNote,
-    setNoteType,
-    rebuildKnowledgePages,
+    setNoteType: store('setNoteType', setNoteType),
+    rebuildKnowledgePages: store('rebuildKnowledgePages', rebuildKnowledgePages),
     getReviews,
-    recordReview,
+    recordReview: store('recordReview', recordReview),
     askLibrary,
     excludedPaths,
-    renameTag,
+    renameTag: store('renameTag', renameTag),
     getFailures,
     getStatus: buildStatus,
     getSnapshot,
     getHistory,
     listPendingCandidates,
     confirmPending,
-    ignorePending,
+    ignorePending: store('ignorePending', ignorePending),
     getConfig: getSafeConfig,
     getEvents: () => recentEvents.slice(-40),
     getLastForeground: () => state.lastForeground ? { ...state.lastForeground, isBrowser: isBrowserName(state.lastForeground.app, config) } : null,

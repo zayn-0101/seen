@@ -8,7 +8,7 @@
  * 边界：只处理符号链接，不处理硬链接；不宣称完全隔离。
  */
 
-import { copyFile, lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { copyFile, link, lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
 
 export class VaultPathError extends Error {
@@ -211,13 +211,16 @@ export async function safeUnlink({ vaultPath, relPath } = {}) {
 }
 
 /** 安全重命名 vault 内文件（源与目标都必须是普通路径，目标父目录安全创建）。 */
-export async function safeRename({ vaultPath, fromRelPath, toRelPath } = {}) {
+export async function safeRename({ vaultPath, fromRelPath, toRelPath, exclusive = false } = {}) {
   const source = await resolveVaultPath({ vaultPath, relPath: fromRelPath, forWrite: true })
   const parts = splitRel(toRelPath)
   if (!parts.length) throw new VaultPathError('vault-path-invalid', '缺少目标路径')
   await ensureVaultDir({ vaultPath, relDir: parts.slice(0, -1).join('/') })
   const target = await resolveVaultPath({ vaultPath, relPath: toRelPath, forWrite: true })
-  await rename(source, target)
+  if (exclusive) {
+    await link(source, target)
+    await unlink(source)
+  } else await rename(source, target)
   return target
 }
 
