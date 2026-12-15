@@ -418,10 +418,9 @@ function renderSummary(data, stageText) {
   }
 
   if (data.notePath) {
-    const link = el('a', 'note-link', '在 Obsidian 中打开 ↗')
-    link.href = obsidianUrl(data.notePath)
-    link.target = '_blank'
-    link.rel = 'noreferrer'
+    const link = el('button', 'note-link', '在 Obsidian 中打开 ↗')
+    link.type = 'button'
+    link.addEventListener('click', () => openNoteInObsidian(data.notePath))
     body.append(link)
   }
 
@@ -439,11 +438,14 @@ function renderSummary(data, stageText) {
   $('summaryStage').className = 'stage done'
 }
 
-function obsidianUrl(notePath) {
-  const vaultPath = state.snapshot?.status?.vaultPath || ''
-  const vault = (vaultPath || 'Obsidian Vault').split('/').filter(Boolean).pop() || 'Obsidian Vault'
-  const file = String(notePath || '').replace(/\.md$/i, '')
-  return 'obsidian://open?vault=' + encodeURIComponent(vault) + '&file=' + encodeURIComponent(file)
+/** 所有打开 Obsidian 的入口都走服务端校验，不再生成 obsidian:// 直链。 */
+async function openNoteInObsidian(notePath) {
+  if (!notePath) return
+  try {
+    await api('/api/notes/open', { method: 'POST', body: JSON.stringify({ notePath }) })
+  } catch (error) {
+    showToast('打开笔记失败：' + (error?.message || String(error)))
+  }
 }
 
 /** 按搜索词与学科筛选知识库；关键词里含学科与摘要，方便找回旧笔记。 */
@@ -509,7 +511,11 @@ function renderVaultSearch(results, query, stats = {}) {
     if (row) {
       title.className='local-source'
       title.onclick=()=>document.dispatchEvent(new CustomEvent('seen:open',{detail:{notePath:row.notePath,q:query}}))
-    } else title.href=obsidianUrl(notePath)
+    } else {
+      title.className='local-source'
+      title.type='button'
+      title.onclick=()=>openNoteInObsidian(notePath)
+    }
     title.textContent = item.title
     const path = document.createElement('span')
     path.className = 'vault-search-path'
@@ -616,7 +622,21 @@ function renderConcepts(rows) {
   if (!active) return
   const list = el('ul', 'concept-videos')
   for (const video of active.videos) {
-    list.append(el('li', '', video.title + (video.subject ? ' · ' + video.subject : '')))
+    const item = el('li')
+    const pick = el('button', 'concept-video', video.title + (video.subject ? ' · ' + video.subject : ''))
+    pick.type = 'button'
+    pick.title = '在知识库中筛选概念「' + active.name + '」'
+    pick.addEventListener('click', () => {
+      const search = $('historySearch')
+      if (search) {
+        search.value = active.name
+        renderHistory()
+        search.focus({ preventScroll: true })
+        $('history')?.scrollIntoView?.({ block: 'start', behavior: 'smooth' })
+      }
+    })
+    item.append(pick)
+    list.append(item)
   }
   box.append(list)
 }
@@ -756,22 +776,23 @@ function renderAskAnswer(data) {
   }
   const citations = Array.isArray(data.citations) ? data.citations : []
   const citationsByPath = new Map(citations.map((item) => [item.notePath, item.title]))
-  const body = renderMarkdown(data.answer, { el, obsidianUrl, citations: citationsByPath })
+  const body = renderMarkdown(data.answer, { el, openNote: openNoteInObsidian, citations: citationsByPath })
   box.replaceChildren(body)
   for (const source of data.sources || []) {
     const registered=state.history?.some(r=>r.notePath===source.notePath)
     const button = el(registered?'button':'a','local-source',source.title+' · '+(source.evidence?.text || source.snippet || '打开原文'))
     if(registered) button.addEventListener('click',()=>document.dispatchEvent(new CustomEvent('seen:open',{detail:{notePath:source.notePath,q:source.evidence?.term || data.question}})))
-    else button.href=obsidianUrl(source.notePath)
+    else { button.type='button'; button.addEventListener('click',()=>openNoteInObsidian(source.notePath)) }
     box.append(button)
   }
   if (citations.length) {
     const listNode = el('div', 'ask-citations')
     listNode.append(el('span', 'ask-citations-label', '引用：'))
     for (const item of citations) {
-      const link = document.createElement('a')
+      const link = document.createElement('button')
+      link.type = 'button'
       link.className = 'ask-citation'
-      link.href = obsidianUrl(item.notePath)
+      link.addEventListener('click', () => openNoteInObsidian(item.notePath))
       link.textContent = item.title || item.notePath
       listNode.append(link)
     }
@@ -829,10 +850,9 @@ function renderDuplicateNotes(groups = []) {
     const paths = el('ul')
     for (const note of notes) {
       const item = el('li')
-      const link = el('a', '', note.subject + ' · ' + note.title)
-      link.href = obsidianUrl(note.notePath)
-      link.target = '_blank'
-      link.rel = 'noreferrer'
+      const link = el('button', 'text-button', note.subject + ' · ' + note.title)
+      link.type = 'button'
+      link.addEventListener('click', () => openNoteInObsidian(note.notePath))
       link.title = note.notePath
       item.append(link)
       paths.append(item)
@@ -2386,5 +2406,5 @@ $('testLlm').addEventListener('click', testCurrent)
 
 // 学习页首次绘制依赖只读状态与笔记库路径，和脚本并行加载。
 Promise.all([import('./study.js'), initialStatus])
-  .then(([{ mount }]) => mount({ api, el, load, showToast, obsidianUrl, updateNoteType, resummarizeNote, types: CONTENT_TYPE_OPTIONS, state }))
+  .then(([{ mount }]) => mount({ api, el, load, showToast, openNote: openNoteInObsidian, updateNoteType, resummarizeNote, types: CONTENT_TYPE_OPTIONS, state }))
   .catch(error=>showToast('学习面板载入失败 · '+error.message,true))

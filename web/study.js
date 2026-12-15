@@ -3,13 +3,78 @@ import { toolsView } from './study-tools.js'
 import { renderMarkdown } from './markdown.js'
 import { readerCards } from './reader-cards.js'
 
+// 整页刷新时只清空一次本轮临时复测；页面内路由切换不会重复清空。
+let retestClearedThisLoad = false
+
+// 轻复习只对忘了/模糊展示原片证据；本轮临时复测只走独立的 retest 接口。
+export function ratingNeedsEvidence(rating) {
+  return rating === 'again' || rating === 'hard'
+}
+
+export function evidenceSupplementText(item) {
+  const text = String(item?.text || '').trim()
+  const url = String(item?.url || '').trim()
+  return (text + (url ? '（原片：' + url + '）' : '')).slice(0, 2000)
+}
+
+export function normalizeRetestState(data) {
+  const items = Array.isArray(data?.items) ? data.items : []
+  const count = Number(data?.count)
+  const total = Number(data?.total)
+  return {
+    count: Number.isFinite(count) ? count : items.length,
+    total: Number.isFinite(total) ? total : items.length,
+    items,
+  }
+}
+
+export function findTranscriptMatches(text, query) {
+  const term = String(query || '').trim()
+  if (!term) return []
+  const needle = term.toLowerCase()
+  const matches = []
+  String(text ?? '').split('\n').forEach((line, lineIndex) => {
+    const lower = line.toLowerCase()
+    let from = 0
+    while (from <= lower.length - needle.length) {
+      const index = lower.indexOf(needle, from)
+      if (index < 0) break
+      matches.push({
+        lineIndex,
+        index,
+        line,
+        stamp: line.match(/^\[([\d:]+)\]/)?.[1] || '',
+        length: needle.length,
+      })
+      from = index + Math.max(1, needle.length)
+    }
+  })
+  return matches
+}
+
+export function transcriptTimeUrl(item, stamp) {
+  if (!stamp || item?.source === 'douyin' || !/^https?:/.test(item?.url || '')) return ''
+  try {
+    const url = new URL(item.url)
+    const seconds = stamp.split(':').reduce((sum, part) => sum * 60 + Number(part), 0)
+    url.searchParams.set('t', seconds + (item.source === 'youtube' ? 's' : ''))
+    return url.href
+  } catch {
+    return ''
+  }
+}
+
+export function shouldRefreshOnVisible({ visibilityState, dialogOpen, view, editing, hasDraft }) {
+  return visibilityState === 'visible' && !dialogOpen && view === 'today' && !editing && !hasDraft
+}
+
 // 阅读笔记使用本地 Markdown 视图。字幕、文件名和错误仍按纯文本显示。
 export function mount({
   api,
   el,
   load,
   showToast,
-  obsidianUrl,
+  openNote,
   updateNoteType,
   resummarizeNote,
   types,
@@ -22,7 +87,7 @@ export function mount({
   const navigate = setupNavigation(document)
   const get = (path, params = {}) => api('/api/' + path + '?' + new URLSearchParams(params))
   const post = (path, data) => api('/api/' + path, { method: 'POST', body: JSON.stringify(data) })
-  const markdown = (text, options) => renderMarkdown(text, { el, obsidianUrl, ...options })
+  const markdown = (text, options) => renderMarkdown(text, { el, openNote, ...options })
   const title = (text) => el('h1', 'study-title', text)
   const label = (text) => el('p', 'label', text)
   const day = (ms) =>
@@ -39,7 +104,7 @@ export function mount({
   }
   const link = (text, href, cls = 'quiet') => {
     const a = el('a', cls, text)
-    if (/^https?:\/\/|^obsidian:\/\//i.test(href)) {
+    if (/^https?:\/\//i.test(href)) {
       a.href = href
       a.target = '_blank'
       a.rel = 'noreferrer'
@@ -75,26 +140,10 @@ export function mount({
     return box
   }
   function openOriginal(notePath, cls = 'quiet') {
-    const a = link('在 Obsidian 中打开', obsidianUrl(notePath), cls)
-    a.removeAttribute('target')
-    a.onclick = async (event) => {
-      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
-      event.preventDefault()
-      if (a.ariaBusy === 'true') return
-      a.ariaBusy = 'true'
-      try {
-        await post('notes/open', { notePath })
-      } catch (error) {
-        if (error.status === 503) {
-          a.onclick = null
-          a.textContent = '尝试用 Obsidian 链接打开'
-        }
-        warn(error)
-      } finally {
-        a.ariaBusy = 'false'
-      }
-    }
-    return a
+    // 所有打开 Obsidian 的入口都经服务端校验，不再生成 obsidian:// 直链。
+    const b = button('在 Obsidian 中打开', () => post('notes/open', { notePath }), cls)
+    b.title = '由本机服务校验后打开 Obsidian'
+    return b
   }
   const readOnly = () => Boolean(state.snapshot?.status?.readOnly)
   const drafts = new Map()
@@ -179,32 +228,54 @@ export function mount({
       reader.append(excerpt)
     }
     reader.append(renderNote(data.text))
-    if (data.transcript) {
-      const source = el('pre', 'reading-text', data.transcript)
+    const hasTranscript = Boolean(String(data.transcript || '').trim())
+    if (hasTranscript) {
+      const source = el('pre', 'reading-text')
+      const lines = data.transcript.split('\n')
+      const lineNodes = lines.map((line, index) => {
+        const span = el('span', 'transcript-line', line + (index < lines.length - 1 ? '\n' : ''))
+        span.id = 'transcript-line-' + req + '-' + index
+        source.append(span)
+        return span
+      })
       const search = el('input', 'study-field')
       search.placeholder = '在字幕里找一句话'
       search.setAttribute('aria-label', search.placeholder)
       const results = el('div', 'find-lines')
+      const locateLine = (index) => {
+        for (const node of lineNodes) node.classList?.remove?.('located')
+        const target = lineNodes[index]
+        if (!target) return
+        target.classList?.add?.('located')
+        if (typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'center', behavior: 'smooth' })
+        if (typeof target.focus === 'function') {
+          target.tabIndex = -1
+          target.focus({ preventScroll: true })
+        }
+      }
       search.oninput = () => {
         results.replaceChildren()
         const term = search.value.trim()
         if (!term) return
-        const pos = data.transcript.toLowerCase().indexOf(term.toLowerCase())
-        if (pos < 0) results.append(label('没找到匹配的原句'))
-        else {
-          const start = data.transcript.lastIndexOf('\n', pos) + 1
-          const line = data.transcript.slice(start).split('\n')[0]
-          results.append(el('p', 'quote', line.slice(Math.max(0, pos - start - 90), pos - start + 160)))
-          const stamp = line.match(/^\[([\d:]+)\]/)
-          if (stamp && item.source !== 'douyin' && /^https?:/.test(item.url)) {
-            const url = new URL(item.url)
-            url.searchParams.set(
-              't',
-              stamp[1].split(':').reduce((s, n) => s * 60 + Number(n), 0) +
-                (item.source === 'youtube' ? 's' : '')
-            )
-            results.append(link('跳到原片', url.href))
-          }
+        const matches = findTranscriptMatches(data.transcript, term)
+        if (!matches.length) {
+          results.append(label('没找到匹配的原句'))
+          return
+        }
+        results.append(label('找到 ' + matches.length + ' 处匹配'))
+        for (const match of matches) {
+          const hit = el('div', 'transcript-hit')
+          const quote = el('p', 'quote')
+          const before = match.line.slice(0, match.index)
+          const text = match.line.slice(match.index, match.index + match.length)
+          const after = match.line.slice(match.index + match.length)
+          quote.append(before, el('mark', '', text), after)
+          const actions = el('div', 'transcript-hit-actions')
+          actions.append(button('定位字幕行', () => locateLine(match.lineIndex), 'quiet'))
+          const url = transcriptTimeUrl(item, match.stamp)
+          if (url) actions.append(link('跳到原片', url))
+          hit.append(quote, actions)
+          results.append(hit)
         }
       }
       reader.append(fold('查看字幕原文', search, results, source))
@@ -277,35 +348,40 @@ export function mount({
         warn(e)
       }
     }
-    if (!readOnly()) reader.append(
-      versionPanel,
-      fold(
-        '整理与管理',
-        row(
-          subject,
-          button('调整学科', async () => {
-            await post('notes/subject', { notePath, subject: subject.value, hash: data.hash })
-            await load()
-            await open(notePath)
-          }),
-          type,
-          status
-        ),
-        row(
-          button('用存档重新整理', async (b) => {
-            const changed = await resummarizeNote(notePath, b)
-            if (changed && seq === req && dialog.open) await open(notePath)
-          }),
-          button('移出知识库', async () => {
-            if (!confirm('移出后将暂停推荐和复习，保留原文件，可随时恢复。')) return
-            await post('notes/remove', { notePath })
-            dialog.close()
-            await load()
-            await route()
-          }, 'quiet danger')
+    if (!readOnly()) {
+      const manageActions = [
+        button('移出知识库', async () => {
+          if (!confirm('移出后将暂停推荐和复习，保留原文件，可随时恢复。')) return
+          await post('notes/remove', { notePath })
+          dialog.close()
+          await load()
+          await route()
+        }, 'quiet danger')
+      ]
+      if (hasTranscript) {
+        manageActions.unshift(button('用存档重新整理', async (b) => {
+          const changed = await resummarizeNote(notePath, b)
+          if (changed && seq === req && dialog.open) await open(notePath)
+        }))
+      }
+      reader.append(
+        versionPanel,
+        fold(
+          '整理与管理',
+          row(
+            subject,
+            button('调整学科', async () => {
+              await post('notes/subject', { notePath, subject: subject.value, hash: data.hash })
+              await load()
+              await open(notePath)
+            }),
+            type,
+            status
+          ),
+          row(...manageActions)
         )
       )
-    )
+    }
     if (!dialog.open) dialog.showModal()
     if (refresh) {
       if (refresh === 'reload') readAgain.focus({ preventScroll: true })
@@ -396,6 +472,31 @@ export function mount({
     }
     box.append(feature)
     if (item) box.append(reflection(item.notePath))
+    if (Array.isArray(data.reflections) && data.reflections.length) {
+      const related = el('section', 'today-reflections')
+      related.append(
+        el('h2', '', '以前写下的想法'),
+        label('这些是你写在相关笔记「我的补充」里的思考，只在今天页本机并置，不会发给模型。' +
+          (data.reflectionHint ? ' 共 ' + data.reflectionHint + ' 段相关手写。' : ''))
+      )
+      for (const thought of data.reflections) {
+        const card = el('article', 'reflection-card')
+        const clues = []
+        if (thought.sameConcept) {
+          clues.push('同概念' + (thought.concepts?.length ? '：' + thought.concepts.join('、') : ''))
+        }
+        if (thought.sameSubject) clues.push('同学科' + (thought.subject ? '：' + thought.subject : ''))
+        const meta = [thought.date, ...clues].filter(Boolean).join(' · ')
+        card.append(
+          el('h3', '', thought.title),
+          label(meta),
+          el('blockquote', 'reflection-text', thought.text),
+          button('打开这篇笔记', () => open(thought.notePath), 'quiet')
+        )
+        related.append(card)
+      }
+      box.append(related)
+    }
     const n = reviews.cards.length
     const line = row(
       el('strong', '', n ? '有空，试试这 ' + n + ' 道题' : '想再想想？'),
@@ -424,33 +525,260 @@ export function mount({
 
   async function cards(box, more = false) {
     const result = await get('reviews', { scope: 'card', more: more ? '1' : '0' })
-    const list = result.cards
+    const list = result.cards || []
+    let retest = normalizeRetestState(result.retest)
+    const evidenceCache = new Map()
+    const appendedEvidence = new Set()
     let pos = 0
+    let retestMode = false
+    let retestIndex = 0
+    let retestShowAnswer = false
+    let displayId = 0
+
+    const focusStable = () => {
+      if (location.hash !== '#cards') return
+      box.tabIndex = -1
+      if (typeof box.focus === 'function') box.focus({ preventScroll: true })
+    }
+    const cardKey = (c) => String(c.notePath || '') + '::' + String(c.cardId || '')
+    const inRetest = (c) => retest.items.some(item => item.notePath === c.notePath && item.cardId === c.cardId)
+    const ratingLabel = (rating) => rating === 'again' ? '忘了' : rating === 'hard' ? '有点模糊' : rating === 'easy' ? '记住了' : ''
+    const replaceRetest = (data) => {
+      retest = normalizeRetestState(data)
+      if (retestIndex >= retest.items.length) retestIndex = Math.max(0, retest.items.length - 1)
+    }
+    async function clearRetest() {
+      const data = await post('retest/clear', {})
+      replaceRetest(data)
+      retestMode = false
+      retestShowAnswer = false
+      showToast('已清空本轮临时复测')
+    }
+
+    async function loadEvidence(c, myId, redraw) {
+      const key = cardKey(c)
+      try {
+        const data = await get('card-evidence', { notePath: c.notePath, cardId: c.cardId })
+        if (myId !== displayId) return
+        evidenceCache.set(key, { status: 'ready', data })
+      } catch (error) {
+        if (myId !== displayId) return
+        evidenceCache.set(key, { status: 'error', message: error.message })
+      }
+      if (myId === displayId) redraw()
+    }
+
+    function renderEvidence(host, c, myId) {
+      host.replaceChildren()
+      host.append(el('h3', '', '原片字幕证据'), label('来自这道题对应笔记的原始字幕，只在本机读取，不会送给模型。'))
+      const key = cardKey(c)
+      const state = evidenceCache.get(key)
+      const redraw = () => {
+        if (myId !== displayId) return
+        renderEvidence(host, c, myId)
+      }
+      if (!state || state.status === 'loading') {
+        host.append(el('p', 'label', '正在查找原片证据…'))
+        return
+      }
+      if (state.status === 'error') {
+        host.append(el('p', 'reading-error', '原片证据读取失败：' + state.message))
+        host.append(button('重试读取证据', () => {
+          evidenceCache.set(key, { status: 'loading' })
+          redraw()
+          return loadEvidence(c, myId, redraw)
+        }, 'quiet'))
+        return
+      }
+      const items = Array.isArray(state.data?.evidence) ? state.data.evidence : []
+      if (!items.length) {
+        const reason = state.data?.reason
+        host.append(el('p', 'label',
+          reason === 'no-transcript'
+            ? '这篇笔记没有可用的字幕存档，暂时找不到原片证据。'
+            : reason === 'no-match'
+              ? '原片字幕里没有找到与这道题直接对应的句子。'
+              : '暂时没有找到对应的原片证据。'))
+        return
+      }
+      for (const item of items) {
+        const entry = el('div', 'evidence-item')
+        entry.append(el('blockquote', 'evidence-text', item.text))
+        const actions = el('div', 'evidence-actions')
+        if (typeof item.url === 'string' && /^https?:\/\//i.test(item.url)) {
+          const stamp = Number.isFinite(item.seconds) ? ' ' + Math.floor(item.seconds / 60) + ':' + String(Math.floor(item.seconds % 60)).padStart(2, '0') : ''
+          actions.append(link('看原片' + stamp, item.url))
+        }
+        const appendKey = key + '::' + String(item.text || '')
+        const appended = appendedEvidence.has(appendKey)
+        const add = button(appended ? '已写入我的补充' : '追加到我的补充', async () => {
+          await post('notes/reflection', { notePath: c.notePath, text: evidenceSupplementText(item) })
+          appendedEvidence.add(appendKey)
+          add.textContent = '已写入我的补充'
+          add.disabled = true
+          showToast('已写入这篇笔记的「我的补充」')
+        }, 'quiet')
+        add.disabled = appended
+        actions.append(add)
+        entry.append(actions)
+        host.append(entry)
+      }
+    }
+
+    function renderRetestView(myId) {
+      box.replaceChildren(title('本轮临时复测'))
+      box.append(label('只记录本轮，不影响正式排期，也不会重复写正式复习记录；整页刷新会清空本轮。'))
+      if (!retest.items.length) {
+        box.append(label('本轮没有待复测的题。'), button('回到轻复习', () => { retestMode = false; display() }, 'solid'))
+        focusStable()
+        return
+      }
+      if (retestIndex >= retest.items.length) retestIndex = retest.items.length - 1
+      const item = retest.items[retestIndex]
+      const desk = el('section', 'feature flash retest-card')
+      desk.append(label('本轮临时复测　' + (retestIndex + 1) + ' / ' + retest.items.length), el('h2', '', item.question))
+      const reveal = button('查看答案', () => { retestShowAnswer = true; display() }, 'solid')
+      if (!retestShowAnswer) desk.append(reveal)
+      else {
+        desk.append(el('p', 'answer', item.answer))
+        let submitting = false
+        const choose = async (rating) => {
+          if (submitting) return
+          submitting = true
+          try {
+            const data = await post('retest/answer', { notePath: item.notePath, cardId: item.cardId, rating })
+            if (myId !== displayId) return
+            replaceRetest(data)
+            retestShowAnswer = true
+            display()
+            showToast('本轮复测已记录：' + ratingLabel(rating))
+          } finally {
+            submitting = false
+          }
+        }
+        const ratings = ['again', 'hard', 'easy'].map((rating, i) =>
+          button(['1　忘了', '2　有点模糊', '3　记住了'][i], () => choose(rating), i === 2 ? 'solid' : 'quiet')
+        )
+        const feedback = row(...ratings)
+        feedback.classList.add('rating-actions')
+        if (item.rating) feedback.prepend(label('本轮结果：' + ratingLabel(item.rating)))
+        desk.append(feedback)
+        shortcut = (event) => ratings[Number(event.key) - 1]?.click()
+      }
+      if (!retestShowAnswer) {
+        shortcut = (event) => {
+          if (event.code === 'Space') { event.preventDefault(); reveal.click() }
+        }
+      }
+      const queue = el('div', 'retest-queue')
+      retest.items.forEach((entry, index) => {
+        const jump = button((index + 1) + '. ' + entry.question + (entry.rating ? ' · ' + ratingLabel(entry.rating) : ''),
+          () => { retestIndex = index; retestShowAnswer = false; display() }, index === retestIndex ? 'solid' : 'quiet')
+        jump.setAttribute('aria-current', String(index === retestIndex))
+        queue.append(jump)
+      })
+      const prev = button('上一题', () => { if (retestIndex > 0) { retestIndex--; retestShowAnswer = false; display() } }, 'quiet')
+      prev.disabled = retestIndex === 0
+      const next = button('下一题', () => { if (retestIndex < retest.items.length - 1) { retestIndex++; retestShowAnswer = false; display() } }, 'quiet')
+      next.disabled = retestIndex >= retest.items.length - 1
+      box.append(
+        desk,
+        row(prev, next, button('回到轻复习', () => { retestMode = false; display() }, 'solid')),
+        fold('本轮队列（' + retest.items.length + '）', queue),
+        row(button('清空本轮', async () => { await clearRetest(); display() }, 'quiet danger'))
+      )
+      focusStable()
+    }
+
     const display = () => {
       shortcut = null
+      const myId = ++displayId
+      if (retestMode) { renderRetestView(myId); return }
       box.replaceChildren(title('轻复习'))
+      let retestSummaryHost = el('section', 'retest-summary')
+      function renderRetestSummary() {
+        if (!retestSummaryHost) return
+        retestSummaryHost.replaceChildren()
+        if (!retest.items.length) {
+          retestSummaryHost.append(label('本轮临时复测还没有题目。答「忘了」或「有点模糊」后，可以把题加入本轮；不影响正式排期。'))
+          return
+        }
+        retestSummaryHost.append(
+          el('h2', '', '本轮临时复测'),
+          label('本轮已加入 ' + retest.items.length + ' 张题；只记录本轮，不改正式排期或复习档案。'),
+          row(
+            button('开始本轮复测', () => { retestMode = true; retestIndex = 0; retestShowAnswer = false; display() }, 'solid'),
+            button('清空本轮', async () => { await clearRetest(); display() }, 'quiet danger')
+          )
+        )
+      }
       const c = list[pos]
       if (!c) {
         box.append(el('p', 'lead', result.total ? '今天就到这里。' : '还没有可以翻看的问答。'))
         const actions = row(link('探索知识库', '#explore'))
         if (result.more) actions.prepend(button('再翻几张', () => cards(box, true), 'solid'))
-        box.append(actions)
+        box.append(actions, retestSummaryHost)
+        renderRetestSummary()
+        focusStable()
         return
       }
       const desk = el('section', 'feature flash')
       desk.append(label(c.subject + '　' + (pos + 1) + ' / ' + list.length), el('h2', '', c.question))
       let submitting = false
+      let evidenceHost = null
+      let feedback = null
+
+      const ensureEvidence = () => {
+        if (!evidenceHost) {
+          evidenceHost = el('div', 'review-evidence')
+          desk.append(evidenceHost)
+        }
+        const key = cardKey(c)
+        const cached = evidenceCache.get(key)
+        if (!cached) {
+          evidenceCache.set(key, { status: 'loading' })
+          renderEvidence(evidenceHost, c, myId)
+          void loadEvidence(c, myId, () => {
+            if (myId === displayId) renderEvidence(evidenceHost, c, myId)
+          })
+        } else renderEvidence(evidenceHost, c, myId)
+      }
+
       const advance = async (rating) => {
         if (submitting) return
         submitting = true
+        const needsEvidence = ratingNeedsEvidence(rating)
+        if (needsEvidence) ensureEvidence()
+        else if (evidenceHost) { evidenceHost.remove(); evidenceHost = null }
         try {
           await rate(c, rating)
-          pos++
-          display()
+          if (myId !== displayId) return
+          if (!needsEvidence) {
+            pos++
+            display()
+            return
+          }
+          shortcut = null
+          const doneLabel = label('已记下：' + ratingLabel(rating))
+          const nextButton = button('下一题', () => { pos++; display() }, 'solid')
+          const addToRetest = button(inRetest(c) ? '已在本轮复测' : '加入本轮复测', async () => {
+            const data = await post('retest/add', { notePath: c.notePath, cardId: c.cardId })
+            replaceRetest(data)
+            addToRetest.textContent = data.added ? '已加入本轮复测' : '已在本轮复测'
+            addToRetest.disabled = true
+            renderRetestSummary()
+            showToast(data.added ? '已加入本轮临时复测' : '这张卡已在本轮临时复测中')
+          }, 'quiet')
+          addToRetest.disabled = inRetest(c)
+          if (feedback) {
+            feedback.replaceChildren(doneLabel, nextButton, addToRetest)
+            feedback.classList.add('rating-done')
+          }
         } finally {
           submitting = false
         }
       }
+
       const nav = row(
         button('打开笔记', () => open(c.notePath, c.answer)),
         link('原片', c.url),
@@ -464,6 +792,7 @@ export function mount({
           if (readOnly()) {
             shortcut = null
             desk.append(el('p', 'answer', c.answer), button('下一题', () => { pos++; display() }))
+            focusStable()
             return
           }
           const ratings = ['again', 'hard', 'easy'].map((rating, i) =>
@@ -473,10 +802,11 @@ export function mount({
               i === 2 ? 'solid' : 'quiet'
             )
           )
-          const feedback = row(...ratings)
+          feedback = row(...ratings)
           feedback.classList.add('rating-actions')
           desk.append(el('p', 'answer', c.answer), feedback)
           shortcut = (event) => ratings[Number(event.key) - 1]?.click()
+          focusStable()
         },
         'solid'
       )
@@ -487,12 +817,16 @@ export function mount({
           reveal.click()
         }
       }
+      retestSummaryHost.replaceChildren()
+      renderRetestSummary()
       box.append(
         desk,
         nav,
         reflection(c.notePath),
-        label(readOnly() ? '只读浏览，不记录答题进度。' : '空格查看答案，按 1、2、3 反馈。跳过不会影响成绩。')
+        label(readOnly() ? '只读浏览，不记录答题进度。' : '空格查看答案，按 1、2、3 反馈。跳过不会影响成绩。'),
+        retestSummaryHost
       )
+      focusStable()
     }
     display()
   }
@@ -565,9 +899,27 @@ export function mount({
     window.scrollTo({ top: 0, behavior: 'instant' })
     route().catch(warn)
   })
+  const isEditing = () => {
+    const active = document.activeElement
+    if (!active) return false
+    if (active.isContentEditable) return true
+    return ['INPUT', 'TEXTAREA', 'SELECT'].includes(String(active.tagName || '').toUpperCase())
+  }
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && !dialog.open && document.body.dataset.view === 'today')
-      route().catch(warn)
+    const hasDraft = [...drafts.values()].some((value) => String(value || '').trim())
+    if (shouldRefreshOnVisible({
+      visibilityState: document.visibilityState,
+      dialogOpen: Boolean(dialog.open),
+      view: document.body.dataset.view,
+      editing: isEditing(),
+      hasDraft,
+    })) route().catch(warn)
   })
-  return route()
+  let initialRetestClear = Promise.resolve()
+  if (!retestClearedThisLoad) {
+    retestClearedThisLoad = true
+    if (!readOnly()) initialRetestClear = post('retest/clear', {}).catch(() => {})
+  }
+  // 首次读取卡片前先完成本轮临时复测清理，避免刷新瞬间显示上一轮的题。
+  return initialRetestClear.then(() => route())
 }

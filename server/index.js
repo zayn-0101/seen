@@ -644,7 +644,8 @@ const studyWrites = new Map([
   ['/api/today/feedback','feedback'], ['/api/notes/reflection','reflection'], ['/api/notes/subject','subject'],
   ['/api/notes/remove','remove'], ['/api/notes/restore','restore'], ['/api/notes/restore-version','restore-version'],
   ['/api/maintenance/repair','repair'], ['/api/preferences','preferences'], ['/api/notes/alias','alias'], ['/api/notes/subject-merge','subject-merge'],
-  ['/api/recaps','save-recap'], ['/api/notes/comparison','comparison']
+  ['/api/recaps','save-recap'], ['/api/notes/comparison','comparison'],
+  ['/api/retest/add','retest-add'], ['/api/retest/answer','retest-answer'], ['/api/retest/clear','retest-clear']
 ])
 
 let storagePreview = null

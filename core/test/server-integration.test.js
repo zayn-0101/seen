@@ -125,6 +125,7 @@ cp.execFile = (bin, args, options, done) => {
   }
   return execFile(bin, args, options, done)
 }
+
 if (process.env.SEEN_TEST_RELEASE) {
   const originalFetch = globalThis.fetch
   globalThis.fetch = (input, options) => {
@@ -316,7 +317,7 @@ async function openEventStream(url) {
 }
 
 
-function archiveSeedState() {
+function archiveSeedState({ timedTranscript = '' } = {}) {
   const noteRoot = '视频笔记'
   const notePath = noteRoot + '/笔记/地理/经度.md'
   const date = Date.parse('2025-12-31T11:00:00+08:00')
@@ -333,7 +334,7 @@ function archiveSeedState() {
     { question: '一小时是多少度？', answer: '十五度' }, { question: '使用什么工具？', answer: '航海钟' },
   ] }).replace('<!-- MANUAL:START -->', '<!-- MANUAL:START -->\n私密手写内容')
   const documents = new Map([[notePath, text], [copy.notePath, renderVideoNoteV5({ ...copy, noteRoot, contentQuality: 'metadata-only' })],
-    [row.transcriptPath, renderTranscriptNote({ ...row, transcript: '字幕原文' })], [noteRoot + '/资料/回顾/一月.md', '当时的想法']])
+    [row.transcriptPath, renderTranscriptNote({ ...row, transcript: '字幕原文', timedTranscript })], [noteRoot + '/资料/回顾/一月.md', '当时的想法']])
   const learning = {}
   const [one, two] = readCards(text, row).map(card => ({ ...card, notePath }))
   grade(one, learning, { rating: 'again', revision: 0 }, date)
@@ -360,7 +361,7 @@ function archiveSeedState() {
   const count = Math.floor((262144 - base) / 13)
   assert.doesNotThrow(() => buildBaseline({ state: makeState(count), documents, noteRoot }))
   assert.throws(() => buildBaseline({ state: makeState(count + 1), documents, noteRoot }), error => error.code === 'archive-record-too-large' && error.phase === 'baseline')
-  return { state: makeState(count), files: [...documents], notePath, count }
+  return { state: makeState(count), files: [...documents], notePath, count, cards: [one, two] }
 }
 
 test('阅读器重读 Obsidian 原文件，打开请求仅接受已登记且身份相符的笔记', async t => {
@@ -1553,4 +1554,117 @@ test('W3.4：ClipboardLinkCheck 本地判定与 ClipboardAcceptance 状态映射
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('W3.3：/api/card-evidence 返回原片字幕证据，无效卡片与缺失参数走 409', async t => {
+  const seed = archiveSeedState({
+    timedTranscript: '[00:12] 一小时是多少度？\n[00:15] 地球每小时自转十五度。\n[01:30] 航海钟可以用来比较时间。',
+  })
+  const f = await startFixture({ video: false, archiveSeed: seed })
+  t.after(() => f.stop())
+  const card = seed.cards[0]
+  const query = new URLSearchParams({ notePath: seed.notePath, cardId: card.cardId })
+  const response = await fetch(f.base + '/api/card-evidence?' + query)
+  const text = await response.text()
+  assert.equal(response.status, 200, text.slice(0, 800))
+  const body = JSON.parse(text)
+  assert.deepEqual(Object.keys(body).sort(), ['cardId', 'evidence', 'notePath', 'ok', 'question', 'reason'])
+  assert.equal(body.ok, true)
+  assert.equal(body.notePath, seed.notePath)
+  assert.equal(body.cardId, card.cardId)
+  assert.equal(body.question, card.question)
+  assert.equal(body.reason, null)
+  assert.ok(Array.isArray(body.evidence) && body.evidence.length >= 1)
+  assert.ok(body.evidence.length <= 3)
+  for (const item of body.evidence) {
+    assert.deepEqual(Object.keys(item).sort(), ['seconds', 'term', 'text', 'url'])
+    assert.equal(typeof item.text, 'string')
+    assert.ok(item.text.length > 0)
+    assert.equal(Number.isInteger(item.seconds), true)
+    assert.ok(item.seconds >= 0)
+    assert.match(item.url, /^https:\/\/www\.youtube\.com\/watch\?v=Journey0000(?:&t=\d+s)?$/)
+    assert.equal(typeof item.term, 'string')
+  }
+  assert.ok(body.evidence.some(item => /十五度/.test(item.text) && item.url.includes('t=')))
+  const badCard = await fetch(f.base + '/api/card-evidence?' + new URLSearchParams({ notePath: seed.notePath, cardId: 'missing-card' }))
+  assert.equal(badCard.status, 409)
+  assert.deepEqual(await badCard.json(), { error: '卡片不存在或操作无效' })
+  const badNote = await fetch(f.base + '/api/card-evidence?' + new URLSearchParams({ notePath: '视频笔记/笔记/示例/不存在.md', cardId: card.cardId }))
+  assert.equal(badNote.status, 409)
+  assert.deepEqual(await badNote.json(), { error: '卡片不存在或操作无效' })
+  const missing = await fetch(f.base + '/api/card-evidence')
+  assert.equal(missing.status, 409)
+  assert.deepEqual(await missing.json(), { error: '卡片不存在或操作无效' })
+  assert.equal(f.modelRequests.some(request => request.path.includes('/chat/completions')), false, '证据检索只读本机字幕，不调用模型')
+})
+
+test('W3.3：本轮临时复测支持加入、作答与清空，不修改正式卡片排期，错误走 409', async t => {
+  const seed = archiveSeedState()
+  const f = await startFixture({ video: false, archiveSeed: seed })
+  t.after(() => f.stop())
+  const [card, other] = seed.cards
+  const reviews = async () => {
+    const response = await fetch(f.base + '/api/reviews?scope=card')
+    const text = await response.text()
+    assert.equal(response.status, 200, text.slice(0, 500))
+    return JSON.parse(text)
+  }
+  const before = await reviews()
+  assert.ok(Array.isArray(before.cards) && before.cards.length >= 1)
+  assert.deepEqual(before.retest, { ok: true, count: 0, total: 0, items: [] })
+  const invalidRating = await post(f.base, '/api/retest/answer', { notePath: seed.notePath, cardId: card.cardId, rating: 'bogus' })
+  assert.equal(invalidRating.status, 409)
+  assert.deepEqual(await invalidRating.json(), { error: '评分无效' })
+  const notQueued = await post(f.base, '/api/retest/answer', { notePath: seed.notePath, cardId: other.cardId, rating: 'hard' })
+  assert.equal(notQueued.status, 409)
+  assert.deepEqual(await notQueued.json(), { error: '该题不在本轮临时复测队列中' })
+  const missingCard = await post(f.base, '/api/retest/add', { notePath: seed.notePath, cardId: 'missing-card' })
+  assert.equal(missingCard.status, 409)
+  assert.deepEqual(await missingCard.json(), { error: '卡片不存在或操作无效' })
+  const addedResponse = await post(f.base, '/api/retest/add', { notePath: seed.notePath, cardId: card.cardId })
+  const addedText = await addedResponse.text()
+  assert.equal(addedResponse.status, 200, addedText.slice(0, 500))
+  const added = JSON.parse(addedText)
+  assert.equal(added.ok, true)
+  assert.equal(added.added, true)
+  assert.equal(added.count, 1)
+  assert.equal(added.items.length, 1)
+  assert.equal(added.item.notePath, seed.notePath)
+  assert.equal(added.item.cardId, card.cardId)
+  assert.equal(added.item.question, card.question)
+  assert.equal(added.item.answer, card.answer)
+  assert.equal(added.item.contentRevision, card.contentRevision)
+  assert.equal(added.item.rating, null)
+  assert.equal(added.item.answeredAt, null)
+  assert.equal(typeof added.item.addedAt, 'number')
+  const duplicateResponse = await post(f.base, '/api/retest/add', { notePath: seed.notePath, cardId: card.cardId })
+  assert.equal(duplicateResponse.status, 200)
+  const duplicate = await duplicateResponse.json()
+  assert.equal(duplicate.added, false)
+  assert.equal(duplicate.count, 1)
+  assert.equal(duplicate.items.length, 1)
+  const answeredResponse = await post(f.base, '/api/retest/answer', { notePath: seed.notePath, cardId: card.cardId, rating: 'hard' })
+  const answeredText = await answeredResponse.text()
+  assert.equal(answeredResponse.status, 200, answeredText.slice(0, 500))
+  const answered = JSON.parse(answeredText)
+  assert.equal(answered.ok, true)
+  assert.equal(answered.count, 1)
+  assert.equal(answered.item.rating, 'hard')
+  assert.equal(typeof answered.item.answeredAt, 'number')
+  const after = await reviews()
+  assert.equal(after.retest.ok, true)
+  assert.equal(after.retest.count, 1)
+  assert.equal(after.retest.items[0].cardId, card.cardId)
+  assert.equal(after.retest.items[0].rating, 'hard')
+  assert.deepEqual(after.cards, before.cards, '临时复测不写入正式排期')
+  const clearedResponse = await post(f.base, '/api/retest/clear', {})
+  assert.equal(clearedResponse.status, 200)
+  const cleared = await clearedResponse.json()
+  assert.equal(cleared.ok, true)
+  assert.equal(cleared.count, 0)
+  assert.deepEqual(cleared.items, [])
+  const empty = await reviews()
+  assert.equal(empty.retest.count, 0)
+  assert.deepEqual(empty.retest.items, [])
+  assert.deepEqual(empty.cards, before.cards)
 })
