@@ -194,7 +194,7 @@ const resolvedLlm = recoveryMode()
 let llmConfig = resolvedLlm.config
 let llmSource = llmConfig.model ? resolvedLlm.source : 'none'
 llm.updateConfig(llmConfig)
-engine.setModel({ provider: llmSource === 'none' ? null : llmConfig.provider, model: llmConfig.model || null })
+engine.setModel({ provider: llmSource === 'none' ? null : llmConfig.provider, model: llmConfig.model || null, fallbackModel: llmConfig.fallbackModel })
 let llmHealth = recoveryMode() ? { ok: false, detail: '恢复检查期间暂停联网' } : await llm.health()
 
 const sseClients = new Set()
@@ -893,7 +893,7 @@ const server = createServer(async (req, res) => {
         health: llmHealth,
         hasKey: Boolean(llmConfig.apiKey),
         maskedKey: maskKey(llmConfig.apiKey),
-        saved: saved ? { provider: saved.provider, baseURL: saved.baseURL, model: saved.model, maskedKey: maskKey(saved.apiKey) } : null,
+        saved: saved ? { provider: saved.provider, baseURL: saved.baseURL, model: saved.model, fallbackModel: saved.fallbackModel, maskedKey: maskKey(saved.apiKey) } : null,
         providers: PROVIDERS,
         groups: PROVIDER_GROUPS,
         mnemonAvailable,
@@ -922,7 +922,7 @@ const server = createServer(async (req, res) => {
         return json(res, 400, { ok: false, error: '请填写有效的服务地址和模型 ID' })
       }
       const apiKey = keyForEndpoint(body.baseURL, body.apiKey, llmConfig)
-      const saved = saveLlmConfig({ provider: body.provider, baseURL: body.baseURL, apiKey, model: body.model })
+      const saved = saveLlmConfig({ provider: body.provider, baseURL: body.baseURL, apiKey, model: body.model, fallbackModel: body.fallbackModel })
       llmConfig = saved
       llmSource = 'settings'
       llm.updateConfig(saved)
@@ -940,7 +940,7 @@ const server = createServer(async (req, res) => {
       if (llmConfig === saved) llmHealth = health
       return json(res, 200, {
         ok: tested.ok,
-        saved: { provider: saved.provider, baseURL: saved.baseURL, model: saved.model, maskedKey: maskKey(saved.apiKey) },
+        saved: { provider: saved.provider, baseURL: saved.baseURL, model: saved.model, fallbackModel: saved.fallbackModel, maskedKey: maskKey(saved.apiKey) },
         test: tested,
         health,
         mnemonNote,

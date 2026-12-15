@@ -63,6 +63,7 @@ export function buildHistoryFromState(state) {
         typeConfidence: video.typeConfidence ?? null,
         typeReason: video.typeReason || '',
         category: video.category || '',
+        qualityReasons: video.qualityReasons || [],
         quality: Number(video.quality) || 0,
         review: video.review && typeof video.review === 'object' ? video.review : null,
         createdAt: video.createdAt || 0,

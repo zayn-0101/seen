@@ -775,7 +775,11 @@ function renderQualityHint(history) {
   hint.hidden = false
   const repair = el('a', '', '查看材料补全')
   repair.href = '#repair'
-  hint.replaceChildren('有 ' + low.length + ' 篇笔记质量评分不超过 2 分。', repair)
+  const missing = low.filter(item => !item.transcriptPath).length
+  const failed = low.filter(item => item.transcriptPath && item.status === 'failed').length
+  const other = low.length - missing - failed
+  hint.replaceChildren([missing && missing + ' 篇缺字幕', failed && failed + ' 篇总结失败',
+    other && other + ' 篇待核对'].filter(Boolean).join('，') + '。', repair)
 }
 
 function renderDuplicateNotes(groups = []) {
@@ -855,7 +859,7 @@ function renderHistory(history) {
 function historyItem(row) {
   const button = el('button', 'history-item')
   button.type = 'button'
-  const quality = row.status==='failed'?' · 待重试':row.quality===1?' · 待补材料':Number(row.quality) > 0 ? ' · 质量 ' + Number(row.quality) + '/5' : ''
+  const quality = row.status==='failed'?' · 待重试':row.quality===1?' · 待补材料':Number(row.quality) > 0 ? ' · 准备度 ' + Number(row.quality) + '/5' : ''
   const typeText = row.contentTypeDisplay ? ' · ' + row.contentTypeDisplay : ''
   button.append(el('div', 'h-subject', [row.subject || '未分类', platformLabel(row.source)].filter(Boolean).join(' · ') + typeText + quality))
   button.append(el('div', 'h-title', row.title || '（未命名视频）'))
@@ -1925,6 +1929,7 @@ function applyPreset(id) {
   baseURL.readOnly = id !== 'custom'
   setModelOptions(provider.models || [], '')
   $('customModel').value = ''
+  $('fallbackModel').value = ''
   $('settingsResult').textContent = provider.note || ''
 
   const isLocal = provider.group === '本地'
@@ -1939,6 +1944,7 @@ function currentForm() {
   return {
     provider: $('providerSelect').value,
     baseURL: $('baseUrlInput').value.trim(),
+    fallbackModel: $('fallbackModel').value.trim(),
     model: $('customModel').value.trim() || $('modelSelect').value,
     apiKey: keyInput.disabled ? '' : keyInput.value.trim(),
   }
@@ -1993,6 +1999,7 @@ async function loadModelSettings() {
     $('providerSelect').value = id
     applyPreset(id)
     if (data.source !== 'none') {
+      $('fallbackModel').value = current.fallbackModel || ''
       $('baseUrlInput').value = current.baseURL || ''
       setModelOptions([...(preset?.models || []), ...(data.health?.models || [])], current.model)
       if (current.maskedKey && !$('apiKeyInput').disabled) {
@@ -2104,6 +2111,7 @@ window.addEventListener('hashchange', handleSettingsHash)
 window.addEventListener('hashchange', updateNavigation)
 updateNavigation()
 $('settingsForm').addEventListener('submit', saveSettings)
+$('baseUrlInput').addEventListener('input', () => { $('fallbackModel').value = '' })
 $('providerSelect').addEventListener('change', (event) => applyPreset(event.target.value))
 $('modelSelect').addEventListener('change', () => { $('customModel').value = '' })
 $('fetchModels').addEventListener('click', fetchModelList)

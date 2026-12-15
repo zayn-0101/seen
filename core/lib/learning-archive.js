@@ -225,6 +225,10 @@ function readRow(entry, documents, root) {
     question: body.match(/^> \*\*核心问题\*\*\r?\n> (.*)$/m)?.[1] || '',
     answer: body.match(/^> \*\*核心结论\*\*\r?\n> (.*)$/m)?.[1] || '',
   }
+  if (Array.isArray(meta.qualityReasons)) {
+    row.qualityReasons = meta.qualityReasons.filter(reason => typeof reason === 'string')
+  }
+  if (meta.proofreadIncomplete === true) row.proofread = { errors: ['校对未完成'] }
   if (entry.review) row.review = select(entry.review, scheduleFields)
   check(noteKey(row) === entry.key && videoIdentity(row) === entry.sourceId)
   return row

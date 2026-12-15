@@ -236,7 +236,7 @@ function guessLanguage(meta) {
   return /[\u4e00-\u9fff]/.test(text) ? 'zh' : 'auto'
 }
 
-async function downloadAudioOnce({ url, config, onProgress }) {
+async function downloadAudioOnce({ url, config, onProgress, clients }) {
   const ready = await ensureFfmpeg(config, { onProgress })
   if (!ready.ok || !ready.path) throw new Error('未找到 ffmpeg，自动下载也失败：' + (ready.error || '未知原因'))
   const ffmpeg = ready.path
@@ -246,7 +246,7 @@ async function downloadAudioOnce({ url, config, onProgress }) {
       '--no-warnings',
       '--no-playlist',
       '-f', 'bestaudio',
-      ...MEDIA_CLIENT_ARGS,
+      ...clients,
       '-o', join(dir, 'audio.%(ext)s'),
       url,
     ], { config, timeout: MEDIA_TIMEOUT_MS })
@@ -271,7 +271,7 @@ async function downloadAudio({ url, config, onProgress }) {
   let lastError = null
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      return await downloadAudioOnce({ url, config, onProgress })
+      return await downloadAudioOnce({ url, config, onProgress, clients: attempt ? [] : MEDIA_CLIENT_ARGS })
     } catch (error) {
       lastError = error
     }

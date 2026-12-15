@@ -43,7 +43,7 @@ import { storageSession } from './storage-session.js'
 import { checkStorage, storageReasons } from './storage-guard.js'
 import { ask } from './retrieval.js'
 import { searchVault, listMarkdownFiles, listMarkdownFilesDetailed } from './vault-search.js'
-import { contentTypeDisplayLabel, isContentType, normalizeContentType, scoreNoteQuality } from './note-content.js'
+import { contentTypeDisplayLabel, isContentType, normalizeContentType, assessNoteQuality } from './note-content.js'
 import { parseNoteMarkdown } from './note-check.js'
 import { normalizeNoteLayout, normalizeNoteRoot, normalizeStateAuxPaths, transcriptNoteRelPath, AUX_DIR, BACKUP_DIR, TRANSCRIPT_DIR, VIDEO_DIR } from './paths.js'
 import { writeWeeklyReview, writeVaultText, resolveVaultPath, ensureVaultDirs, writeVideoNote, writeTranscriptNote, readTranscriptNote, readVaultText, readNoteIdentity, updateNoteReview, updateNoteTags, updateNoteType, openInObsidian, setVaultGuard, drainVaultQueue, toPosix } from './obsidian.js'
@@ -961,7 +961,7 @@ export function apply(ctx, rawConfig = {}) {
 
       if(input.repairPart && previousRecord) {
         if (!transcript || (input.repairPart==='timeline' && !timedTranscript)) throw new Error('未取得需要的字幕，未修改原材料')
-        const archive=renderTranscriptNote({...previousRecord,transcript,timedTranscript})
+        const archive=renderTranscriptNote({...previousRecord,transcript,timedTranscript,transcriptOrigin:transcriptSource})
         if (previousRecord.transcriptPath) {
           const old=await readVaultText({vaultPath,relPath:previousRecord.transcriptPath})
           if(old.ok && transcriptNoteOwner(old.text)!==trustedPreviousNotePath) throw new Error('字幕归属不明')
@@ -1018,7 +1018,8 @@ export function apply(ctx, rawConfig = {}) {
             logger.log('proofread.errors=' + proofread.stats.errors.join(' | '))
           }
         } catch (error) {
-          logger.log('proofread.failed msg=' + (error?.message || error))
+          proofreadStats = { errors: ['校对未完成'] }
+          logger.log('proofread.failed')
         }
       }
       if (content) {
@@ -1057,7 +1058,9 @@ export function apply(ctx, rawConfig = {}) {
           logger.log('grounding.dropped=' + droppedCount + ' ' + JSON.stringify(groundingDropped))
         }
       }
-      if (summary.fallback) warnings.push('模型未返回有效总结，请稍后重试')
+      const summaryFailure = summary.failure === 'digest' ? '分段总结未完成，重试会复用已保存的片段' : '模型连续失败'
+      if (summary.fallback) warnings.push(summaryFailure)
+      if (summary.usedFallbackModel) warnings.push('正文已由备用模型完成')
       if (groundingDropped?.claims?.length) warnings.push('部分数字无法核对，已移出相关结论或题目')
       if (!transcript) warnings.push('材料不足，未生成知识卡片')
       // 元数据版没有字幕支撑，概念与数字容易被模型编出来，不写进笔记与状态
@@ -1068,12 +1071,8 @@ export function apply(ctx, rawConfig = {}) {
       const noteQuotes = contentQuality === 'full' ? summary.quotes : []
       const noteTerms = contentQuality === 'full' ? summary.terms : []
       const noteResources = contentQuality === 'full' ? summary.resources : []
-      const noteQuality = summary.fallback ? 1 : scoreNoteQuality({
-        contentQuality,
-        transcriptSource: noteTranscriptOrigin,
-        transcriptLength: transcript.length,
-        keyPointCount: summary.keyPoints.length,
-        conceptCount: noteConcepts.length,
+      const { score: noteQuality, reasons: qualityReasons } = assessNoteQuality({
+        summary, contentQuality, proofread: proofreadStats, dropped: groundingDropped,
       })
       if (!summary.fallback) emit('summarized', { title: finalTitle, subject, source, summary: summary.summary, keyPoints: summary.keyPoints, discussion: summary.discussion, contentQuality })
       const processedAt = Date.now()
@@ -1140,6 +1139,8 @@ export function apply(ctx, rawConfig = {}) {
         terms: noteTerms,
         resources: noteResources,
         quality: noteQuality,
+        qualityReasons,
+        proofreadIncomplete: Boolean(proofreadStats?.errors?.length),
         review: noteReview,
         transcriptLength: transcript.length,
         relatedNotes,
@@ -1156,7 +1157,7 @@ export function apply(ctx, rawConfig = {}) {
 
       const status = summary.fallback ? 'failed' : !transcript ? 'incomplete' : 'complete'
       if (original?.ok) {
-        const loss = summary.fallback ? '模型连续失败'
+        const loss = summary.fallback ? summaryFailure
           : groundingDropped?.claims?.includes('summary') ? '摘要中的数字缺少依据' : contentLoss(original.text, note, previousRecord)
         if (loss) {
           const message = '保留旧稿 · ' + loss
@@ -1227,6 +1228,7 @@ export function apply(ctx, rawConfig = {}) {
             author: content?.owner || content?.author || '',
             createdAt,
             transcript: originalTranscript,
+            transcriptOrigin: noteTranscriptOrigin,
             timedTranscript: originalTimedTranscript,
             notePath: writeResult.relPath,
           })
@@ -1280,9 +1282,10 @@ export function apply(ctx, rawConfig = {}) {
         typeReason: summary.typeReason || '',
         category: content?.category || '',
         quality: noteQuality,
+        qualityReasons,
         review: noteReview,
         createdAt,
-        ...(proofreadStats ? { proofread: proofreadStats } : {}),
+        proofread: proofreadStats,
         ...(groundingDropped && countDropped(groundingDropped) > 0 ? { grounding: { dropped: groundingDropped } } : {}),
       }
       if (state.kept) delete state.kept[writeResult.relPath]
@@ -1344,7 +1347,7 @@ export function apply(ctx, rawConfig = {}) {
       changedSubjects.add(subject)
 
       logger.log('note.saved subject=' + JSON.stringify(subject) + ' title=' + JSON.stringify(finalTitle) + ' path=' + writeResult.relPath + ' skipped=' + writeResult.skipped)
-      if (summary.fallback) emit('error', { title: finalTitle, source, notePath:writeResult.relPath, message: '总结失败，原始材料已保存，可在「材料补全」重试' })
+      if (summary.fallback) emit('error', { title: finalTitle, source, notePath:writeResult.relPath, message: summaryFailure + '，原始材料已保存，可在「材料补全」重试' })
       else emit('saved', {
         title: finalTitle, status,
         subject,
@@ -1372,7 +1375,7 @@ export function apply(ctx, rawConfig = {}) {
       console.log('[seen-core] ' + (isNewSubject ? '新学科' : '更新学科') + '「' + subject + '」 ← ' + finalTitle)
       return {
         ok: !summary.fallback, status,
-        message: (summary.fallback ? '总结失败，已保留基础材料' : !transcript ? '材料不足，已生成基础资料' : '已生成') + '「' + subject + '」笔记：' + writeResult.relPath + (warnings.length ? '（' + warnings.length + ' 项警告）' : ''),
+        message: (summary.fallback ? summaryFailure + '，已保留基础材料' : !transcript ? '材料不足，已生成基础资料' : '已生成') + '「' + subject + '」笔记：' + writeResult.relPath + (warnings.length ? '（' + warnings.length + ' 项警告）' : ''),
         subject,
         notePath: writeResult.relPath,
         warnings: warnings.slice(),
@@ -2114,7 +2117,7 @@ export function apply(ctx, rawConfig = {}) {
     const archiveVideoId = found.video.videoId || noteMeta?.meta?.videoId || ''
     const archivePage = Number(found.video.page) || Number(noteMeta?.meta?.page) || (archiveSource === 'bilibili' ? extractPage(noteMeta?.url || '') : 1)
     const archiveTranscript = parsed.text || parsed.timed
-    const archiveOrigin = String(noteMeta?.meta?.transcriptOrigin || noteMeta?.meta?.contentSource || '').trim()
+    const archiveOrigin = String(parsed.origin || noteMeta?.meta?.transcriptOrigin || noteMeta?.meta?.contentSource || '').trim()
     let archiveGenre = String(noteMeta?.meta?.genre || '').trim()
     let archiveCategory = String(noteMeta?.meta?.category || '').trim()
     if (!archiveGenre) {
@@ -2690,9 +2693,10 @@ export function apply(ctx, rawConfig = {}) {
     setMnemonEnabled(value) {
       config.enableMnemon = Boolean(value)
     },
-    setModel({ provider, model }) {
+    setModel({ provider, model, fallbackModel }) {
       config.provider = provider
       config.model = model
+      config.fallbackModel = fallbackModel || null
     },
     getVaultStatus,
     setVaultAccess,

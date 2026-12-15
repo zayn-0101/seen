@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { atomicWrite } from './state.js'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { callLlm, parseJson } from './analyze.js'
 
 /** 只有自动识别出来的字幕才做专名校对；人工字幕保持原样。 */
@@ -223,8 +224,7 @@ async function readCachedCorrections(cachePath) {
 async function writeCachedCorrections(cachePath, payload) {
   if (!cachePath) return
   try {
-    await mkdir(dirname(cachePath), { recursive: true })
-    await writeFile(cachePath, JSON.stringify(payload, null, 2), 'utf8')
+    atomicWrite(cachePath, JSON.stringify(payload), { mode: 0o600 })
   } catch {
     /* 缓存失败不影响笔记生成 */
   }
@@ -234,6 +234,7 @@ async function requestProofread(ctx, config, prompt) {
   const ask = async (suffix = '') => {
     const text = await callLlm(ctx, config, {
       system: PROOFREAD_SYSTEM,
+      disableThinking: true,
       messages: [{ role: 'user', content: [{ type: 'text', text: suffix ? prompt + '\n\n' + suffix : prompt }] }],
       maxTokens: 4096,
     })
@@ -302,7 +303,7 @@ export async function proofreadTranscript(ctx, config = {}, {
   } else {
     const chunks = splitProofreadChunks(textForPrompt, { maxChars: chunkChars })
     stats.chunks = chunks.length
-    const completed = {}
+    const completed = { ...cached?.partial }
     stats.reused = 0
     const tasks = chunks.map((chunk, index) => async () => {
       try {
@@ -323,6 +324,10 @@ export async function proofreadTranscript(ctx, config = {}, {
         if (!raw) return { corrections: [], rejected: 0, error: 'empty-output' }
         const normalized = normalizeCorrections(raw, { transcript: chunk })
         completed[index] = normalized.corrections
+        // 使用同步原子替换，防止并发校对时较旧的快照覆盖新进度。
+        await writeCachedCorrections(cachePath, {
+          version: PROOFREAD_VERSION, hash, partial: completed, corrections: [],
+        })
         return { corrections: normalized.corrections, rejected: normalized.rejected.length, error: '' }
       } catch (error) {
         return { corrections: [], rejected: 0, error: String(error?.message || error).slice(0, 200) }

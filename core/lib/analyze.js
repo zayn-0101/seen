@@ -12,6 +12,7 @@
 
 import { randomUUID } from 'node:crypto'
 
+import { cachedDigest } from './summary-cache.js'
 import { conceptKey } from './concept.js'
 import { normalizeContentType, normalizeKeyPointPoints, normalizeQuotes, normalizeResources, normalizeReviewCards, normalizeTemplateAll, normalizeTerms, normalizeTypeConfidence, normalizeTypeReason } from './note-content.js'
 import { STRUCTURE_EVIDENCE_KEYS, decideContentType, normalizeStructureEvidence } from './classify-type.js'
@@ -464,20 +465,19 @@ function chunkText(chunk) {
 }
 
 /** 调用 ctx.llm.stream，收集文本增量；返回完整文本。 */
-export async function callLlm(ctx, config, { system, messages, maxTokens } = {}) {
+export async function callLlm(ctx, config, { system, messages, maxTokens, disableThinking = false } = {}) {
   if (!ctx?.llm?.stream) throw new Error('当前环境不支持 ctx.llm.stream')
   const resolved = resolveModel(ctx, config)
   const normalizedMessages = normalizeMessages(messages)
-  const ac = new AbortController()
-  const timer = setTimeout(() => ac.abort(new Error('LLM 调用超时')), LLM_TIMEOUT_MS)
-  const collect = async (tokens) => {
+  async function collect(tokens, signal) {
     let stream = ctx.llm.stream({
       provider: resolved.provider,
       model: resolved.model,
       system,
       messages: normalizedMessages,
       maxTokens: tokens,
-      signal: ac.signal,
+      ...(disableThinking ? { disableThinking } : {}),
+      signal,
     })
     if (stream && typeof stream.then === 'function') stream = await stream
 
@@ -499,16 +499,21 @@ export async function callLlm(ctx, config, { system, messages, maxTokens } = {})
     if (stream && typeof stream.output === 'string') return stream.output
     return text
   }
-  try {
-    const budget = maxTokens ?? config?.maxTokens ?? DEFAULT_MAX_TOKENS
-    const first = await collect(budget)
-    if (String(first ?? '').trim()) return first
-    // 推理型模型可能把预算全花在思考上、正文返回空串；翻倍预算重试一次
-    const retry = await collect(budget * 2)
-    return String(retry ?? '').trim() ? retry : first
-  } finally {
-    clearTimeout(timer)
+  // 每次请求单独计时。空答和已知截断才加大预算，网络错误交给上层处理。
+  const budget = maxTokens ?? config?.maxTokens ?? DEFAULT_MAX_TOKENS
+  const attempt = async tokens => {
+    const ac = new AbortController()
+    const timer = setTimeout(() => ac.abort(new Error('LLM 调用超时')), LLM_TIMEOUT_MS)
+    try { return await collect(tokens, ac.signal) }
+    finally { clearTimeout(timer) }
   }
+  try {
+    const first = await attempt(budget)
+    if (String(first ?? '').trim()) return first
+  } catch (error) {
+    if (error?.code !== 'OUTPUT_LIMIT') throw error
+  }
+  return attempt(Math.max(budget, Math.min(budget * 2, 32768)))
 }
 
 function userMessage(text) {
@@ -903,6 +908,25 @@ export function splitTranscript(text, maxChars = 6000, overlap = 300) {
   return chunks
 }
 
+function alternate(config) {
+  const model = config?.fallbackModel?.trim()
+  return model && model !== config.model ? { ...config, model, fallbackModel: null } : null
+}
+
+async function digestStep(ctx, config, system, prompt, maxTokens) {
+  const identity = [ctx?.llm?.baseURL, resolveModel(ctx, config), config?.fallbackModel, system, prompt, maxTokens]
+  return cachedDigest(config?.stateDir, identity, async () => {
+    for (const profile of [config ?? {}, alternate(config)]) {
+      if (!profile) continue
+      try {
+        const text = cleanText(await callLlm(ctx, profile, { system, messages: [userMessage(prompt)], maxTokens, disableThinking: true }))
+        if (text && text.length <= MAX_MATERIAL_TRANSCRIPT_CHARS) return text
+      } catch { /* 允许用户指定的同服务备用模型接手 */ }
+    }
+    return ''
+  })
+}
+
 /** 长字幕分块压缩，保证最终总结能看到全部内容。 */
 async function digestTranscript(ctx, config, { title, transcript }) {
   // 不再限制 12 块：超过 12 块的长字幕如果被截掉，尾部内容会静默丢失。
@@ -924,17 +948,10 @@ async function digestTranscript(ctx, config, { title, transcript }) {
       '- 用 8~16 条短句列出，保留关键术语、数字、操作顺序和论证分支；每条尽量带上字幕中的 [mm:ss] 时间标记。',
       '- 不要输出 JSON，不要输出标题，只输出要点文本。',
     ].join('\n')
-    try {
-      const text = await callLlm(ctx, config, {
-        system: '你是课程字幕压缩助手，只做忠实的信息压缩，不补充字幕之外的内容。',
-        messages: [userMessage(prompt)],
-        maxTokens: 4000,
-      })
-      const cleaned = cleanText(text)
-      if (cleaned) parts.push('【第 ' + (i + 1) + ' 段】' + cleaned)
-    } catch { /* 单块失败不阻塞其他块 */ }
+    const text = await digestStep(ctx, config, '你是课程字幕压缩助手，只做忠实的信息压缩，不补充字幕之外的内容。', prompt, 4000)
+    if (text) parts.push('【第 ' + (i + 1) + ' 段】' + text)
   }
-  if (!parts.length) return truncateText(transcript, MAX_MATERIAL_TRANSCRIPT_CHARS)
+  if (parts.length !== chunks.length) return null
   // 分块压缩只解决了长度问题，块之间仍会重复、断裂；再合并一次才能理出主线
   return await mergeDigests(ctx, config, { title, parts })
 }
@@ -959,17 +976,9 @@ async function mergeDigests(ctx, config, { title, parts = [] }) {
     '- 用 20~40 条短句输出，保留关键术语、数字、结论、案例和 [mm:ss] 时间标记；不要只留结论。',
     '- 不要输出 JSON、标题或额外说明。',
   ].join('\n')
-  try {
-    const text = await callLlm(ctx, config, {
-      system: '你是课程纪要编辑，只做去重与主线整理，不补充原文之外的内容。',
-      messages: [userMessage(prompt)],
-      maxTokens: 5000,
-    })
-    const cleaned = cleanText(text)
-    return cleaned || list.join('\n\n')
-  } catch {
-    return list.join('\n\n')
-  }
+  const merged = await digestStep(ctx, config, '你是课程纪要编辑，只做去重与主线整理，不补充原文之外的内容。', prompt, 5000)
+  const combined = merged || list.join('\n\n')
+  return combined.length > MAX_MATERIAL_TRANSCRIPT_CHARS ? null : combined
 }
 
 function buildMaterialBlock(content, { transcriptText = null } = {}) {
@@ -1211,6 +1220,7 @@ export async function summarize(ctx, config, input = {}) {
   let transcriptChunked = false
   if (materialTranscript.length > MAX_MATERIAL_TRANSCRIPT_CHARS) {
     transcriptDigest = await digestTranscript(ctx, config, { title, transcript: materialTranscript })
+    if (!transcriptDigest) return { ...buildDigestFallback(fallbackTitle, ''), fallback: true, failure: 'digest' }
     transcriptChunked = transcriptDigest !== materialTranscript
   }
   // 分块后必须清空原始 timedTranscript：否则 buildMaterialBlock 会优先用原文并再次截断，
@@ -1225,13 +1235,14 @@ export async function summarize(ctx, config, input = {}) {
     : { transcript: transcriptDigest, transcriptSource }
   const prompt = buildSummarizePrompt({ title, subject, keywords, content: promptContent, transcriptChunked, longTranscript, vocabulary, typeClassifier })
 
-  const request = async (extra) => {
+  const request = async (extra, profile = config) => {
     let text
     try {
-      text = await callLlm(ctx, config, {
+      text = await callLlm(ctx, profile, {
         system: SUMMARIZE_SYSTEM,
+        disableThinking: true,
         messages: [userMessage(extra ? prompt + '\n\n' + extra : prompt)],
-        maxTokens: Math.max(Number(config?.maxTokens) || DEFAULT_MAX_TOKENS, 8192),
+        maxTokens: Math.max(Number(config?.maxTokens) || DEFAULT_MAX_TOKENS, extra && longTranscript ? 16384 : 8192),
       })
     } catch {
       return null
@@ -1246,6 +1257,11 @@ export async function summarize(ctx, config, input = {}) {
     result = await request(
       '（注意：上一次你的回复无法解析为合法 JSON，或者缺少 summary 和至少一个非空 keyPoints。请严格只输出一个合法 JSON 对象本身，必须包含 summary 与非空 keyPoints 数组；前后不要任何解释文字、不要 markdown 代码块、不要尾逗号。）'
     )
+  }
+  const backup = alternate(config)
+  if (!result && backup) {
+    result = await request('请只返回完整 JSON，包含 summary 和非空 keyPoints。', backup)
+    if (result) result.usedFallbackModel = true
   }
   const finalResult = result || buildDigestFallback(fallbackTitle, transcriptDigest || materialTranscript)
   if (!result) finalResult.fallback = true
@@ -1268,7 +1284,7 @@ export async function summarize(ctx, config, input = {}) {
     finalResult.contentType = 'other'
     finalResult.typeReason = finalResult.typeReason || '类型置信度低，归入其他'
   }
-  if (config?.editorPass) {
+  if (result && config?.editorPass) {
     const edited = await editSummary(ctx, config, {
       title: fallbackTitle,
       summary: finalResult.summary,

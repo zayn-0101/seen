@@ -162,6 +162,7 @@ export function mount({
     reader.append(actions, reflection(notePath, async () => {
       if (req === seq && dialog.open) await open(notePath, q, 'saved')
     }))
+    if (item.qualityReasons?.length) reader.append(label('复习准备度 ' + item.quality + '/5 · ' + item.qualityReasons.join('、')))
     if (data.manual) {
       const manual = fold('我的补充', markdown(data.manual, { notePath }))
       manual.classList.add('reader-manual')

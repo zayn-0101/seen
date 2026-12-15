@@ -1,4 +1,5 @@
 // 低频操作与日常翻卡分离。
+import { repairBatch, repairSteps } from './repair.js'
 export function toolsView({
   markdown,
   get,
@@ -359,6 +360,8 @@ export function toolsView({
     )
   }
 
+  let batch = null
+  let lastBatch = null
   async function issues(box, key) {
     const data = await get('maintenance/issues')
     const readOnly = Boolean(state.snapshot?.status?.readOnly)
@@ -377,8 +380,65 @@ export function toolsView({
       return
     }
     if (readOnly) box.append(label('只读浏览，暂时不能调整学科或补全材料。'))
-    else subjectTools(box, data)
-    listIssues(box, data, readOnly)
+    if (batch) {
+      box.append(batch)
+      return
+    }
+    if (lastBatch) box.append(lastBatch)
+    const choices = [
+      ['transcript', '缺字幕'], ['summary', '待重整正文'],
+      ['proofread', '校对未完成'], ['quality', '低分待核对'], ['other', '其他'], ['blocked', '需手动核对'],
+    ]
+    const groups = choices.map(([kind, name]) => [kind, name, data.issues.filter(item => item.kind === kind)])
+    const picker = select([['all', '全部 · ' + data.issues.length],
+      ...groups.filter(([, , items]) => items.length).map(([k, name, items]) => [k, name + ' · ' + items.length])], 'all')
+    picker.setAttribute('aria-label', '按材料问题筛选')
+    const list = el('div', '')
+    function render() {
+      const items = picker.value === 'all' ? data.issues : data.issues.filter(i => i.kind === picker.value)
+      const pending = items.filter(item => repairSteps(item).length)
+      list.replaceChildren()
+      if (!readOnly && pending.length) {
+        list.append(row(button('预览批量修复 · ' + pending.length + ' 篇', () => startBatch(box, pending), 'solid')))
+      }
+      listIssues(list, { issues: items }, readOnly)
+    }
+    picker.onchange = render
+    box.append(row(picker), label('评分衡量材料和问答是否便于复习，事实仍需对照原片。批量只处理字幕、正文、校对和低分问题。'), list)
+    render()
+    if (!readOnly) subjectTools(box, data)
+  }
+
+  async function startBatch(box, pending) {
+    if (batch || state.snapshot?.status?.readOnly) return
+    const lines = pending.map(item => '《' + item.title + '》 ' +
+      repairSteps(item).map(step => step === 'transcript' ? '补字幕' : '校对并重整正文').join(' → '))
+    if (!confirm(lines.join('\n') + '\n\n会联网获取缺失材料，可能在本机转写并向当前模型发送字幕，消耗额度。重整前保留原稿。请保持页面打开。继续吗？')) return
+    let stop = false
+    const status = label('准备修复')
+    status.setAttribute('role', 'status')
+    batch = group('正在修复', status, button('本篇完成后停止', b => {
+      stop = true
+      b.disabled = true
+      b.textContent = '已停止排入下一篇'
+    }))
+    box.replaceChildren(batch)
+    try {
+      const results = await repairBatch(pending, {
+        inspect: async notePath => (await get('maintenance/issues', { notePath })).issues[0],
+        apply: (notePath, part) => post('maintenance/repair', { notePath, part, apply: true }),
+        stopped: () => stop || state.snapshot?.status?.readOnly,
+        progress: (name, index) => { status.textContent = (index + 1) + ' / ' + pending.length + '　' + name },
+      })
+      const completed = results.filter(item => item.ok).length
+      lastBatch = group('上次修复', label('已复核 ' + completed + ' 篇，待处理 ' +
+        (results.length - completed) + ' 篇，未开始 ' + (pending.length - results.length) + ' 篇'),
+        ...results.map(item => label('《' + item.title + '》 ' + item.message)))
+    } finally {
+      batch = null
+      await load()
+      await route()
+    }
   }
 
   function subjectTools(box, data) {
@@ -482,17 +542,17 @@ export function toolsView({
         await route()
         showToast(result.message || '已更新')
       }
-      if (/缺少字幕|字幕缺失/.test(reasons)) actions.push('transcript')
-      else {
+      if (item.kind === 'transcript') actions.push('transcript')
+      else if (item.kind !== 'blocked') {
         if (reasons.includes('无时间轴')) actions.push('timeline')
         if (reasons.includes('缺少关键词')) actions.push('keywords')
-        if (/材料不足|生成失败|校对|保留旧稿/.test(reasons)) actions.push('summary')
+        if (repairSteps(item).includes('summary') || item.diff) actions.push('summary')
         else if (reasons.includes('缺少问答')) actions.push('cards')
       }
       box.append(
         group(
           item.title,
-          label(reasons || '学科名称相似，未自动合并'),
+          label([...new Set([...item.reasons, ...(item.qualityReasons || [])])].join('、') || '学科名称相似，未自动合并'),
           label(
             (item.diff ? '卡片 ' + item.diff.before + ' → ' + item.diff.after + '　' : '') +
               (item.suggestions.length ? '相近学科　' + item.suggestions.join('、') : '')

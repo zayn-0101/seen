@@ -39,11 +39,12 @@ onEvent(fn) / isReadOnly() / isStarted()
 | `lib/note-gate.js` | 平台娱乐分区 gate 与知识/娱乐/不确定三态判定 |
 | `lib/source.js` `douyin.js` `bilibili.js` `youtube.js` | 平台识别与内容抓取 |
 | `lib/transcript.js` | 字幕获取、SRT 解析、时间轴 |
+| `lib/summary-cache.js` | 分段压缩与合并结果缓存，供失败后续作 |
 | `lib/proofread.js` | 自动字幕专名校对：分块、置信度、缓存、失败回退原文 |
 | `lib/analyze.js` | 提示词与 LLM 输出解析 |
 | `lib/grounding.js` | 概念/术语/资源/原话/数字的字幕接地检查 |
 | `lib/render.js` | Markdown 渲染（笔记、手册、总览） |
-| `lib/note-content.js` | 内容类型、类型模板字段、术语与质量分标准化 |
+| `lib/note-content.js` | 内容类型、类型模板字段、术语与复习准备度评估 |
 | `lib/study.js` `learning.js` | 今日重温、逐题排期、回顾、收录偏好和材料补全 |
 | `lib/note-versions.js` `note-edits.js` | 校验笔记归属、保护手写内容、版本回退与学科调整 |
 | `lib/review-schedule.js` | 本地日期与旧版整篇复习 |

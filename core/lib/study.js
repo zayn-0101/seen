@@ -98,28 +98,39 @@ export function createStudy({
     for (const row of rows) {
       const reasons = []
       let count = 0
+      let kind = 'other'
+      const low = row.quality > 0 && row.quality <= 2
+      const needsSummary = low || row.status === 'failed' || row.status === 'incomplete'
       try {
-        const text = await readRegistered(vaultPath, row)
+        const text = await readRegistered(vaultPath, row, { strict: true })
         count = readCards(text, row).length
-        const source = await archiveFor(vaultPath, row)
-        if (!source?.text) reasons.push(row.transcriptPath ? '字幕缺失或归属不符' : '缺少字幕')
-        else {
+        const source = await archiveFor(vaultPath, row, { strict: true })
+        if (!source?.text) {
+          kind = 'transcript'
+          reasons.push(row.transcriptPath ? '字幕文件缺失或为空' : '缺少字幕')
+        } else {
+          if (row.status === 'failed' || row.status === 'incomplete') kind = 'summary'
+          else if (row.proofread?.errors?.length) kind = 'proofread'
+          else if (low) kind = 'quality'
           if (!source.timed) reasons.push('无时间轴')
           if (!count) reasons.push('缺少问答')
         }
         if (!row.keywords.length) reasons.push('缺少关键词')
-        if (row.status === 'failed' || row.quality === 1) reasons.push('材料不足或生成失败')
+        if (row.status === 'failed') reasons.push('总结生成失败')
+        else if (kind === 'summary') reasons.push('已补字幕，待重整正文')
+        else if (low && kind !== 'transcript') reasons.push('复习准备度较低')
         if (row.proofread?.errors?.length) reasons.push('有字幕未校对')
         if (row.quality === 1 && row.terms?.length) reasons.push('术语来源不足')
         if (state.kept?.[row.notePath]) reasons.push(state.kept[row.notePath].message)
       } catch (e) {
+        kind = 'blocked'
         reasons.push(e.message)
       }
       const suggestions = Object.keys(state.subjects).filter(
         (s) => s !== row.subject && sharedHanziRun(s, row.subject) >= 2
       )
       if (reasons.length || suggestions.length)
-        issues.push({ ...row, count, reasons, suggestions, diff: state.kept?.[row.notePath]?.diff })
+        issues.push({ ...row, kind, needsSummary, count, reasons, suggestions, diff: state.kept?.[row.notePath]?.diff })
     }
     const subjects = [...new Set(rows.map((r) => r.subject))]
     const last = state.subjectMerge
@@ -138,7 +149,7 @@ export function createStudy({
     const rows = getHistory()
     if (action === 'today') return today(rows, learning)
     if (action === 'preferences') return prefs()
-    if (action === 'issues') return report(rows)
+    if (action === 'issues') return report(args.notePath ? [find(args.notePath)] : rows)
     if (action === 'cards') {
       const cards = await pool(args.notePath ? [find(args.notePath)] : rows)
       if (!args.notePath) cachedDeck = { key: signature(rows), cards }
@@ -355,7 +366,13 @@ export function createStudy({
       const row = find(args.notePath)
       const platform = ['transcript', 'timeline'].includes(args.part)
       if (!args.apply) return { title: row.title, platform, model: !platform, part: args.part }
-      if (platform || args.part === 'summary') return repair(row, args.part)
+      if (platform || args.part === 'summary') {
+        await readRegistered(vaultPath, row, { strict: true })
+        const source = await archiveFor(vaultPath, row, { strict: true })
+        if (args.part === 'transcript' && source?.text) throw new Error('已有字幕，已保留原件')
+        if (args.part === 'timeline' && source?.timed) throw new Error('已有时间轴，已保留原件')
+        return repair(row, args.part)
+      }
     }
     if (action === 'comparison') {
       const rows = (args.notePaths || []).map(find)

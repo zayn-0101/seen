@@ -32,10 +32,17 @@ export function excerpt(text, query, max = 5000) {
   return text.slice(start, start + max)
 }
 
-export async function archiveFor(vaultPath, row) {
+export async function archiveFor(vaultPath, row, { strict = false } = {}) {
   if (!row.transcriptPath) return null
-  const file = await readVaultText({ vaultPath, relPath: row.transcriptPath })
-  if (!file.ok || transcriptNoteOwner(file.text) !== row.notePath) return null
+  const file = await readVaultText({ vaultPath, relPath: row.transcriptPath, strictUtf8: strict })
+  if (!file.ok) {
+    if (strict && file.code !== 'not-found') throw new Error('字幕无法读取，请检查文件和权限')
+    return null
+  }
+  if (transcriptNoteOwner(file.text) !== row.notePath) {
+    if (strict) throw new Error('字幕归属不符，请核对原文件')
+    return null
+  }
   return parseTranscriptNote(file.text)
 }
 

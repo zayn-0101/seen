@@ -43,7 +43,7 @@
 - `GET /api/explore` 返回有效笔记，带 `notePath` 返回单篇详情。`GET /api/notes/versions` 列出历史版本，带 `id` 比较内容。`POST /api/notes/{reflection,subject,restore-version,remove,restore}` 分别追加补充、改学科、回退、移出与恢复。回退时带预览中的 `hash` 与版本 `id`。移出保留原文件和进度。
 - `GET /api/explore?notePath=…` 每次从库中读取原文件，`readingTitle` 优先用原笔记标题，`text` 是自动区，`manual` 是手写补充，`hash` 对应整篇原文。`POST /api/notes/open` 只使用 `{ notePath }`，严格核对登记路径和视频身份，再由 macOS 调用 Obsidian。成功返回 `{ ok: true }` 表示系统已接受打开请求。客户端不能指定程序、库路径或 URI。
 - `POST /api/notes/subject-merge` 先提交 `{from,to}` 或 `{undo:true}` 预览，确认时带回 `token` 和 `apply:true`，名单或正文发生变化返回冲突。仅撤销最近一次合并中仍属于目标学科的原成员。`POST /api/notes/alias` 用 `{from,to}` 指定以后收录的归属，空目标解除别名。
-- `GET /api/maintenance/issues` 返回材料问题、学科和已移出记录。`POST /api/maintenance/repair` 指定 `notePath` 与 `part`，可选 `transcript/timeline/keywords/cards/summary`。默认预览，`apply:true` 执行。补卡仅调整生成区的编号和内容，手写区标记缺失、重复或倒置时停止。
+- `GET /api/maintenance/issues` 返回材料问题、学科和已移出记录。传入 `notePath` 只检查该篇。每篇按 `kind` 归入缺字幕、待重整正文、校对未完成、低分、其他或需人工核对。批量操作在网页端按预览顺序逐篇执行，每步后重新检查。只有文件确实缺失或归属正确且内容为空时才补字幕。文件归属不符、无法读取或正文身份不符时转入人工核对。`POST /api/maintenance/repair` 指定 `notePath` 与 `part`，可选 `transcript/timeline/keywords/cards/summary`。默认预览，`apply:true` 执行。补卡仅调整生成区的编号和内容，手写区标记缺失、重复或倒置时停止。
 - `POST /api/ask` 提交 `question` 发起问答，`notePaths` 选 2～5 篇对照，`mode: "recap"` 选 1～5 篇深入回顾。返回 `sources`，模型不可用时返回 `offline:true` 和本地材料。`POST /api/notes/comparison` 保存对照。`GET /api/recaps` 以 `period=week|month|year` 及可选的 `date=YYYY-MM-DD` 读取，`POST /api/recaps` 保存本地回顾，附选篇与答案时单独保存深入回顾。
 
 所有模块为纯 ESM，零运行时依赖。实现必须与以下签名一致；测试会直接 import 这些模块。
@@ -66,6 +66,7 @@ export const DEFAULTS: {
   stateDir: null,
   provider: null,
   model: null,
+  fallbackModel: null,
   maxTokens: 4096,
   titleMinLen: 4,
   fetchContent: true,
@@ -340,7 +341,7 @@ export function classifyNoteDecision({ isCourse, confidence, metadataGate }): {
 ```js
 export function parseJson(text: string): any | null
 export function resolveModel(ctx, config): { provider: string, model: string }
-export async function callLlm(ctx, config, { system, messages, maxTokens }): Promise<string>
+export async function callLlm(ctx, config, { system, messages, maxTokens, disableThinking }): Promise<string>
 export async function classify(ctx, config, { title, desc, tags, categories = [], transcriptSample = '', existingSubjects }): Promise<ClassifyResult | null>
 export async function summarize(ctx, config, { title, subject, keywords, content, transcript, transcriptSource, vocabulary, lockedContentType }): Promise<SummaryResult>
 // lockedContentType 优先；平台 genre=documentary 次之；只有 evidence 模式下才用 structureEvidence 走固定决策表（model 模式忽略该字段），evidence 缺失才回退模型 contentType；低置信度只改类型与依据，不清空 template
@@ -386,7 +387,8 @@ export interface SummaryResult {
 - 总结 JSON：summary ≤120 字；keyPoints 3–20 个主题、每主题 1–5 条要点（要点是 `{ text, time? }`，time 为整数秒）；concepts 3–6 个（名称 2–8 字、不带括号）；tags 只输出 themes 2–4 个（2–6 字，不带平台名/学科名/形态词），不再输出 types；discussion 1–3 条；mnemonSummary ≤800 字；contentType 取 8 类枚举；contentTypeConfidence 为 0~1 小数、contentTypeReason ≤40 字，置信度 <0.5 归 other；template 在 model 模式按类型只填对应字段（教程/课程 steps、观点 arguments+doubts、科普 mechanisms+misconceptions、评测 comparisons、访谈 people、纪录 timeline+doubts，其中 timeline 只收真实时间顺序），evidence 模式可填全部 10 个结构字段；quotes 1–3 条且每条 ≤80 字；terms 3–8 个；resources 只列视频提到的；没有字幕时这些字段与 concepts/numbers 一律空数组。
 - evidence 模式额外要求 `structureEvidence` 8 项，每项 `{ present, evidence }`；只有 present=true 且 evidence 非空才算命中，最终类型由代码决策表决定，模型 contentType 只作参考。
 - `vocabulary` 是已有高频主题词（`buildTagVocabulary(state)` 的前 40 个）；非空时提示词追加词表，要求「能准确概括就复用同一写法，不相关不要硬套」。
-- JSON 解析失败重试一次，再失败返回 null/fallback。
+- 总结 JSON 解析失败重试一次。正文至少分配 8192 个输出 token，超过 8000 字的材料在格式重试时至少分配 16384。空答或明确截断时每次调用单独计时并加倍再试一次，自动增长上限 32768。
+- 超过 28000 字的材料逐段压缩，按模型、服务、提示及输入散列将成功片段和合并结果写入本机 `summary-cache`。缺段时返回失败，禁止静默跳段。正文失败后，仅在配置了不同的同服务 `fallbackModel` 时尝试备用模型，分段和合并也支持备用模型。
 
 ## lib/proofread.js
 
@@ -492,6 +494,8 @@ export function normalizeResources(value: any): Array<{ name: string, note?: str
 // 名称非空，note ≤80 字，最多 6 条
 export function templateSections(contentType: string, traits?: string[]): Array<{ key: string, title: string, kind: 'list'|'ordered'|'table' }>
 // traits 为数组时只按 TEMPLATE_RENDER_ORDER 过滤、去重并最多取 3 个；traits 省略时保持旧行为按类型取字段
+export function assessNoteQuality({ contentQuality, summary, proofread, dropped }): {score: number, reasons: string[]}
+// 旧版渲染输入兼容
 export function scoreNoteQuality({ contentQuality, transcriptSource, transcriptLength, keyPointCount, conceptCount }): number
 // 仅元数据固定 1；完整内容基础 3，人工字幕或长转写 +1，知识点与概念都丰富 +1，知识点太少 -1，夹到 1~5
 export function normalizeQuality(value: any, fallback: number): number
@@ -617,7 +621,7 @@ export function renderVideoNote(input: {
   contentType, template, quotes, terms, resources, quality, transcriptLength, review
 }): string
 // format 4：保留旧版渲染，不输出封面、封面字段与思维导图；关键数字、核心概念、类型模板、原话、术语与资源只在 contentQuality === 'full' 时渲染
-// 重整理写 contentSource: 'archive'，并用 transcriptOrigin 保留原始字幕来源；quality 评分与来源统计标签都按 transcriptOrigin 计算
+// 重整理写 contentSource: 'archive'，并用 transcriptOrigin 保留原始字幕来源；来源标签按 transcriptOrigin 计算，准备度使用核对后的正文
 // format 4：review = { due, interval, ease, reps } 会写进 frontmatter，并在「相关笔记」后生成「## 复习卡片」（问题::答案，最多 5 条）；format 5 的 review 写进 seen-meta
 // 类型模板按 contentType 展开（教程=前置条件+操作步骤、课程=再加练习、观点=论证结构+可质疑之处、科普=机制与证据+常见误解、评测=对比、访谈=人物观点、纪录=事件时间线（有素材才出）+ 可质疑之处）；要点与步骤带时间戳，B站/YouTube 生成 t= 链接
 // format 5 不再按类型裁剪 template：v5 由 templateTraits 从真实结构字段派生速览 H3，补充 H2 由 pickSupplement 独立选择
@@ -976,7 +980,7 @@ export async function rememberVideo({ config, title, subject, summary, keyPoints
 - `state.pendingCandidates` 是用户待确认候选（与崩溃恢复的 `pendingVideos` 不同）：按 `key` 索引，字段含 `key/activeKey/title/url/source/bvid/videoId/page/author/duration/subject/keywords/confidence/reason/metadataGate/createdAt/lastError`。上限 200，全部保留；自动检测遇到候选不再重复提交。`state.removed` 按原 `notePath` 记录条目和移出时间。恢复时先核对原笔记，再解除隐藏并重建派生页。
 - `listPendingCandidates({ limit=20, offset=0 })` 返回 `{ items, count, offset, limit, hasMore }`，按 `createdAt` 倒序。`confirmPending(key)` 返回 202 语义的 `{ ok:true, queued:true, key }`；已有笔记时返回 409 `note-exists` 并删除冲突候选，候选成功后删除。`ignorePending(key)` 写 `seen.ignored:true` 后删除候选；候选仍在但 `findExistingNoteForCandidate` 命中（写笔记后 state 落盘失败等）时返回 `{ ok:true, alreadyResolved:true, reason:'generated', notePath }`，绝不改写为 ignored。两者错误码：404 候选不存在；409 只读/忙/已有笔记；429 队列满（仅 confirm 入队时）。
 - `rebuildKnowledgePages()` 按 state 重建索引、概念页、主题页、手册与总览；vault 被熔断时返回 `{ ok:false, blocked:true }`。
-- `resummarizeNote({ notePath })` 读 `资料/字幕/<笔记名>.md` 存档后按 `refresh:true` 重跑该篇；存档明确属于另一篇笔记时拒绝重整理。存档模式传 `archiveOnly:true` + `prefetchedContent`，不重新抓平台内容、不下载音频、不转写，只缺元数据时从原笔记/状态补齐。新笔记写 `contentSource: 'archive'`，并从原笔记的 `transcriptOrigin`（没有该字段时回退 `contentSource`）取原始来源写入 `transcriptOrigin`；质量分按它计算，来源统计用存档字数。已经是 `archive` 且没有记录原始来源的旧笔记无法还原，只标为「更早的字幕存档」。
+- `resummarizeNote({ notePath })` 读 `资料/字幕/<笔记名>.md` 存档后按 `refresh:true` 重跑该篇；存档明确属于另一篇笔记时拒绝重整理。存档模式传 `archiveOnly:true` + `prefetchedContent`，不重新抓平台内容、不下载音频、不转写，只缺元数据时从原笔记/状态补齐。新笔记写 `contentSource: 'archive'`，优先取字幕存档的 `transcriptOrigin`，缺失时依次回退原笔记的 `transcriptOrigin` 和 `contentSource`。来源统计用存档字数。已经是 `archive` 且没有记录原始来源的旧笔记无法还原，只标为「更早的字幕存档」。
 - 启动时严格读取状态。已有 `state.json` 无法读取或结构无效时，控制器返回 `readOnlyReason:"state-unreadable"`，保留原文件和知识库索引。维护命令严格读取状态后才允许写入。
 - 视频重生成沿用已登记的笔记路径和学科。多个不同路径对应同一视频时，按视频强制重生成请求返回 `duplicate-video`，指定笔记的存档重整与历史重刷仍可逐篇执行。
 - `scanBatch(inputs)` 和 `refreshHistory({ limit, onProgress })` 在批次结束后合并更新知识库。连续队列任务在空闲前合并重建。`POST /api/scan` 可传 `{ urls, force, userConfirmed }`（一次最多 20 个），返回 saved/pending/skipped/manualOverride/failed 计数与 `failures/pendingItems/skippedItems/manualOverrideItems`；`manual-override-required` 不再计入普通 skipped，供前端逐条显示「仍要整理」。单条 `{ url, force, userConfirmed }` 保留。

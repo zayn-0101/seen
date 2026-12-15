@@ -42,8 +42,10 @@
       → classifyNoteDecision()：auto / skip / pending；pending 写入 state.pendingCandidates 并结束，不写笔记
       → 非知识：markSeen，静默
       → proofreadTranscript() 对 AI 字幕、Whisper 和自动字幕按块校对，缓存到 stateDir/proofread。失败块保留原文，相同输入只重试失败块。原始字幕存档保留原文
+      → 长字幕按段压缩，再合并纪要。成功片段可复用，缺段停止生成完整正文。同服务备用模型由用户指定
       → summarize()：LLM JSON → {summary, question, answer, keyPoints, reviewCards, concepts, numbers, template, quotes, terms, resources, contentType, typeConfidence, typeReason, contentTypeSource, structureEvidence, tags, discussion, mnemonSummary}
       → groundSummary() 用原始字幕核对原话与数值，结合标题、简介核对实体。无法核对的数字也可能影响摘要、知识点和复习卡片
+      → assessNoteQuality() 按核对后的要点、原文依据、问答及校对情况给出复习准备度与扣分原因
       → renderVideoNoteV5()（旧 renderVideoNote 仅保留给 format 4）
       → 检查内容是否退化，重写前保存版本和写入意图，writeVideoNote() 比对原文后写入
       → 提交状态，按批次重建索引、受影响的手册与总览。mnemon 按偏好启用
@@ -195,9 +197,10 @@
 | foreground*.js | 跨平台前台窗口读取（优先读菜单栏应用的 AX 快照；空白页时扫描同浏览器其他窗口；多 Chrome 实例按前台 PID 回退 System Events） |
 | bilibili.js | URL/bvid/番剧 ep 解析与 B 站内容抓取（含多 P 的 page/part） |
 | transcript.js | B 站字幕抓取与缓存、无字幕音频下载 + 本地转写兜底 |
+| summary-cache.js | 本机分段和合并缓存，按模型、输入与提示区分，可从原始材料重建 |
 | analyze.js | LLM 提示词（model / evidence 双模式）、JSON 解析、总结、发布前润色、无章节视频的时间轴切段 |
 | classify-type.js | 结构证据归一、固定决策表、类型置信度档位、模板 traits 派生、补充 H2 选择（纯函数） |
-| note-content.js | 内容类型（8 类）、结构字段全量归一与按类型裁剪、可渲染字段顺序、要点时间戳、原话/术语/资源归一、质量分 |
+| note-content.js | 内容类型（8 类）、结构字段全量归一与按类型裁剪、可渲染字段顺序、要点时间戳、原话/术语/资源归一、复习准备度 |
 | learning.js | 每日重温、跨学科关联、逐题排期与分期统计 |
 | study.js | 连接本地状态、卡片、偏好、修复与回顾读写 |
 | note-versions.js | 身份核对、卡片解析、内容退化检查、版本存储和校验 |

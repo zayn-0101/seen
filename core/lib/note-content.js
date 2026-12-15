@@ -1,4 +1,4 @@
-// 视频笔记的内容形态：内容类型、类型模板、质量分。
+// 视频笔记的内容形态：内容类型、类型模板、复习准备度。
 // 纯函数、无 IO，供 analyze / render / note-check / index 共用，避免三处各写一套上限。
 
 export const CONTENT_TYPES = Object.freeze([
@@ -390,6 +390,36 @@ export function templateSections(contentType, traits) {
   }).filter(Boolean);
 }
 
+// 新笔记仅使用经过原文核对的输出。分数衡量可复习程度，不能证明观点真实。
+export function assessNoteQuality({ summary, contentQuality, proofread, dropped } = {}) {
+  if (contentQuality !== 'full') return { score: 1, reasons: ['缺少字幕'] }
+  if (!summary?.summary?.trim() || summary.fallback) return { score: 1, reasons: ['总结未完成'] }
+  const reasons = []
+  const points = new Set((summary.keyPoints || []).flatMap(group =>
+    (group.points || []).map(p => String(p?.text || p || '').trim()).filter(Boolean)))
+  const evidence = Boolean(summary.quotes?.length || summary.numbers?.length || summary.terms?.length)
+  const review = (summary.reviewCards || []).some(c => c.question?.trim() && c.answer?.trim()) ||
+    Boolean(summary.question?.trim() && summary.answer?.trim())
+  let score = 2
+  if (points.size >= 3) score++
+  else reasons.push('可用要点不足三条')
+  if (evidence) score++
+  else reasons.push('缺少可回查的引文、数字或术语')
+  if (review) score++
+  else reasons.push('缺少完整问答')
+  if (proofread?.errors?.length) {
+    reasons.push('字幕校对未完成')
+    score--
+  }
+  if (dropped?.claims?.length) {
+    reasons.push('有数字未能通过原文核对')
+    score--
+  }
+  if (!points.size || dropped?.claims?.includes('summary')) score = Math.min(2, score)
+  return { score: Math.max(2, score), reasons }
+}
+
+// 兼容旧版渲染输入，存量笔记保留已有分数。
 export function scoreNoteQuality({ contentQuality, transcriptSource, transcriptLength, keyPointCount, conceptCount } = {}) {
   if (contentQuality !== 'full') return 1;
   let score = 3;

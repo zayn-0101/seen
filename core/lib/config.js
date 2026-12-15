@@ -24,6 +24,7 @@ export const DEFAULTS = Object.freeze({
   stateDir: null,
   provider: null,
   model: null,
+  fallbackModel: null,
   maxTokens: 4096,
   titleMinLen: 4,
   maxSubjects: Number.MAX_SAFE_INTEGER,
@@ -57,7 +58,7 @@ const NOTE_LAYOUTS = ['flat', 'structured']
 const TYPE_CLASSIFIERS = ['model', 'evidence']
 const POSITIVE_NUMBER_KEYS = ['pollIntervalMs', 'stablePolls', 'maxTokens', 'titleMinLen', 'maxSubjects', 'commentLimit', 'transcriptCacheDays', 'douyinCacheDays', 'youtubeCacheDays']
 const BOOLEAN_KEYS = ['enabled', 'autoStart', 'exposeController', 'fetchContent', 'fetchTranscript', 'transcriptProofread', 'useBrowserCookies', 'useTranscriptCache', 'enableMnemon', 'openInObsidian', 'editorPass']
-const NULLABLE_NON_EMPTY_STRING_KEYS = ['provider', 'model', 'mnemonBin', 'ytDlpBin', 'chromePath', 'ffmpegBin', 'whisperBin', 'whisperModel']
+const NULLABLE_NON_EMPTY_STRING_KEYS = ['provider', 'model', 'fallbackModel', 'mnemonBin', 'ytDlpBin', 'chromePath', 'ffmpegBin', 'whisperBin', 'whisperModel']
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)

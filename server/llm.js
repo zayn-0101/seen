@@ -74,12 +74,13 @@ function normalizeBaseURL(value) {
 }
 
 /** 保存配置到 ~/.seen/llm.json（权限 0600）。 */
-export function saveLlmConfig({ provider, baseURL, apiKey, model } = {}) {
+export function saveLlmConfig({ provider, baseURL, apiKey, model, fallbackModel } = {}) {
   const data = {
     provider: String(provider || 'custom'),
     baseURL: normalizeBaseURL(baseURL),
     apiKey: String(apiKey || ''),
     model: String(model || '').trim(),
+    fallbackModel: String(fallbackModel || '').trim(),
     savedAt: new Date().toISOString(),
   }
   atomicWrite(CONFIG_PATH, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 })
@@ -129,6 +130,7 @@ export async function resolveLlmConfig({ detect = detectMagpie } = {}) {
         baseURL: normalizeBaseURL(saved.baseURL),
         apiKey: String(saved.apiKey || ''),
         model: String(saved.model || '').trim(),
+        ...(saved.fallbackModel ? { fallbackModel: String(saved.fallbackModel).trim() } : {}),
       },
     }
   }
@@ -215,6 +217,7 @@ export function loadLlmConfig() {
       baseURL: normalizeBaseURL(saved.baseURL),
       apiKey: String(saved.apiKey || ''),
       model: String(saved.model || '').trim(),
+      ...(saved.fallbackModel ? { fallbackModel: String(saved.fallbackModel).trim() } : {}),
     }
   }
   const fromEnv = envConfig()
@@ -253,6 +256,11 @@ function toOpenAiMessages(system, messages) {
   return out
 }
 
+function checkLimit(data) {
+  if (data?.choices?.[0]?.finish_reason === 'length')
+    throw Object.assign(new Error('输出达到长度上限'), { code: 'OUTPUT_LIMIT' })
+}
+
 function* streamDeltas(event) {
   for (const line of event.split(/\r\n|\r|\n/)) {
     if (!line.startsWith('data:')) continue
@@ -260,6 +268,7 @@ function* streamDeltas(event) {
     if (!payload || payload === '[DONE]') continue
     let data
     try { data = JSON.parse(payload) } catch { continue }
+    checkLimit(data)
     const delta = data && data.choices && data.choices[0] && data.choices[0].delta
     const text = delta && typeof delta.content === 'string' ? delta.content : ''
     if (text) yield { type: 'text-delta', text }
@@ -310,6 +319,8 @@ export function createLlmClient(config = loadLlmConfig()) {
       messages: toOpenAiMessages(request.system, request.messages),
       max_tokens: Number(request.maxTokens || 4096),
       stream: true,
+      ...(request.disableThinking && current.provider === 'magpie' && /(?:^|\/)deepseek-v4[.]1-flash$/i.test(model)
+        ? { thinking: { type: 'disabled' } } : {}),
     }
     const ac = new AbortController()
     const onAbort = () => ac.abort()
@@ -332,6 +343,7 @@ export function createLlmClient(config = loadLlmConfig()) {
       const contentType = String(res.headers.get('content-type') || '')
       if (!contentType.includes('text/event-stream')) {
         const data = await res.json().catch(() => null)
+        checkLimit(data)
         const text = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content
         if (typeof text === 'string' && text) yield { type: 'text-delta', text }
         return

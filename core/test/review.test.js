@@ -75,7 +75,7 @@ test('buildWeeklyReview adds review status and learning stats', () => {
   assert.match(review.markdown, /已复习 2 篇 · 待复习 2 篇/)
   assert.match(review.markdown, /本周优先：\[\[视频笔记\/写作\/a\|本周视频\]\]/)
   assert.match(review.markdown, /## 学习统计/)
-  assert.match(review.markdown, /平均质量分：3 \/ 5/)
+  assert.match(review.markdown, /平均复习准备度（含历史评分）：3 \/ 5/)
   assert.match(review.markdown, /内容类型：tutorial 1 · opinion 1/)
 })
 

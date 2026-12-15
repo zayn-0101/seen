@@ -1129,6 +1129,8 @@ export function renderVideoNoteV5(input = {}) {
     contentType,
     contentTypeLocked,
     quality,
+    ...(source.proofreadIncomplete ? { proofreadIncomplete: true } : {}),
+    ...(source.qualityReasons?.length ? { qualityReasons: source.qualityReasons } : {}),
     type: 'video-note',
     format: 5,
   }

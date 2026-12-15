@@ -147,7 +147,7 @@ export function buildWeeklyReview({ videos = [], now = new Date() } = {}) {
       if (type) typeCounts.set(type, (typeCounts.get(type) || 0) + 1)
     }
     lines.push('## 学习统计', '')
-    lines.push('- 平均质量分：' + (stats.averageQuality ? stats.averageQuality + ' / 5' : '暂无'))
+    lines.push('- 平均复习准备度（含历史评分）：' + (stats.averageQuality ? stats.averageQuality + ' / 5' : '暂无'))
     if (typeCounts.size > 0) {
       const typeText = [...typeCounts.entries()].sort((a, b) => b[1] - a[1]).map(([name, count]) => name + ' ' + count).join(' · ')
       lines.push('- 内容类型：' + typeText)

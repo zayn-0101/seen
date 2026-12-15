@@ -385,7 +385,9 @@ type: "video"
     const saved = readFileSync(join(vault, note.relPath), 'utf8')
     assert.ok(saved.includes('"contentSource": "archive"'))
     assert.ok(saved.includes('"transcriptOrigin": "up-subtitle"'))
-    assert.ok(saved.includes('"quality": 5'))
+    // 重复的六条同名要点没有提供问答和原文依据，人工字幕本身不再加分。
+    assert.ok(saved.includes('"quality": 2'))
+    assert.ok(saved.includes('可用要点不足三条'))
     assert.ok(saved.includes('字幕: "本地字幕存档（原文：UP 主字幕）"'))
   } finally {
     rmSync(vault, { recursive: true, force: true })

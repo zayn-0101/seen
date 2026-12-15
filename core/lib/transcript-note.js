@@ -39,6 +39,7 @@ export function renderTranscriptNote(input = {}) {
   if (author) lines.push('author: ' + yaml(author))
   lines.push('created: ' + yaml(created))
   lines.push('type: "transcript"')
+  if (input.transcriptOrigin) lines.push('transcriptOrigin: ' + yaml(input.transcriptOrigin))
   lines.push('format: 1')
   if (notePath) lines.push('notePath: ' + yaml(notePath))
   lines.push('---', '')
@@ -92,5 +93,7 @@ export function parseTranscriptNote(markdown) {
       .filter(Boolean)
       .join('\n')
   }
-  return { text, timed }
+  const header = String(markdown || '').match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)?.[1]
+  const origin = header?.match(/^transcriptOrigin: "([a-z-]+)"\r?$/m)?.[1]
+  return { text, timed, ...(origin ? { origin } : {}) }
 }
