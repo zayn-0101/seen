@@ -8,8 +8,8 @@
  * 新增 macOS 前台窗口检测、Obsidian 输出与 mnemon 集成。
  */
 
-import { createStudy } from './study.js'
-import { versionStore, readRegistered, contentLoss, readCards } from './note-versions.js'
+import { createStudy, knowledgeDiffCandidates } from './study.js'
+import { versionStore, readRegistered, contentLoss, readCards, digest, noteKey } from './note-versions.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, appendFileSync, statSync, renameSync } from 'node:fs'
@@ -25,7 +25,7 @@ import {
 import { observeForeground, isBrowserName, DEFAULT_BROWSER_NAMES } from './foreground.js'
 import { probeDarwinPermission } from './foreground-darwin.js'
 import { fetchContent, fetchComments, cleanBiliTitle, extractBvid, extractPage, extractBangumiEpId, isBilibiliVideoUrl, resolveBangumiEpisode } from './bilibili.js'
-import { classify, segmentTranscript, summarize, resolveModel } from './analyze.js'
+import { classify, segmentTranscript, summarize, resolveModel, callLlm } from './analyze.js'
 import { getBilibiliCookieHeader } from './session.js'
 import { fetchTranscript } from './transcript.js'
 import { findYtDlp } from './ytdlp.js'
@@ -49,7 +49,8 @@ import { searchVault, listMarkdownFiles, listMarkdownFilesDetailed } from './vau
 import { contentTypeDisplayLabel, isContentType, normalizeContentType, assessNoteQuality } from './note-content.js'
 import { parseNoteMarkdown } from './note-check.js'
 import { parseSeenMeta } from './note-meta.js'
-import { normalizeNoteLayout, normalizeNoteRoot, normalizeStateAuxPaths, transcriptNoteRelPath, AUX_DIR, BACKUP_DIR, TRANSCRIPT_DIR, VIDEO_DIR } from './paths.js'
+import { normalizeNoteLayout, normalizeNoteRoot, normalizeStateAuxPaths, transcriptNoteRelPath, AUX_DIR, BACKUP_DIR, TRANSCRIPT_DIR, VIDEO_DIR, knowledgeDiffRelPath } from './paths.js'
+import { KNOWLEDGE_DIFF_MAX_SOURCE, buildKnowledgeDiffPrompt, validateKnowledgeDiff, knowledgeDiffFingerprint, renderKnowledgeDiffReport, knowledgeDiffReportComparable } from './knowledge-diff.js'
 import { writeWeeklyReview, writeVaultText, resolveVaultPath, ensureVaultDirs, writeVideoNote, writeTranscriptNote, readTranscriptNote, readVaultText, readNoteIdentity, updateNoteReview, updateNoteTags, updateNoteType, openInObsidian, setVaultGuard, drainVaultQueue, toPosix } from './obsidian.js'
 import { parseTranscriptNote, renderTranscriptNote, transcriptNoteOwner } from './transcript-note.js'
 import { collectReviews, initialReview, nextReview, normalizeRating } from './review-schedule.js'
@@ -2985,6 +2986,107 @@ export function apply(ctx, rawConfig = {}) {
     return vaultGuard.status()
   }
 
+  function knowledgeDiffFail(code, message, extra = {}) {
+    return { ok: false, code, message, error: message, ...extra }
+  }
+
+  function knowledgeDiffBlockedMessage() {
+    const status = vaultGuard.status()
+    return 'vault 不可访问（' + status.code + '）' + (status.detail ? '：' + status.detail : '')
+  }
+
+  async function readKnowledgeDiffSource(relPath) {
+    try {
+      const result = await readVaultText({ vaultPath, relPath })
+      if (!result?.ok) return { ok: false, message: result?.error || ('无法读取：' + relPath) }
+      return { ok: true, text: result.text }
+    } catch (error) {
+      return { ok: false, message: error?.message || String(error) }
+    }
+  }
+
+  async function knowledgeDiff(input = {}, legacyPrevious) {
+    if (readOnly) return knowledgeDiffFail('read-only', readOnlyMessage || String(getSafeConfig().readOnlyMessage || ''))
+    const body = typeof input === 'string' ? { notePath: input, previousNotePath: legacyPrevious } : input
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return knowledgeDiffFail('invalid-input', '请选择要对照的两篇笔记')
+    const notePath = typeof body.notePath === 'string' ? body.notePath.trim() : ''
+    const previousNotePath = typeof body.previousNotePath === 'string' ? body.previousNotePath.trim() : ''
+    if (!notePath || !previousNotePath) return knowledgeDiffFail('invalid-input', '请选择要对照的两篇笔记')
+    if (notePath === previousNotePath) return knowledgeDiffFail('same-note', '请选择另一篇相关笔记')
+    if (vaultGuard.isBlocked()) return knowledgeDiffFail('vault-blocked', knowledgeDiffBlockedMessage(), { blocked: true })
+
+    let hydrated
+    try {
+      hydrated = await study.hydratedRows(getHistory())
+    } catch (error) {
+      return knowledgeDiffFail('vault-blocked', error?.message || knowledgeDiffBlockedMessage(), { blocked: true })
+    }
+    const currentRow = hydrated.find((row) => row.notePath === notePath)
+    if (!currentRow) return knowledgeDiffFail('note-not-found', '没有找到这篇笔记')
+    const previousRow = hydrated.find((row) => row.notePath === previousNotePath)
+    if (!previousRow) return knowledgeDiffFail('previous-note-not-found', '没有找到要对照的旧笔记')
+    const view = hydrated.find((row) => row.notePath === notePath) || currentRow
+    const candidates = knowledgeDiffCandidates(view, hydrated)
+    if (!candidates.some((row) => row.notePath === previousNotePath)) return knowledgeDiffFail('not-related', '这篇笔记不在相关笔记候选中')
+
+    const [currentSource, previousSource] = await Promise.all([readKnowledgeDiffSource(currentRow.notePath), readKnowledgeDiffSource(previousRow.notePath)])
+    if (!currentSource.ok) return knowledgeDiffFail('vault-blocked', currentSource.message, { blocked: true })
+    if (!previousSource.ok) return knowledgeDiffFail('vault-blocked', previousSource.message, { blocked: true })
+    const currentManaged = managedText(currentSource.text)
+    const previousManaged = managedText(previousSource.text)
+    if (currentManaged.length + previousManaged.length > KNOWLEDGE_DIFF_MAX_SOURCE) {
+      return knowledgeDiffFail('input-too-large', '两篇笔记的自动整理正文过长，请选择较短的旧笔记')
+    }
+
+    const prompt = buildKnowledgeDiffPrompt({ currentTitle: currentRow.title || notePath, previousTitle: previousRow.title || previousNotePath, currentText: currentManaged, previousText: previousManaged })
+    const onStats = (record) => {
+      const event = { ...record, at: Date.now() }
+      taskStatsEvents.push(event)
+      if (taskStatsEvents.length > 200) taskStatsEvents.shift()
+      try { emit('stats', event) } catch { /* 统计事件监听失败不影响主流程 */ }
+    }
+    let response
+    try {
+      response = await callLlm(ctx, config, { system: prompt.system, messages: prompt.messages, maxTokens: 2000, disableThinking: true, signal: undefined, onStats, stage: 'knowledge-diff' })
+    } catch (error) {
+      logger.log('knowledge-diff.model.failed ' + String(error?.code || error?.name || 'error'))
+      return knowledgeDiffFail('knowledge-diff-model-failed', '模型暂时无法生成知识对照')
+    }
+
+    const currentNoteId = currentRow.noteId || noteKey(currentRow)
+    const previousNoteId = previousRow.noteId || noteKey(previousRow)
+    const valid = validateKnowledgeDiff(response, { currentText: currentManaged, previousText: previousManaged, currentNoteId, previousNoteId })
+    if (!valid.ok) return knowledgeDiffFail('knowledge-diff-invalid-json', '模型返回的知识对照格式无效')
+    if (!valid.items.length) return { ok: true, generated: false, reason: 'no-evidence', items: [], reportPath: null, dropped: valid.dropped }
+
+    const currentHash = digest(currentManaged)
+    const previousHash = digest(previousManaged)
+    const fingerprint = knowledgeDiffFingerprint({ version: 1, currentNoteId, previousNoteId, currentHash, previousHash, items: valid.items })
+    const reportPath = knowledgeDiffRelPath({ noteRoot: config.noteRoot, fingerprint })
+    const report = renderKnowledgeDiffReport({ currentTitle: currentRow.title || notePath, previousTitle: previousRow.title || previousNotePath, currentNotePath: notePath, previousNotePath, createdAt: new Date().toISOString(), items: valid.items, currentText: currentManaged, previousText: previousManaged })
+    const result = { ok: true, generated: true, reused: false, reportPath, dropped: valid.dropped, items: valid.items }
+
+    let writeResult
+    try {
+      writeResult = await writeVaultText({ vaultPath, relPath: reportPath, content: report, expectedText: null })
+    } catch (error) {
+      if (error?.code === 'EEXIST') {
+        try {
+          const existing = await readVaultText({ vaultPath, relPath: reportPath })
+          if (existing?.ok && knowledgeDiffReportComparable(existing.text) === knowledgeDiffReportComparable(report)) return { ...result, reused: true }
+          if (!existing?.ok) return knowledgeDiffFail('knowledge-diff-write-failed', '知识对照报告写入失败')
+        } catch (readError) {
+          if (readError?.vaultBlocked) return knowledgeDiffFail('vault-blocked', readError.message, { blocked: true })
+        }
+        return knowledgeDiffFail('knowledge-diff-report-conflict', '同位置已有内容不一致的知识对照报告')
+      }
+      if (error?.vaultBlocked) return knowledgeDiffFail('vault-blocked', error.message || knowledgeDiffBlockedMessage(), { blocked: true })
+      return knowledgeDiffFail('knowledge-diff-write-failed', '知识对照报告写入失败')
+    }
+    if (!writeResult?.ok) return knowledgeDiffFail('knowledge-diff-write-failed', '知识对照报告写入失败')
+    return result
+  }
+
   const study=createStudy({state,config,ctx,vaultPath,versions,persistState,getHistory,readOnly:()=>readOnly,blocked:()=>vaultGuard.isBlocked(),
     rebuild:rebuildKnowledgePages,
     submit:localEdit=>studyEditQueue.submit({localEdit, action:studyCallContext.getStore()?.action || 'local-edit', args:studyCallContext.getStore()?.args || {}}),
@@ -3006,6 +3108,7 @@ export function apply(ctx, rawConfig = {}) {
         return studyCallContext.run({ action, args: args || {} }, () => study.write(action, args))
       },
     },
+    knowledgeDiff,
     ready,
     start,
     stop,

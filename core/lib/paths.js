@@ -16,6 +16,7 @@ export const REVIEW_DIR = '回顾'
 export const TRANSCRIPT_DIR = '字幕'
 export const CONCEPT_DIR = '概念'
 export const TOPIC_DIR = '主题'
+export const KNOWLEDGE_DIFF_DIR = '对照'
 export const BACKUP_DIR = '_备份'
 export const MANUAL_SUFFIX = ' 学习手册'
 
@@ -65,6 +66,13 @@ export function transcriptNoteRelPath({ noteRoot, noteName } = {}) {
 export function conceptPageRelPath({ noteRoot, name } = {}) {
   const root = cleanRoot(noteRoot)
   return `${root}/${AUX_DIR}/${CONCEPT_DIR}/${cleanSegment(name, '未命名概念')}.md`
+}
+
+/** 知识对照报告相对路径：<noteRoot>/资料/对照/knowledge-diff-<fingerprint 前16位小写hex>.md。 */
+export function knowledgeDiffRelPath({ noteRoot, fingerprint } = {}) {
+  const root = cleanRoot(noteRoot)
+  const hex = String(fingerprint ?? '').toLowerCase().replace(/[^0-9a-f]/g, '').slice(0, 16) || 'unknown'
+  return `${root}/${AUX_DIR}/${KNOWLEDGE_DIFF_DIR}/knowledge-diff-${hex}.md`
 }
 
 /** 主题综述相对路径：<noteRoot>/资料/主题/<主题>.md。 */

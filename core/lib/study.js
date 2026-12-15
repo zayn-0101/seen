@@ -16,6 +16,12 @@ import { sharedHanziRun } from './subject.js'
 
 const { archiveFor, locate } = retrieval
 
+/** 知识对照共享候选：与 study.read('explore').links 及服务端复核共用同一数组，只取前 4 条。 */
+export function knowledgeDiffCandidates(view, hydrated) {
+  if (!view || !Array.isArray(hydrated)) return []
+  return related(view, hydrated).slice(0, 4)
+}
+
 export function createStudy({
   state,
   config,
@@ -388,7 +394,7 @@ export function createStudy({
         // 展示标题可能为了文件名截断，阅读时优先使用笔记保留的原题。
         readingTitle: spaceCjk(parseNoteMarkdown(text).title) || row.title,
         row: { ...view, star: !!learning.notes?.[noteKey(row)]?.star },
-        links: related(view, hydrated),
+        links: knowledgeDiffCandidates(view, hydrated),
         manual: extractManualSection(text),
         text: managedText(text),
         evidence: locate(archive, row, query),
@@ -652,5 +658,17 @@ export function createStudy({
     }
     return submit(() => edit(action, args))
   }
-  return { read, write, menu, prefs, recover: edits.recover }
+  return {
+    read,
+    write,
+    menu,
+    prefs,
+    recover: edits.recover,
+    hydratedRows,
+    async knowledgeDiffCandidates(notePath) {
+      const hydrated = await hydratedRows(getHistory())
+      const view = hydrated.find((item) => item.notePath === notePath)
+      return view ? knowledgeDiffCandidates(view, hydrated) : []
+    },
+  }
 }
