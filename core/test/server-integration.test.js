@@ -8,11 +8,15 @@ import { dirname, join, resolve } from 'node:path'
 import { once } from 'node:events'
 import { fileURLToPath } from 'node:url'
 import { renderVideoNoteV5 } from '../lib/render.js'
+import { renderTranscriptNote } from '../lib/transcript-note.js'
+import { feedback, grade } from '../lib/learning.js'
+import { noteKey, readCards } from '../lib/note-versions.js'
+import { buildBaseline } from '../lib/learning-archive.js'
 
 const serverEntry = resolve(dirname(fileURLToPath(import.meta.url)), '../../server/index.js')
 const fixtureKey = 'fixture-key-do-not-use'
 
-async function startFixture({ video = true, videoCount = 1, locked = false, release, envModel = false, orphan = false, damaged = false, releasePage, mnemon = null, pendingCandidates = null, ui = null, modelsStatus = 200, seen = null, blockExec = false, holdBili = false, fakeBili = false, autoModel = false, faultStage = null, faultDelayMs = 0, failStateSave = false, faultSkip = 0 } = {}) {
+async function startFixture({ video = true, videoCount = 1, locked = false, release, envModel = false, orphan = false, damaged = false, releasePage, mnemon = null, pendingCandidates = null, ui = null, modelsStatus = 200, seen = null, blockExec = false, holdBili = false, fakeBili = false, autoModel = false, faultStage = null, faultDelayMs = 0, failStateSave = false, faultSkip = 0, archiveSeed = null, stateSaveNoop = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'seen-server-test-'))
   const vault = join(root, 'vault')
   const stateDir = join(root, 'state')
@@ -73,6 +77,14 @@ async function startFixture({ video = true, videoCount = 1, locked = false, rele
   if (pendingCandidates) initialState.pendingCandidates = pendingCandidates
   if (seen) initialState.seen = seen
   if (Object.keys(initialState).length) await writeFile(join(stateDir, 'state.json'), JSON.stringify(initialState))
+  if (archiveSeed) {
+    await writeFile(join(stateDir, 'state.json'), JSON.stringify(archiveSeed.state))
+    for (const [file, text] of archiveSeed.files) {
+      const target = join(vault, file)
+      await mkdir(dirname(target), { recursive: true })
+      await writeFile(target, text)
+    }
+  }
   if (orphan) {
     await mkdir(join(vault, '视频笔记'), { recursive: true })
     await writeFile(join(vault, '视频笔记/视频索引.md'), '原索引必须保留')
@@ -169,6 +181,14 @@ if (process.env.SEEN_TEST_FAIL_STATE_SAVE === '1') {
     return originalRenameSync(from, to)
   }
 }
+if (process.env.SEEN_TEST_STATE_SAVE_NOOP) {
+  const fs = require('node:fs')
+  const originalRenameSync = fs.renameSync
+  fs.renameSync = (from, to) => {
+    if (String(to).includes('state.json') && fs.existsSync(process.env.SEEN_TEST_STATE_SAVE_NOOP)) return
+    return originalRenameSync(from, to)
+  }
+}
 const createServer = http.createServer
 http.createServer = function (...args) {
   const server = createServer.apply(this, args)
@@ -199,6 +219,7 @@ syncBuiltinESMExports()
       ...(fakeBili ? { SEEN_TEST_FAKE_BILI: '1' } : {}),
       ...(faultStage ? { SEEN_TEST_FAULT_STAGE: faultStage, SEEN_TEST_FAULT_DELAY_MS: String(faultDelayMs), SEEN_TEST_FAULT_SKIP: String(faultSkip) } : {}),
       ...(failStateSave ? { SEEN_TEST_FAIL_STATE_SAVE: '1' } : {}),
+      ...(stateSaveNoop ? { SEEN_TEST_STATE_SAVE_NOOP: join(root, 'state-save-noop.flag') } : {}),
     },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   })
@@ -286,6 +307,54 @@ async function openEventStream(url) {
       await Promise.race([pump, new Promise(resolve => setTimeout(resolve, 500))])
     },
   }
+}
+
+
+function archiveSeedState() {
+  const noteRoot = '视频笔记'
+  const notePath = noteRoot + '/笔记/地理/经度.md'
+  const date = Date.parse('2025-12-31T11:00:00+08:00')
+  const later = date + 86400000 * 2
+  const row = {
+    subject: '地理', notePath, title: '经度', source: 'youtube', videoId: 'Journey0000',
+    url: 'https://www.youtube.com/watch?v=Journey0000', createdAt: date - 86400000, quality: 5,
+    transcriptPath: noteRoot + '/资料/字幕/经度.md', contentQuality: 'full', summary: '从地方时推算经度。',
+    review: { due: '2026-01-07', interval: 7, ease: 2.5, reps: 2, lastAt: date },
+    contentTypeLocked: true,
+  }
+  const copy = { ...row, notePath: notePath.replace('经度.md', '经度二.md'), transcriptPath: '', quality: 1 }
+  const text = renderVideoNoteV5({ ...row, noteRoot, reviewCards: [
+    { question: '一小时是多少度？', answer: '十五度' }, { question: '使用什么工具？', answer: '航海钟' },
+  ] }).replace('<!-- MANUAL:START -->', '<!-- MANUAL:START -->\n私密手写内容')
+  const documents = new Map([[notePath, text], [copy.notePath, renderVideoNoteV5({ ...copy, noteRoot, contentQuality: 'metadata-only' })],
+    [row.transcriptPath, renderTranscriptNote({ ...row, transcript: '字幕原文' })], [noteRoot + '/资料/回顾/一月.md', '当时的想法']])
+  const learning = {}
+  const [one, two] = readCards(text, row).map(card => ({ ...card, notePath }))
+  grade(one, learning, { rating: 'again', revision: 0 }, date)
+  grade(one, learning, { rating: 'easy', revision: 1 }, later)
+  grade(one, learning, { rating: 'pin', revision: 2 }, later)
+  grade(two, learning, { rating: 'skip', revision: 0 }, date)
+  grade(two, learning, { rating: 'pause', revision: 1 }, later)
+  feedback([row], learning, { notePath, action: 'open' }, later)
+  feedback([row], learning, { notePath, action: 'star' }, later)
+  const state = {
+    subjects: { 地理: { videos: [row, copy] } }, learning, removed: { [copy.notePath]: { ...copy, removedAt: later } },
+    subjectAliases: { 地学: '地理' }, subjectMerge: { from: '地学', to: '地理', at: date, ids: [noteKey(row)] },
+    pendingCandidates: {}, version: 2,
+  }
+  const key = noteKey(row)
+  const makeState = (count) => {
+    const next = JSON.parse(JSON.stringify(state))
+    next.learning.notes[key] = { ...(next.learning.notes[key] || {}), readDays: Array.from({ length: count }, () => '2026-01-01') }
+    return next
+  }
+  let base
+  try { buildBaseline({ state: makeState(30000), documents, noteRoot }) } catch (error) { base = error.requiredBytes - 30000 * 13 }
+  if (typeof base !== 'number') throw new Error('无法计算 archive 边界')
+  const count = Math.floor((262144 - base) / 13)
+  assert.doesNotThrow(() => buildBaseline({ state: makeState(count), documents, noteRoot }))
+  assert.throws(() => buildBaseline({ state: makeState(count + 1), documents, noteRoot }), error => error.code === 'archive-record-too-large' && error.phase === 'baseline')
+  return { state: makeState(count), files: [...documents], notePath, count }
 }
 
 test('阅读器重读 Obsidian 原文件，打开请求仅接受已登记且身份相符的笔记', async t => {
@@ -1143,4 +1212,75 @@ test('W2.7：状态保存失败时推 partial 终态与恢复指引，不自动�
   assert.equal(after.tasks.find(task => task.taskId === taskId).state, 'partial')
   const appSource = await readFile(resolve(dirname(fileURLToPath(import.meta.url)), '../../web/app.js'), 'utf8')
   assert.match(appSource, /不得当普通失败自动重试|不会自动重试/)
+})
+
+test('W2.2：storage confirm baseline 超限返回 HTTP 409 冻结 JSON', async t => {
+  const seed = archiveSeedState()
+  const f = await startFixture({ video: false, archiveSeed: seed, stateSaveNoop: true })
+  t.after(() => f.stop())
+  let preview = {}
+  for (let attempt = 0; attempt < 30; attempt++) {
+    preview = await (await fetch(f.base + '/api/storage/preview')).json()
+    if (preview.rehearsal?.ok) break
+    await new Promise(resolveWait => setTimeout(resolveWait, 100))
+  }
+  assert.equal(preview.rehearsal?.ok, true, JSON.stringify(preview).slice(0, 1000))
+  const preparedResponse = await post(f.base, '/api/storage/prepare', { action: 'enable' }, { Origin: f.base })
+  const preparedText = await preparedResponse.text()
+  assert.equal(preparedResponse.status, 200, preparedText.slice(0, 500))
+  const prepared = JSON.parse(preparedText)
+  assert.equal(typeof prepared.token, 'string')
+  // 让内存 state 在 prepare 之后越过 256 KiB，但磁盘 state.json 与指纹保持不变。
+  await writeFile(join(f.root, 'state-save-noop.flag'), '1')
+  const feedbackResponse = await post(f.base, '/api/today/feedback', { notePath: seed.notePath, action: 'open' })
+  const feedbackText = await feedbackResponse.text()
+  assert.equal(feedbackResponse.status, 200, feedbackText.slice(0, 500))
+  const response = await post(f.base, '/api/storage/confirm', { token: prepared.token, confirmed: true }, { Origin: f.base })
+  const text = await response.text()
+  assert.equal(response.status, 409, text.slice(0, 500))
+  const body = JSON.parse(text)
+  assert.deepEqual(Object.keys(body).sort(), ['code', 'limitBytes', 'message', 'ok', 'phase', 'recordType', 'requiredBytes', 'retryable'])
+  assert.equal(body.ok, false)
+  assert.equal(body.code, 'archive-record-too-large')
+  assert.equal(body.recordType, 'note')
+  assert.equal(body.phase, 'baseline')
+  assert.equal(body.limitBytes, 262144)
+  assert.equal(Number.isInteger(body.requiredBytes), true)
+  assert.ok(body.requiredBytes > 262144)
+  assert.equal(body.retryable, false)
+  assert.equal(body.message, '单条学习记录超过档案容量限制，本次变更未提交。')
+})
+
+test('W2.2：writer 模式 append 超限返回 HTTP 409 冻结 JSON', async t => {
+  const seed = archiveSeedState()
+  const f = await startFixture({ video: false, archiveSeed: seed })
+  t.after(() => f.stop())
+  let preview = {}
+  for (let attempt = 0; attempt < 30; attempt++) {
+    preview = await (await fetch(f.base + '/api/storage/preview')).json()
+    if (preview.rehearsal?.ok) break
+    await new Promise(resolveWait => setTimeout(resolveWait, 100))
+  }
+  assert.equal(preview.rehearsal?.ok, true, JSON.stringify(preview).slice(0, 1000))
+  const preparedResponse = await post(f.base, '/api/storage/prepare', { action: 'enable' }, { Origin: f.base })
+  const preparedText = await preparedResponse.text()
+  assert.equal(preparedResponse.status, 200, preparedText.slice(0, 500))
+  const prepared = JSON.parse(preparedText)
+  const confirmed = await post(f.base, '/api/storage/confirm', { token: prepared.token, confirmed: true }, { Origin: f.base })
+  const confirmedText = await confirmed.text()
+  assert.equal(confirmed.status, 200, confirmedText.slice(0, 500))
+  const response = await post(f.base, '/api/today/feedback', { notePath: seed.notePath, action: 'open' })
+  const text = await response.text()
+  assert.equal(response.status, 409, text.slice(0, 500))
+  const body = JSON.parse(text)
+  assert.deepEqual(Object.keys(body).sort(), ['code', 'limitBytes', 'message', 'ok', 'phase', 'recordType', 'requiredBytes', 'retryable'])
+  assert.equal(body.ok, false)
+  assert.equal(body.code, 'archive-record-too-large')
+  assert.equal(body.recordType, 'note')
+  assert.equal(body.phase, 'append')
+  assert.equal(body.limitBytes, 262144)
+  assert.equal(Number.isInteger(body.requiredBytes), true)
+  assert.ok(body.requiredBytes > 262144)
+  assert.equal(body.retryable, false)
+  assert.equal(body.message, '单条学习记录超过档案容量限制，本次变更未提交。')
 })
