@@ -1024,6 +1024,15 @@ export async function rememberVideo({ config, title, subject, summary, keyPoints
 - 解析器升级兼容：修复 `std::vector`（`indexOf('::')`）与多行 `?` 卡片解析时，必须保留旧解析器对照读取；当同一原文仅因解析器修复产生唯一确定映射时建立旧键关联，不自动改写原件，不让存量成绩失配；Wave 1 结束前旧卡成绩零变化、零失配。
 - 纯解析模块：`note-meta.js` / `note-sections.js` / `card-parser.js` / `timestamps.js` 禁读盘、禁模型、禁依赖 obsidian.js / render.js / index.js。`seen-meta` 序列化必须把 `-->` 输出为字面 `--\u003e` 转义序列，解析兼容 `\r?\n`。
 
+### Wave 1 纯时间码接口冻结（W1.2 ↔ W1.3）
+
+`core/lib/timestamps.js`（Lane C 新建，纯函数、零磁盘）至少导出：
+
+- `parseClock(value)` → `number | null`：`mm:ss` 的分钟允许 > 59（`105:30` → 6330）；`hh:mm:ss` 的 mm/ss 必须 0–59；拒绝空值、负数、非数字、多余分段、越界分秒（如 `1:75:30` → null）。全角/空白 trim 后可忽略首尾空白。
+- `formatClock(seconds)` → `mm:ss` 或 `hh:mm:ss`（沿用 analyze.js 现有格式语义，可选导出）。
+
+Lane B 的 `analyze.js` 用 `parseClock` 语义替代现有 `clockToSeconds` 的解析；保留 `clockToSeconds` 导出名与现有调用/测试兼容。W1.2 在 `timestamps.js` 尚未合并时先保持本地等价实现，在报告中列明合流接线点；两端必须通过同一批样例（`105:30` 接受、`1:75:30` 拒绝）。
+
 ### 附表（Wave 1 相关）
 
 - 数据流向（S1 摘要）：原始字幕 / 转写原文是数字与原话的唯一接地依据；校对后字幕只做专名 / 术语（带 span）证据，不得作为数字证据；用户手写区（MANUAL / 我的补充）与含个人想法的回顾严禁进入任何模型、接地、档案与日志，只能纯本地浏览。
