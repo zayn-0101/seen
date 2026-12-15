@@ -198,6 +198,178 @@ export function buildTokenLimitParam(model, maxTokens = 4096) {
   return usesCompletionLimit ? { max_completion_tokens: limit } : { max_tokens: limit }
 }
 
+function tokenCount(value) {
+  if (value === null || value === undefined || value === '') return null
+  const n = Number(value)
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null
+}
+
+/** 把 OpenAI 兼容的 usage 规范成固定字段；没有可用的数字时返回 null，不能猜成 0。 */
+export function normalizeUsage(usage) {
+  if (!isPlainObject(usage)) return null
+  const inputTokens = tokenCount(usage.prompt_tokens ?? usage.input_tokens)
+  const outputTokens = tokenCount(usage.completion_tokens ?? usage.output_tokens)
+  let totalTokens = tokenCount(usage.total_tokens)
+  if (totalTokens === null && inputTokens !== null && outputTokens !== null) totalTokens = inputTokens + outputTokens
+  if (inputTokens === null && outputTokens === null && totalTokens === null) return null
+  return { inputTokens, outputTokens, totalTokens }
+}
+
+const USAGE_SCHEMA_VERSION = 1
+
+function usageMonthKey(value) {
+  const date = new Date(Number(value) || Date.now())
+  return date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0')
+}
+
+function usageCount(value) {
+  const n = Number(value)
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0
+}
+
+function newUsageBucket() {
+  return {
+    businessCalls: 0, requests: 0, elapsedMs: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0,
+    usageAvailableCalls: 0, usageUnknownCalls: 0, outcomes: {},
+  }
+}
+
+function newUsageMonth(month) {
+  return { month, ...newUsageBucket(), byStage: {}, byModel: {}, byProvider: {} }
+}
+
+function addUsageBucket(bucket, record) {
+  const attempts = Number.isFinite(Number(record.attempts)) ? Math.max(0, Math.floor(Number(record.attempts))) : 1
+  const elapsed = Number.isFinite(Number(record.elapsedMs)) ? Math.max(0, Number(record.elapsedMs)) : 0
+  bucket.businessCalls += 1
+  bucket.requests += attempts
+  bucket.elapsedMs += elapsed
+  const outcome = String(record.outcome || 'unknown') || 'unknown'
+  bucket.outcomes[outcome] = (bucket.outcomes[outcome] || 0) + 1
+  if (record.usageAvailable === true) {
+    bucket.usageAvailableCalls += 1
+    const input = tokenCount(record.inputTokens)
+    const output = tokenCount(record.outputTokens)
+    const total = tokenCount(record.totalTokens) ?? (input !== null && output !== null ? input + output : null)
+    if (input !== null) bucket.inputTokens += input
+    if (output !== null) bucket.outputTokens += output
+    if (total !== null) bucket.totalTokens += total
+  } else {
+    bucket.usageUnknownCalls += 1
+  }
+}
+
+function addUsageRecord(state, record) {
+  if (!isPlainObject(record)) return
+  const at = Number(record.at ?? record.startedAt) || Date.now()
+  const month = usageMonthKey(at)
+  if (!isPlainObject(state.months)) state.months = {}
+  if (!isPlainObject(state.months[month])) state.months[month] = newUsageMonth(month)
+  const bucket = state.months[month]
+  for (const key of ['byStage', 'byModel', 'byProvider']) if (!isPlainObject(bucket[key])) bucket[key] = {}
+  if (!isPlainObject(bucket.outcomes)) bucket.outcomes = {}
+  addUsageBucket(bucket, record)
+  const stage = String(record.stage || 'unknown') || 'unknown'
+  const provider = String(record.provider || 'unknown') || 'unknown'
+  const model = String(record.model || 'unknown') || 'unknown'
+  for (const [mapKey, bucketKey] of [[stage, 'byStage'], [provider + ' / ' + model, 'byModel'], [provider, 'byProvider']]) {
+    if (!isPlainObject(bucket[bucketKey][mapKey])) bucket[bucketKey][mapKey] = newUsageBucket()
+    addUsageBucket(bucket[bucketKey][mapKey], record)
+  }
+}
+
+function usageBucketView(bucket = {}) {
+  const src = isPlainObject(bucket) ? bucket : {}
+  const available = usageCount(src.usageAvailableCalls)
+  const number = value => (Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0)
+  return {
+    businessCalls: usageCount(src.businessCalls),
+    requests: usageCount(src.requests),
+    actualRequests: usageCount(src.requests),
+    elapsedMs: number(src.elapsedMs),
+    inputTokens: available > 0 ? number(src.inputTokens) : null,
+    outputTokens: available > 0 ? number(src.outputTokens) : null,
+    totalTokens: available > 0 ? number(src.totalTokens) : null,
+    usageAvailableCalls: available,
+    usageUnknownCalls: usageCount(src.usageUnknownCalls),
+    outcomes: isPlainObject(src.outcomes) ? { ...src.outcomes } : {},
+  }
+}
+
+function usageMonthView(month) {
+  const src = isPlainObject(month) ? month : newUsageMonth('')
+  const breakdown = (map) => Object.entries(isPlainObject(map) ? map : {}).map(([name, bucket]) => ({ name, ...usageBucketView(bucket) }))
+    .sort((a, b) => b.businessCalls - a.businessCalls || a.name.localeCompare(b.name))
+  return {
+    ...usageBucketView(src), month: src.month || '',
+    byStage: breakdown(src.byStage).map(item => ({ stage: item.name, ...item })),
+    byModel: breakdown(src.byModel), byProvider: breakdown(src.byProvider),
+  }
+}
+
+/**
+ * 本机 O05 用量账本（<stateDir>/usage.json）。
+ * 所有记录经同一条 Promise 链串行落盘；先写临时文件再 rename，损坏时回到空账本。
+ * record() 永不 reject：写入失败的详情留在 lastError，不影响调用方主流程。
+ */
+export function createUsageStore(filePath) {
+  let state = null
+  let loaded = false
+  let lastError = ''
+  let queue = Promise.resolve()
+
+  function load() {
+    if (loaded && state) return state
+    loaded = true
+    try {
+      const raw = readFileSync(filePath, 'utf8')
+      const parsed = JSON.parse(raw)
+      if (!isPlainObject(parsed) || !isPlainObject(parsed.months)) throw new Error('usage.json 结构无效')
+      state = parsed
+      state.version = USAGE_SCHEMA_VERSION
+      if (!Number.isFinite(Number(state.updatedAt))) state.updatedAt = 0
+    } catch (error) {
+      if (error?.code !== 'ENOENT') lastError = '读取 usage.json 失败：' + String(error?.message || error)
+      state = { version: USAGE_SCHEMA_VERSION, updatedAt: 0, months: {} }
+    }
+    return state
+  }
+
+  function record(record) {
+    const job = queue.then(() => {
+      try {
+        const current = load()
+        addUsageRecord(current, record)
+        current.updatedAt = Date.now()
+        try {
+          atomicWrite(filePath, JSON.stringify(current, null, 2) + '\n', { mode: 0o600 })
+          lastError = ''
+        } catch (error) {
+          lastError = '写入 usage.json 失败：' + String(error?.message || error)
+        }
+      } catch (error) {
+        lastError = '记录 usage 失败：' + String(error?.message || error)
+      }
+    })
+    queue = job.catch(() => {})
+    return job
+  }
+
+  async function summary(month) {
+    await queue
+    const current = load()
+    const targetMonth = /^\d{4}-\d{2}$/.test(String(month || '')) ? String(month) : usageMonthKey(Date.now())
+    const all = Object.values(isPlainObject(current.months) ? current.months : {})
+      .filter(item => isPlainObject(item))
+      .map(item => usageMonthView(item))
+      .sort((a, b) => String(b.month).localeCompare(String(a.month)))
+    const found = all.find(item => item.month === targetMonth) || usageMonthView(newUsageMonth(targetMonth))
+    return { version: current.version || USAGE_SCHEMA_VERSION, updatedAt: Number(current.updatedAt) || 0, month: targetMonth, summary: found, months: all, lastError }
+  }
+
+  return { record, summary, get lastError() { return lastError } }
+}
+
 /** 解析 OpenAI 兼容响应中的 error 字段为可读错误；不存在时返回 null。 */
 function errorFromPayload(data) {
   if (!isPlainObject(data) || data.error === undefined || data.error === null || data.error === false) return null
@@ -326,7 +498,7 @@ function checkLimit(data) {
     throw Object.assign(new Error('输出达到长度上限'), { code: 'OUTPUT_LIMIT' })
 }
 
-function* streamDeltas(event) {
+function* streamDeltas(event, onUsage = null) {
   for (const line of event.split(/\r\n|\r|\n/)) {
     if (!line.startsWith('data:')) continue
     const payload = line.slice(5).trim()
@@ -335,6 +507,9 @@ function* streamDeltas(event) {
     try { data = JSON.parse(payload) } catch { continue }
     assertNoPayloadError(data)
     checkLimit(data)
+    const rawUsage = data?.usage ?? data?.choices?.[0]?.usage
+    const usage = normalizeUsage(rawUsage)
+    if (usage && typeof onUsage === 'function') onUsage(rawUsage)
     const delta = data && data.choices && data.choices[0] && data.choices[0].delta
     const text = delta && typeof delta.content === 'string' ? delta.content : ''
     if (text) yield { type: 'text-delta', text }
@@ -353,6 +528,8 @@ export function createLlmClient(config = loadLlmConfig()) {
     model: String(config.model || ''),
     provider: String(config.provider || (initialBaseURL ? 'custom' : 'none')),
   }
+  const usageListeners = new Set()
+  if (typeof config.onUsage === 'function') usageListeners.add(config.onUsage)
 
   function currentBaseURL() {
     return normalizeBaseURL(current.baseURL)
@@ -403,12 +580,19 @@ export function createLlmClient(config = loadLlmConfig()) {
     const baseURL = currentBaseURL()
     if (!baseURL) throw new Error('尚未配置模型，请先在面板里选择供应商并填好 API Key')
     if (!model) throw new Error('尚未配置模型，请先在面板里选择供应商并填好 API Key')
+    const callStartedAt = Date.now()
+    let observedUsage = null
+    const rememberUsage = (value) => {
+      const normalized = normalizeUsage(value)
+      if (normalized) observedUsage = normalized
+    }
     const idleMs = Number(request.idleTimeoutMs) > 0 ? Number(request.idleTimeoutMs) : 60000
     const body = {
       model,
       messages: toOpenAiMessages(request.system, request.messages),
       ...buildTokenLimitParam(model, request.maxTokens || 4096),
       stream: true,
+      stream_options: { include_usage: true },
       ...(request.disableThinking && current.provider === 'magpie' && /(?:^|\/)deepseek-v4[.]1-flash$/i.test(model)
         ? { thinking: { type: 'disabled' } } : {}),
     }
@@ -464,6 +648,7 @@ export function createLlmClient(config = loadLlmConfig()) {
         const raw = await guard(res.text())
         let data
         try { data = JSON.parse(raw) } catch { throw new Error('LLM 响应不是有效 JSON') }
+        rememberUsage(data?.usage)
         const text = completionText(data)
         if (text) yield { type: 'text-delta', text }
         return
@@ -485,10 +670,10 @@ export function createLlmClient(config = loadLlmConfig()) {
         while ((boundary = /\r?\n\r?\n|\r\r/.exec(buffer))) {
           const event = buffer.slice(0, boundary.index)
           buffer = buffer.slice(boundary.index + boundary[0].length)
-          yield* streamDeltas(event)
+          yield* streamDeltas(event, rememberUsage)
         }
         if (done) {
-          if (buffer.trim()) yield* streamDeltas(buffer)
+          if (buffer.trim()) yield* streamDeltas(buffer, rememberUsage)
           break
         }
       }
@@ -499,6 +684,12 @@ export function createLlmClient(config = loadLlmConfig()) {
       if (reader) {
         try { await reader.cancel() } catch { /* 连接已结束或已取消 */ }
       }
+      if (observedUsage) {
+        const payload = { provider: current.provider, model, startedAt: callStartedAt, at: Date.now(), usage: observedUsage }
+        for (const listener of usageListeners) {
+          try { listener(payload) } catch { /* 用量观察者失败不能影响模型流 */ }
+        }
+      }
     }
   }
 
@@ -507,6 +698,11 @@ export function createLlmClient(config = loadLlmConfig()) {
     get baseURL() { return currentBaseURL() },
     get model() { return current.model },
     listProviders: () => [{ id: current.provider, models: [{ id: current.model }] }],
+    onUsage(listener) {
+      if (typeof listener !== 'function') return () => {}
+      usageListeners.add(listener)
+      return () => usageListeners.delete(listener)
+    },
     updateConfig(next = {}) {
       const baseURL = normalizeBaseURL(next.baseURL !== undefined ? next.baseURL : current.baseURL)
       current = {

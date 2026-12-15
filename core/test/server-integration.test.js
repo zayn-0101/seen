@@ -16,11 +16,13 @@ import { buildBaseline } from '../lib/learning-archive.js'
 const serverEntry = resolve(dirname(fileURLToPath(import.meta.url)), '../../server/index.js')
 const fixtureKey = 'fixture-key-do-not-use'
 
-async function startFixture({ video = true, videoCount = 1, locked = false, release, envModel = false, orphan = false, damaged = false, releasePage, mnemon = null, pendingCandidates = null, ui = null, modelsStatus = 200, seen = null, blockExec = false, holdBili = false, fakeBili = false, autoModel = false, faultStage = null, faultDelayMs = 0, failStateSave = false, faultSkip = 0, archiveSeed = null, stateSaveNoop = false } = {}) {
+async function startFixture({ video = true, videoCount = 1, locked = false, release, envModel = false, orphan = false, damaged = false, releasePage, mnemon = null, pendingCandidates = null, ui = null, modelsStatus = 200, seen = null, blockExec = false, holdBili = false, fakeBili = false, autoModel = false, faultStage = null, faultDelayMs = 0, failStateSave = false, faultSkip = 0, archiveSeed = null, stateSaveNoop = false, modelUsage = null, usagePathIsDir = false, usageSeed = null } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'seen-server-test-'))
   const vault = join(root, 'vault')
   const stateDir = join(root, 'state')
   await Promise.all([mkdir(vault), mkdir(stateDir), mkdir(join(root, '.seen'))])
+  if (usagePathIsDir) await mkdir(join(stateDir, 'usage.json'), { recursive: true })
+  if (usageSeed) await writeFile(join(stateDir, 'usage.json'), JSON.stringify(usageSeed))
   if (ui) await writeFile(join(stateDir, 'ui.json'), JSON.stringify(ui))
 
   const bin = join(root, 'bin')
@@ -58,7 +60,11 @@ async function startFixture({ video = true, videoCount = 1, locked = false, rele
         content = JSON.stringify({ summary: '这是一段用于验证提交的测试总结。', keyPoints: [{ title: '测试要点', points: [{ text: '测试知识点' }] }] })
       }
     }
-    res.end(JSON.stringify({ data: [{ id: 'fixture-model' }], choices: [{ message: { content } }] }))
+    const responseBody = { data: [{ id: 'fixture-model' }], choices: [{ message: { content } }] }
+    if (modelUsage && !req.url.endsWith('/models')) {
+      responseBody.usage = typeof modelUsage === 'function' ? modelUsage({ request: modelRequests.length, body }) : modelUsage
+    }
+    res.end(JSON.stringify(responseBody))
   })
   modelServer.listen(0, '127.0.0.1')
   await once(modelServer, 'listening')
@@ -1250,6 +1256,122 @@ test('W2.2：storage confirm baseline 超限返回 HTTP 409 冻结 JSON', async 
   assert.equal(body.retryable, false)
   assert.equal(body.message, '单条学习记录超过档案容量限制，本次变更未提交。')
 })
+
+
+test('W3.5：带 usage 的任务完成后 usage.json 持久化，/api/usage 返回月度汇总', async t => {
+  const f = await startFixture({ video: false, fakeBili: true, autoModel: true, blockExec: true, modelUsage: { prompt_tokens: 17, completion_tokens: 5, total_tokens: 22 } })
+  t.after(() => f.stop())
+  const stream = await openEventStream(f.base + '/api/events')
+  t.after(() => stream.close())
+  await stream.waitFor(event => event.type === 'snapshot')
+  const response = await post(f.base, '/api/queue/accept', { url: 'https://www.bilibili.com/video/BV1xx411c7mD' })
+  assert.equal(response.status, 202)
+  const { taskId } = await response.json()
+  const terminal = await stream.waitFor(event => event.type === 'task' && event.data?.taskId === taskId && ['committed', 'failed', 'partial', 'recovery-required'].includes(event.data.state), 15000)
+  assert.equal(terminal.data.state, 'committed', JSON.stringify(terminal.data).slice(0, 1000))
+  const raw = JSON.parse(await readFile(join(f.stateDir, 'usage.json'), 'utf8'))
+  assert.equal(raw.version, 1)
+  const month = Object.keys(raw.months)[0]
+  assert.match(month, /^\d{4}-\d{2}$/)
+  const bucket = raw.months[month]
+  assert.ok(bucket.businessCalls >= 1)
+  assert.ok(bucket.requests >= bucket.businessCalls)
+  assert.ok(bucket.usageAvailableCalls >= 1)
+  assert.equal(bucket.inputTokens, bucket.usageAvailableCalls * 17)
+  assert.equal(bucket.outputTokens, bucket.usageAvailableCalls * 5)
+  assert.equal(bucket.totalTokens, bucket.usageAvailableCalls * 22)
+  const usageResponse = await fetch(f.base + '/api/usage')
+  assert.equal(usageResponse.status, 200)
+  const usage = await usageResponse.json()
+  assert.equal(usage.ok, true)
+  assert.equal(usage.lastError, '')
+  assert.equal(usage.summary.businessCalls, bucket.businessCalls)
+  assert.equal(usage.summary.actualRequests, bucket.requests)
+  assert.equal(usage.summary.inputTokens, bucket.inputTokens)
+  assert.equal(usage.summary.usageAvailableCalls, bucket.usageAvailableCalls)
+  assert.ok(usage.months.some(item => item.month === month))
+  const filtered = await (await fetch(f.base + '/api/usage?month=1999-01')).json()
+  assert.equal(filtered.month, '1999-01')
+  assert.equal(filtered.summary.businessCalls, 0)
+  assert.equal(filtered.summary.inputTokens, null)
+})
+
+test('W3.5：没有 usage 返回时 usageAvailable:false，月汇总不伪造 token', async t => {
+  const f = await startFixture({ video: false, fakeBili: true, autoModel: true, blockExec: true })
+  t.after(() => f.stop())
+  const stream = await openEventStream(f.base + '/api/events')
+  t.after(() => stream.close())
+  await stream.waitFor(event => event.type === 'snapshot')
+  const response = await post(f.base, '/api/queue/accept', { url: 'https://www.bilibili.com/video/BV1xx411c7mD' })
+  assert.equal(response.status, 202)
+  const { taskId } = await response.json()
+  const terminal = await stream.waitFor(event => event.type === 'task' && event.data?.taskId === taskId && ['committed', 'failed', 'partial', 'recovery-required'].includes(event.data.state), 15000)
+  assert.equal(terminal.data.state, 'committed', JSON.stringify(terminal.data).slice(0, 1000))
+  const usage = await (await fetch(f.base + '/api/usage')).json()
+  assert.equal(usage.ok, true)
+  assert.equal(usage.summary.usageAvailableCalls, 0)
+  assert.ok(usage.summary.usageUnknownCalls >= 1)
+  assert.equal(usage.summary.inputTokens, null)
+  assert.equal(usage.summary.outputTokens, null)
+  assert.equal(usage.summary.totalTokens, null)
+  assert.equal(usage.summary.actualRequests >= usage.summary.businessCalls, true)
+})
+
+test('W3.5：usage.json 写入失败只记 lastError，任务主流程仍 committed', async t => {
+  const f = await startFixture({ video: false, fakeBili: true, autoModel: true, blockExec: true, usagePathIsDir: true, modelUsage: { prompt_tokens: 17, completion_tokens: 5, total_tokens: 22 } })
+  t.after(() => f.stop())
+  const stream = await openEventStream(f.base + '/api/events')
+  t.after(() => stream.close())
+  await stream.waitFor(event => event.type === 'snapshot')
+  const response = await post(f.base, '/api/queue/accept', { url: 'https://www.bilibili.com/video/BV1xx411c7mD' })
+  assert.equal(response.status, 202)
+  const { taskId } = await response.json()
+  const terminal = await stream.waitFor(event => event.type === 'task' && event.data?.taskId === taskId && ['committed', 'failed', 'partial', 'recovery-required'].includes(event.data.state), 15000)
+  assert.equal(terminal.data.state, 'committed')
+  assert.equal(terminal.data.outcome, 'committed')
+  const detail = await (await fetch(f.base + '/api/tasks/' + taskId)).json()
+  assert.equal(detail.task.state, 'committed')
+  const usage = await (await fetch(f.base + '/api/usage')).json()
+  assert.equal(usage.ok, true)
+  assert.match(usage.lastError, /写入 usage\.json 失败/)
+  assert.ok(usage.summary.businessCalls >= 1)
+})
+
+test('W3.5：预先存在的 usage.json 可读，按月查询返回已有汇总', async t => {
+  const seed = { version: 1, updatedAt: 111, months: { '2025-03': { month: '2025-03', businessCalls: 2, requests: 3, elapsedMs: 100, inputTokens: 10, outputTokens: 5, totalTokens: 15, usageAvailableCalls: 2, usageUnknownCalls: 0, outcomes: { success: 2 }, byStage: {}, byModel: {}, byProvider: {} } } }
+  const f = await startFixture({ video: false, usageSeed: seed })
+  t.after(() => f.stop())
+  const response = await fetch(f.base + '/api/usage?month=2025-03')
+  assert.equal(response.status, 200)
+  const usage = await response.json()
+  assert.equal(usage.ok, true)
+  assert.equal(usage.month, '2025-03')
+  assert.equal(usage.summary.businessCalls, 2)
+  assert.equal(usage.summary.actualRequests, 3)
+  assert.equal(usage.summary.totalTokens, 15)
+  assert.equal(usage.months.length, 1)
+})
+
+test('W3.5：/api/card-evidence 已接入 study.read 只读路由（W3.2 未合流时容错）', async t => {
+  const f = await startFixture({ video: false })
+  t.after(() => f.stop())
+  const response = await fetch(f.base + '/api/card-evidence?notePath=' + encodeURIComponent('视频笔记/笔记/示例/不存在.md') + '&cardId=card-1')
+  const text = await response.text()
+  assert.notEqual(response.status, 404, text.slice(0, 500))
+  const body = JSON.parse(text)
+  if (response.status === 200) {
+    assert.equal(body.ok, true)
+    assert.equal(typeof body.notePath, 'string')
+    assert.equal(typeof body.cardId, 'string')
+    assert.ok(Array.isArray(body.evidence))
+  } else {
+    assert.equal(response.status, 409)
+    assert.ok(['未知的学习操作', '卡片不存在或操作无效', '笔记已移出或不存在'].includes(body.error), body.error)
+  }
+  const source = await readFile(serverEntry, 'utf8')
+  assert.match(source, /\[['"]\/api\/card-evidence['"],\s*['"]card-evidence['"]\]/)
+})
+
 
 test('W2.2：writer 模式 append 超限返回 HTTP 409 冻结 JSON', async t => {
   const seed = archiveSeedState()

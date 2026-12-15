@@ -42,6 +42,7 @@ import {
   PROVIDERS,
   PROVIDER_GROUPS,
   createLlmClient,
+  createUsageStore,
   detectMagpie,
   fetchModels,
   maskKey,
@@ -120,6 +121,15 @@ let appearanceRevision = 0
 
 // 先判定笔记库是否需要恢复，再连接模型。恢复预览不依赖网络。
 const llm = createLlmClient({})
+const usageObservations = []
+let usageObservationSerial = 0
+if (typeof llm.onUsage === 'function') {
+  llm.onUsage((observation) => {
+    if (!observation || !observation.usage) return
+    usageObservations.push({ ...observation, serial: ++usageObservationSerial, consumed: false })
+    if (usageObservations.length > 200) usageObservations.splice(0, usageObservations.length - 200)
+  })
+}
 const mnemonBin = await findMnemon({})
 const mnemonAvailable = Boolean(mnemonBin)
 const mnemonDisabled = process.env.SEEN_DISABLE_MNEMON === '1'
@@ -184,6 +194,10 @@ if (!engine || typeof engine.getStatus !== 'function') {
   process.exit(1)
 }
 await engine.ready
+const usageStore = createUsageStore(join(
+  engine.getConfig().stateDir || baseConfig.stateDir || join(homedir(), '.seen'),
+  'usage.json',
+))
 
 function recoveryMode() {
   const reason = engine.getConfig().readOnlyReason
@@ -332,8 +346,55 @@ function notifyFailed(data = {}) {
   emitNotification(buildFailedNotification(data))
 }
 
+// O05：把 llm.js 实际观察到的 usage 与本机统计事件按时间窗配对；没有观察值就保持 usageAvailable:false。
+function enrichUsageRecord(record = {}, eventAt = Date.now()) {
+  if (!record || record.usageAvailable === true) return record
+  const startedAt = Number(record.startedAt) || Number(eventAt) || Date.now()
+  const elapsedMs = Math.max(0, Number(record.elapsedMs) || 0)
+  const attempts = Math.max(1, Math.floor(Number(record.attempts) || 1))
+  let candidates = usageObservations.filter(item =>
+    !item.consumed && item.startedAt >= startedAt - 1000 && item.startedAt <= startedAt + elapsedMs + 2000)
+  if (record.provider) {
+    const same = candidates.filter(item => item.provider === record.provider)
+    if (same.length) candidates = same
+  }
+  if (record.model) {
+    const same = candidates.filter(item => item.model === record.model)
+    if (same.length) candidates = same
+  }
+  if (!candidates.length) return record
+  candidates.sort((a, b) => a.startedAt - b.startedAt || a.serial - b.serial)
+  const picked = candidates.slice(0, attempts)
+  if (!picked.length) return record
+  let input = 0, output = 0, total = 0
+  let hasInput = false, hasOutput = false, hasTotal = false
+  for (const item of picked) {
+    item.consumed = true
+    const usage = item.usage || {}
+    if (usage.inputTokens !== null && usage.inputTokens !== undefined) { hasInput = true; input += usage.inputTokens }
+    if (usage.outputTokens !== null && usage.outputTokens !== undefined) { hasOutput = true; output += usage.outputTokens }
+    if (usage.totalTokens !== null && usage.totalTokens !== undefined) { hasTotal = true; total += usage.totalTokens }
+  }
+  return {
+    ...record,
+    inputTokens: hasInput ? input : null,
+    outputTokens: hasOutput ? output : null,
+    totalTokens: hasTotal ? total : (hasInput && hasOutput ? input + output : null),
+    usageAvailable: true,
+  }
+}
+
 engine.onEvent((event) => {
-  broadcast(event)
+  let forwarded = event
+  if (event.type === 'stats' && event.data) {
+    const enriched = enrichUsageRecord(event.data, event.at)
+    try {
+      const pending = usageStore.record(enriched)
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {})
+    } catch { /* 用量账本失败不能影响主流程 */ }
+    forwarded = { ...event, data: enriched }
+  }
+  broadcast(forwarded)
   // 抖音的标签页标题是站点口号，真正标题在页面解析后才有：
   // 等 fetchDouyinContent 发出 metadata 事件再通知，避免通知里出现网站副标题。
   if (event.type === 'detected' && event.data?.source !== 'douyin' && !event.data?.automatic) notifyStarted(event.data)
@@ -576,7 +637,8 @@ function queueError(res, status, code, message) {
 
 const studyReads = new Map([
   ['/api/today','today'], ['/api/explore','explore'], ['/api/recaps','recaps'],
-  ['/api/notes/versions','versions'], ['/api/maintenance/issues','issues'], ['/api/preferences','preferences']
+  ['/api/notes/versions','versions'], ['/api/maintenance/issues','issues'], ['/api/preferences','preferences'],
+  ['/api/card-evidence','card-evidence']
 ])
 const studyWrites = new Map([
   ['/api/today/feedback','feedback'], ['/api/notes/reflection','reflection'], ['/api/notes/subject','subject'],
@@ -704,6 +766,11 @@ const server = createServer(async (req, res) => {
         return json(res, 200, await menubarSnapshot())
       }
       return json(res, 200, await snapshot())
+    }
+
+    if (pathname === '/api/usage' && req.method === 'GET') {
+      const data = await usageStore.summary(url.searchParams.get('month') || undefined)
+      return json(res, 200, { ok: true, ...data })
     }
 
     if (pathname === '/api/update' && req.method === 'GET') {
