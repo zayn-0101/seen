@@ -1406,3 +1406,151 @@ test('W2.2：writer 模式 append 超限返回 HTTP 409 冻结 JSON', async t =>
   assert.equal(body.retryable, false)
   assert.equal(body.message, '单条学习记录超过档案容量限制，本次变更未提交。')
 })
+
+const swiftClipboardAvailable = process.platform === 'darwin' && spawnSync('swiftc', ['--version'], { stdio: 'ignore', timeout: 5000 }).status === 0
+
+test('W3.4：异步受理 202 回执为 queued，完整提交后终态仍为 committed', async t => {
+  const f = await startFixture({ video: false, fakeBili: true, autoModel: true, blockExec: true })
+  t.after(() => f.stop())
+  const stream = await openEventStream(f.base + '/api/events')
+  t.after(() => stream.close())
+  await stream.waitFor(event => event.type === 'snapshot')
+  const response = await post(f.base, '/api/queue/accept', { url: 'https://www.bilibili.com/video/BV1xx411c7mD' })
+  assert.equal(response.status, 202)
+  const accepted = await response.json()
+  assert.deepEqual(Object.keys(accepted).sort(), ['accepted', 'ok', 'state', 'taskId'])
+  assert.equal(accepted.ok, true)
+  assert.equal(accepted.accepted, true)
+  assert.equal(accepted.state, 'queued')
+  assert.equal(typeof accepted.taskId, 'string')
+  const terminal = await stream.waitFor(event => event.type === 'task' && event.data?.taskId === accepted.taskId && ['committed', 'failed', 'partial', 'recovery-required'].includes(event.data.state), 15000)
+  assert.equal(terminal.data.state, 'committed')
+  assert.equal(terminal.data.outcome, 'committed')
+  assert.match(terminal.data.notePath, /W2\.7 测试视频\.md$/)
+})
+
+test('W3.4：异步受理终态映射已存在与待确认反馈', async t => {
+  const seen = {
+    'bvid:BV1xx411c7mD': { notePath: '视频笔记/笔记/示例/已有视频.md', title: '已有视频', at: Date.now(), isCourse: true },
+    'bvid:BV1xx411c7mE': { isCourse: false, title: '曾判非知识', at: Date.now() },
+  }
+  const f = await startFixture({ seen })
+  t.after(() => f.stop())
+  const stream = await openEventStream(f.base + '/api/events')
+  t.after(() => stream.close())
+  await stream.waitFor(event => event.type === 'snapshot')
+  const existingResponse = await post(f.base, '/api/queue/accept', { url: 'https://www.bilibili.com/video/BV1xx411c7mD' })
+  assert.equal(existingResponse.status, 202)
+  const existing = await existingResponse.json()
+  assert.equal(existing.state, 'queued')
+  const existingTerminal = await stream.waitFor(event => event.type === 'task' && event.data?.taskId === existing.taskId && event.data.state === 'unchanged')
+  assert.equal(existingTerminal.data.outcome, 'unchanged')
+  assert.match(existingTerminal.data.message, /已经有笔记/)
+  const pendingResponse = await post(f.base, '/api/queue/accept', { url: 'https://www.bilibili.com/video/BV1xx411c7mE' })
+  assert.equal(pendingResponse.status, 202)
+  const pending = await pendingResponse.json()
+  assert.equal(pending.state, 'queued')
+  const pendingTerminal = await stream.waitFor(event => event.type === 'task' && event.data?.taskId === pending.taskId && event.data.state === 'unchanged')
+  assert.equal(pendingTerminal.data.outcome, 'unchanged')
+  assert.match(pendingTerminal.data.message, /确认仍要整理/)
+  const detail = await (await fetch(f.base + '/api/tasks/' + pending.taskId)).json()
+  assert.equal(detail.task.state, 'unchanged')
+})
+
+test('W3.4：异步受理对 YouTube Shorts 与普通抖音链接给出不支持终态', async t => {
+  const f = await startFixture({ video: false })
+  t.after(() => f.stop())
+  const stream = await openEventStream(f.base + '/api/events')
+  t.after(() => stream.close())
+  await stream.waitFor(event => event.type === 'snapshot')
+  const cases = [
+    ['https://www.youtube.com/shorts/dQw4w9WgXcQ', /YouTube Shorts/],
+    ['https://www.douyin.com/video/1234567890', /只处理抖音精选/],
+  ]
+  for (const [url, pattern] of cases) {
+    const response = await post(f.base, '/api/queue/accept', { url })
+    assert.equal(response.status, 202)
+    const { taskId } = await response.json()
+    const terminal = await stream.waitFor(event => event.type === 'task' && event.data?.taskId === taskId && ['failed', 'unchanged'].includes(event.data.state), 5000)
+    assert.equal(terminal.data.state, 'failed')
+    assert.equal(terminal.data.outcome, 'failed')
+    assert.match(terminal.data.message, pattern)
+  }
+})
+
+test('W3.4：ClipboardLinkCheck 本地判定与 ClipboardAcceptance 状态映射', { skip: !swiftClipboardAvailable }, async () => {
+  const repoRoot = resolve(dirname(serverEntry), '..')
+  const dir = await mkdtemp(join(tmpdir(), 'seen-clipboard-test-'))
+  try {
+    const fixture = join(dir, 'fixture.swift')
+    const binary = join(dir, 'fixture')
+    const swift = [
+      'import Foundation',
+      '@main struct Fixture {',
+      '  static func checkText(_ raw: String) -> String {',
+      '    switch ClipboardLinkCheck.check(raw) {',
+      '    case .supported: return "S"',
+      '    case .unsupported(let message): return "U|" + message',
+      '    }',
+      '  }',
+      '  static func main() {',
+      '    let links = [',
+      '      "https://www.bilibili.com/video/BV1xx411c7mD",',
+      '      "https://b23.tv/abc",',
+      '      "https://www.youtube.com/watch?v=dQw4w9WgXcQ",',
+      '      "https://youtu.be/dQw4w9WgXcQ",',
+      '      "www.bilibili.com/video/BV1xx411c7mD",',
+      '      "https://www.douyin.com/jingxuan?modal_id=123",',
+      '      "https://www.youtube.com/shorts/dQw4w9WgXcQ",',
+      '      "https://www.douyin.com/video/1234567890",',
+      '      "https://example.com/not-a-video",',
+      '      "not a link"',
+      '    ]',
+      '    for link in links { print(checkText(link)) }',
+      '    print("R1|" + ClipboardAcceptance.feedback(for: QueueAcceptResponse(statusCode: 202, taskId: "task-1", state: "queued", code: "", message: "")))',
+      '    print("R2|" + ClipboardAcceptance.feedback(for: QueueAcceptResponse(statusCode: 409, taskId: nil, state: "", code: "duplicate", message: "该视频已经有笔记")))',
+      '    print("R3|" + ClipboardAcceptance.feedback(for: QueueAcceptResponse(statusCode: 409, taskId: nil, state: "", code: "pending-confirmation", message: "")))',
+      '    print("R4|" + ClipboardAcceptance.feedback(for: QueueAcceptResponse(statusCode: 400, taskId: nil, state: "", code: "unsupported-source", message: "无法识别视频来源")))',
+      '    let task = ServiceTask(["taskId": "t", "state": "unchanged", "message": "该视频已经有笔记，不重复生成"])!',
+      '    print("T1|" + (ClipboardAcceptance.feedback(for: task) ?? ""))',
+      '    let pending = ServiceTask(["taskId": "t", "state": "unchanged", "message": "这个视频之前被判为非知识或已忽略；确认仍要整理请再操作一次"])!',
+      '    print("T2|" + (ClipboardAcceptance.feedback(for: pending) ?? ""))',
+      '    let failed = ServiceTask(["taskId": "t", "state": "failed", "message": "不处理 YouTube Shorts 短视频：请打开普通视频页面"])!',
+      '    print("T3|" + (ClipboardAcceptance.feedback(for: failed) ?? ""))',
+      '    let committed = ServiceTask(["taskId": "t", "state": "committed", "notePath": "视频笔记/笔记/示例/已有视频.md", "message": ""])!',
+      '    print("T4|" + (ClipboardAcceptance.feedback(for: committed) ?? ""))',
+      '  }',
+      '}',
+    ]
+    await writeFile(fixture, swift.join('\n'))
+    const compiled = spawnSync('swiftc', ['-parse-as-library', join(repoRoot, 'menubar/Sources/ServiceClient.swift'), fixture, '-o', binary], { encoding: 'utf8', timeout: 30000 })
+    assert.equal(compiled.status, 0, compiled.stderr)
+    const ran = spawnSync(binary, [], { encoding: 'utf8', timeout: 15000 })
+    assert.equal(ran.status, 0, ran.stderr)
+    const out = ran.stdout.trimEnd().split('\n')
+    assert.equal(out.length, 18)
+    for (let i = 0; i < 6; i++) assert.equal(out[i], 'S')
+    assert.match(out[6], /^U\|.*不支持.*YouTube Shorts/)
+    assert.match(out[7], /^U\|.*只支持抖音精选/)
+    assert.match(out[8], /^U\|.*不支持/)
+    assert.equal(out[9], 'U|一次只能收录一个链接')
+    assert.equal(out[10], 'R1|已入队（queued）：任务 task-1')
+    assert.match(out[11], /^R2\|已存在：/)
+    assert.match(out[12], /^R3\|待确认：/)
+    assert.match(out[13], /^R4\|不支持：/)
+    assert.match(out[14], /^T1\|已存在：/)
+    assert.match(out[15], /^T2\|待确认：/)
+    for (const prefix of ['T3|不支持：', 'T4|已完成：']) assert.ok(out.some(line => line.startsWith(prefix)), prefix)
+    const appSource = await readFile(join(repoRoot, 'menubar/Sources/AppDelegate.swift'), 'utf8')
+    const panelSource = await readFile(join(repoRoot, 'menubar/Sources/PanelView.swift'), 'utf8')
+    const serviceSource = await readFile(join(repoRoot, 'menubar/Sources/ServiceClient.swift'), 'utf8')
+    const pasteboardReads = appSource.split('\n').filter(line => !line.trim().startsWith('//') && line.includes('NSPasteboard.general'))
+    assert.equal(pasteboardReads.length, 1)
+    assert.match(pasteboardReads[0], /string\(forType: \.string\)/)
+    assert.equal(panelSource.split('\n').filter(line => !line.trim().startsWith('//') && line.includes('NSPasteboard')).length, 0)
+    assert.match(panelSource, /收录剪贴板链接/)
+    assert.match(serviceSource, /\/api\/queue\/accept/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
