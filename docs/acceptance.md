@@ -1063,3 +1063,28 @@
 - 隔离安装和回退验证通过。本机备份应用与数据后从 0.9.0 升至 0.9.1，重启后菜单栏、网页、轮询和档案写入均正常，文档和学习档案校验值不变，恢复预演通过。未执行数据迁移。
 - 用正式发布接口的真实响应在隔离实例验证，0.9.0 能发现更新。0.9.1 连接真实发布页时，自动和手动检查均获得正确版本与链接，未调用备用 API。北京时间 09:48:15，本机正在运行的应用联网确认当前与最新版本均为 `0.9.1`。
 - 主程序和两份内嵌 Node 的架构、最低系统 macOS 13.5 均已核对。使用本地证书签名，未经 Apple 公证。链接器提示 Swift 兼容静态库缺少 x86_64 切片。已在 Apple Silicon 上验证，未在 Intel Mac 上实测。
+
+## 2026-12-15 · Track A 第一性原理评审全链路验收
+
+- 本轮按 `docs/evolution-execution-plan.md` 只执行 Track A，基线为 `main` 的 `32be22a`；`evolution/track-a` 共 51 个提交，92 个文件，+15,675/−1,473 行。Track B（E1–E6）未进入；未推送、未公开发版、未升级已安装应用，也未对真实库执行写入或迁移。
+- Wave 1–3 依次完成契约冻结、采集/字幕/转写加固、分源文本与长视频、笔记元数据与卡片解析、存储事务与任务队列、LLM 配置与健康、检索证据与稳定卡片身份、复测与用量账本、菜单栏剪贴板快捕。测试由基线 589 项增至 775 项；Wave 1–4 各波合流后语法检查分别覆盖 178/179/180/184 个文件，`menubar/build.sh` 均通过。
+- Wave 4 新增 12 项验收测试（`core/test/w4-concurrency-acceptance.test.js`、`w4-grounding-privacy.test.js`、`w4-storage-acceptance.test.js`）和隔离基准 `scripts/benchmark-storage.mjs`，并同步 `docs/architecture.md`、`docs/contracts.md`、`docs/acceptance.md` 与 `README.md`。
+
+### 九道硬门槛
+
+1. **跨设备恢复：通过。** `w4-storage-acceptance.test.js` 在隔离环境执行完整 A → B → C：只复制笔记库到不同绝对路径、B/C 使用空 `stateDir` 且禁用网络。`getHistory()` 的登记字段、`study.read('cards',{all:'1'})` 的整副卡组、`learning` 的 cards/sessions/notes/day/current/seenDay/lastRecent 逐项深比较一致；B 以 reader 读回、接管评分后，C 离线逐项一致，旧 A 再写入被拒。既有 `storage.test.js` 的 A→B→A 与 B→C 路径继续通过。
+2. **事务故障注入：通过。** 既有 `storage.test.js` 的 2,600+ 条跨年评分在 `after-pending`、`after-volume:1/2`、`after-manifest`、`after-device` 五个断点恢复，session 不重复、pending 清空；另有缺卷、错归属、替换卷、冲突副本与单条 256 KiB 超限的冻结 409。新增用例在设备/清单已写后让 `state.json` 持久化 EACCES：进入 blocked 并保留 pending，重启后从档案恢复 writer、pending 清空、sessions 恰好加一，同 `operationId` 重试不重复计分。
+3. **并发与取消：通过。** 慢整理/总结阻塞时评分 `hard` 与手写反思仍成功，释放后保留最新评分与手写区。总结阶段外部修改受管正文时返回 `ok:false`、`outcome:'recovery-required'`、`code:'note-changed'`，保留外部编辑和手写区，无新摘要、`saved` 事件或历史变化。`preparing` 与 `summarizing` 阶段取消均穿透 `AbortSignal`；取消后无迟到写入、无历史、无 `saved`，备用模型调用为 0。既有 `controller.test.js` 的排队/准备/待提交取消与 `committing` 拒绝取消也通过。
+4. **向后兼容：通过。** 旧 `operationId` 的 6 元素摘要重试、旧格式笔记、旧模板与扁平目录、旧卡含 `std::vector` 和多行 `?`、改题后旧历史退出当前牌组、同源多篇归属均有回归并通过。`w1-3-hardening.test.js` 与 `storage.test.js` 覆盖，整套 775 项无跳过。
+5. **接地反例：通过。** 既有 `grounding.test.js` 覆盖 `1.5%` 与 `百分之十五`、组别交换、方向相反、校对改数不能自证；`proofread.test.js` 拒绝 `1.5% → 15%` 的数字改写。新增 `w4-grounding-privacy.test.js` 验证 `reviewCards` 的错数字、错方向、错组别与校对改数卡全部被过滤并记 `dropped.claims='card'`；真实 `apply` 的 `repair(cards)` 只留好卡并保留手写区和私人回顾；模板坏项被拦截，坏模板不进入渲染。
+6. **隐私零泄漏：通过。** 新增用例在分类、总结、问答/对照输入埋入手写区和带个人想法的回顾 canary，`ctx.llm.stream` 请求中出现次数为 0；学习档案白名单导出中的禁止字段、手写区、个人回顾为 0。真实 `apply` 的 `poll.log` 在 fake yt-dlp 写出 `SESSDATA` 测试 cookie、模型服务确认 Bearer 头实际发送后，仍只出现 `bili cookie=ok`，Cookie 与 API Key canary 均为 0。既有 `ask.test.js`、`learning-safety.test.js` 的同类断言继续通过。
+7. **性能基准：通过。** 隔离合成库通过真实 `apply` 与 `api.study.write('grade')` 端到端测量 40 次，阈值 500ms：
+   | 规模 | 笔记/卡/字幕/Markdown | P50 | P95 | 最大 | 档案卷 | 原笔记变更 |
+   |---|---|---:|---:|---:|---:|---:|
+   | 当前 | 63 / 280 / 56 / 167 | 6.702ms | 7.620ms | 11.864ms | 2 | 0 |
+   | 10 倍 | 630 / 2,800 / 560 / 1,670 | 19.654ms | 26.685ms | 34.560ms | 6 | 0 |
+   两档均 `sessionsRecorded:40`、`storageIssues:0`、`noteFilesChanged:0`、`enableNoteFilesChanged:0`；评分走 `advance/progressChanges` 快路径，只清点档案目录、不扫描全库，原笔记哈希不变。
+8. **回退演练：通过（按当前产品边界）。** 产品没有一键降级入口，未虚构该功能。a) 启用确认前资料变化：仍为 legacy，原状态和原文保留，无半成品；b) 启用后无新记录：`rehearsal.ok`、`v2Compatible:true`，v2 候选与启用前语义视图一致；c) 启用后已有新评分：候选包含最新 session 与卡片 revision，且不等于旧 pre-enable state。已有测试证明启用后旧维护命令拒绝覆盖；真实库未执行回退。
+9. **全仓构建与文档：通过。** `npm run check` 覆盖 184 个文件通过；按仓库约定隔离 `HOME`/`TMPDIR`/`SEEN_*` 后 `npm test` 775/775、0 失败 0 跳过（直接使用本机 HOME 时，`douyin.test.js` 的缺模型前置校验会读到真实 `~/.seen/models`，属于本机环境干扰，不是代码回归）。`(cd menubar && ./build.sh)` 通过，产物 `menubar/dist/Seen.app` 版本 0.9.1、arm64、Seen Local Signing 签名。隔离副本 `storage:preview` 为 archive 模式、0 issue（65 笔记/320 卡/65 字幕/180 文件，`rehearsal.v2Compatible:true`）；`self-check` 65 篇、错误 0 警告 0、索引 1,054 条双链与 12 篇手册无问题；`check-learning --terms` 65 篇/65 份字幕（35 份带时间轴）异常 0，抽 20 题全部找回原篇与字幕片段，概念术语 514/541，检索中位 49.3ms。四份文档已同步：架构补三段式队列/证据/用量/档案 v2/新模块，契约补 Wave4 最终接口，README 补用户可见能力与恢复边界，本文记录九道门槛。
+
+- **独立最终签收**：由 Lane V 对上述提交后的当前字节只读复核；签收前不得宣布 Track A 完成。未覆盖：真实 vault/TCC 授权、真实断电或写满磁盘、真实平台抓取与在线模型、物理双机实时同步、Intel Mac 和 GUI 人工走查；这些仍按已有隔离测试和本地验证边界记录。

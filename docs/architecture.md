@@ -15,6 +15,15 @@
 - 学习页的检索与普通全文搜索分开。向模型提供材料前，先限定登记路径与页面类型，再按命中位置取片段。视频正文截到手写区之前，概念与主题页只读自动区，字幕核对所属笔记。有可用时间时返回原片定位。离线替代结果只展示本地匹配，不生成虚构答案。
 - 访问授权、写锁与源文件校验分别处理。维护脚本写入时先取同一实例锁。`self-check`、`check-learning` 和重打标签、补卡的默认清点均离线。模型回归需要 `--llm --online`。分类、校对、总结、主动问答、对照阅读、深入回顾及使用模型的维护命令会把相应材料发送至配置的端点。
 
+### 三段式整理、证据与用量
+
+- 自动识别、手动扫描、失败重试、重刷历史与字幕重整共用 `process-queue.js` 的 `createTaskQueue`。任务按 `queued → preparing → ready-to-commit → committing → committed | unchanged | partial | cancelled | failed | recovery-required` 流转。准备阶段不持学习档案提交锁，可在 `maxPreparing` 内并发；评分、反思和局部编辑走独立的 `studyEditQueue`，不会被慢整理或模型请求挡住。写盘只进入短串行提交段。
+- 准备阶段只生成候选产物与基准指纹（原文、身份、手写区、学习档案代次、偏好修订等），不生成直接覆盖磁盘的最终 Markdown。提交前重读原文、身份和受管正文，复核手写区、修订号与写入权；外部编辑或身份冲突返回 `note-changed` / `recovery-required`，不覆盖新内容。只有 `outcome === 'committed'` 才发出 `saved` 事件、调用 mnemon、打开 Obsidian 或更新派生页。
+- 每个任务有稳定 `taskId` 与 `AbortController`。取消覆盖平台请求、yt-dlp/ffmpeg/whisper-cli 子进程、校对、总结与重试；`queued`、`preparing`、`ready-to-commit` 可取消，进入 `committing` 后返回 `{ ok:false, code:'committing' }`，不打断短提交。HTTP `POST /api/queue/accept` 返回 202 与 `taskId`，`POST /api/queue/cancel` 取消，`GET /api/tasks` 与 `GET /api/tasks/:id` 查询；SSE 的 `task` 事件推送任务快照，`stats` 事件推送模型调用统计。`partial` / `recovery-required` 保留已落盘结果，客户端不得当普通失败自动重试。旧 `POST /api/scan` 的同步等待语义保留。
+- 轻复习可凭稳定 `cardId` 调用 `GET /api/card-evidence`。`retrieveEvidence` 只从已登记笔记的原始字幕归档取命中句，返回 `{ text, seconds, url, term }`，不读校对副本、正文、手写区或个人回顾；无字幕、无归属或无命中时返回空证据和 `reason`。`POST /api/retest/add|answer|clear` 维护只在本轮内存里的临时复测，不改正式排期、连续次数或修订号。
+- 模型调用统计写入 `<stateDir>/usage.json` v1（0600，原子写），按月份、阶段、供应商和模型汇总业务调用数、实际请求数、耗时与输入/输出 Token。没有 usage 返回时记 `usageAvailable:false`，不为拿 usage 重放请求；`GET /api/usage` 读取本月汇总，写统计失败不影响总结或问答。
+- 阅读器把笔记双链在本地渲染为按钮。点击已登记笔记或白名单内的生成页时调用 `POST /api/notes/open`，服务端先验证登记路径或生成页，再启动 Obsidian；网页不另存渲染副本，不执行笔记 HTML，不自动加载外部资源。菜单栏的「收录剪贴板链接」只在用户点击时读取一次 `NSPasteboard.general`，校验单个支持的链接后提交 `POST /api/queue/accept`，不传 `force` / `userConfirmed`，不自动轮询或监听剪贴板。
+
 ## 数据流
 
 ```
@@ -29,9 +38,10 @@
   → B 站番剧 ep：resolveBangumiEpisode(ep) 换成 bvid（成功缓存 10 分钟）
   → 去重（state.seen：bvid 优先，其次 <source>:<videoId>）
   → 稳定计数（stablePolls=2）
-  → 共享串行队列（process-queue.js，最多等待 8 条，自动识别按视频去重）
-      → 排队提醒仅用于前面有任务的手动扫描，抖音精选除外。自动任务等到分类通过才发开始提醒
-  → processTitle()（自动识别、手动扫描、失败重试、重刷历史、字幕重整共用队列，一次只跑一条）
+  → 任务队列（createTaskQueue，最多等待 8 条，自动识别按视频去重）
+      → queued → preparing（不持学习档案锁，可取消）；排队提醒仅用于前面有任务的手动扫描，抖音精选除外。自动任务等到分类通过才发开始提醒
+  → processTitle() 准备：采集、转写、校对、总结、接地；只生成候选与基准指纹
+      → ready-to-commit → committing（studyEditQueue 短串行提交）：重读原文与身份，复核手写区、修订号、写入权；冲突返回 note-changed / recovery-required
       → session.getBilibiliCookieHeader()（yt-dlp 将浏览器 Cookie 写入临时文件，读取后清理）
       → fetchContent() / fetchYoutubeContent()：
           → 先取元数据（标题/简介/标签/分区/categories）
@@ -48,7 +58,7 @@
       → assessNoteQuality() 按核对后的要点、原文依据、问答及校对情况给出复习准备度与扣分原因
       → renderVideoNoteV5()（旧 renderVideoNote 仅保留给 format 4）
       → 检查内容是否退化，重写前保存版本和写入意图，writeVideoNote() 比对原文后写入
-      → 提交状态，按批次重建索引、受影响的手册与总览。mnemon 按偏好启用
+       → 写笔记、学习档案、清单与本机缓存；仅 committed 后发 saved、按批次重建索引/手册/总览，mnemon 按偏好启用
 ```
 
 ## 多平台来源
@@ -130,6 +140,9 @@
 - `storage-session.js` 串行执行准备、确认与日常写入。新设备只读。先检查当前设备看到的历史是否包含本机已确认的记录，再检查代次与清单摘要。没有分布式锁，不能自动合并两台离线设备产生的分支。笔记移动或身份不明时保留原件并停写。
 - `storage-io.js` 只经库适配器操作 Markdown。日常评分核对原题和学习档案，避免扫描全部笔记与字幕。原文整理另行保留本机意图。变更卷读回一致后才更新清单，最后更新绑定与本机缓存。中断后按原值及预期新值续写，第三种内容一律暂停。进度以库内清单为准。
 - 启用与交接前备份登记、两份可用快照、已登记的私密历史版本、可见 Markdown 及已有档案。备份在状态目录同级的 `backups/` 下，独立序号文件按清单逐项核验。附件、隐藏目录与 `_备份` 仍须单独保留。用户完成核验后才能接管。旧版批量维护脚本继续拒绝已启用的档案。
+- 大变更按 256 KiB 拆成连续 v2 事件（`partId` 派生，保留幂等重放所需的条目），全部构造并通过校验后只调用一次 `io.commit`。写入顺序是变更卷 → 全卷读回复核 → 清单 → 设备绑定 → 本机 `state.json` → 清 pending；任一步中断由 `storage-pending.json` 与 journal 按原值或预期新值续写，出现第三种内容就停写核对。清单确认即成功；仅本机缓存写入失败时，重启从档案恢复，不重跑原操作。
+- 同一 `operationId` 的重试按操作类型摘要匹配：`grade` 返回已有进度，其他操作返回 `{ ok:true, repeated:true }`；同一编号配不同摘要直接拒绝。历史 6 元素摘要保留兼容。卡片身份分离 `noteId` / `cardId` / `contentRevision` / `revision`；卡片 ID 仍为 64 位十六进制，重排或空白变化沿用旧成绩，实质改题默认新题，旧历史退出活动卡组。
+- 回退没有一键降级入口。切换前失败保留旧模式原状；启用后无新增可从迁移前快照恢复本机状态并停用新写入；已有新增时必须把最新可验证进度转为 v2 可读候选、重新映射旧键并对账，不能只恢复旧 `state.json`。隔离演练用 `previewStorage.rehearsal.v2Compatible` 与 `restoreBaseline` 核对；已启用档案的库，旧版维护命令继续拒绝覆盖。
 
 ### 本机状态与缓存
 
@@ -224,5 +237,16 @@
 | note-check.js | 笔记结构 / 标签 / 章节时间轴 / 双链的纯函数断言（离线自检与模型回放回归） |
 | note-clean.js | 旧笔记清理（去掉 format 2 时代的封面字段与封面图） |
 | mnemon.js | CLI 探测与 remember 调用 |
-| process-queue.js | 自动识别与显式操作共用的串行队列：去重、限长、失败不阻断后续、队满返回可读错误 |
+| process-queue.js | 自动识别与显式操作共用的三段式任务队列：去重、限长、可取消、准备/提交分段与任务状态快照 |
+| card-parser.js | 卡片纯解析：修复 `std::vector` 与多行 `?` 分隔，保留旧解析器对照与唯一映射 |
+| note-meta.js | 文末 `seen-meta` 的纯字符串定位、解析、序列化与补丁；`-->` 安全转义 |
+| note-sections.js | 笔记受管区/手写区与复习区的纯字符串切分 |
+| subtitle-parse.js | 共用 VTT/SRT 字幕解析器：时间行、标签、滚动去重 |
+| timestamps.js | 纯时间码解析与格式化：`mm:ss` 分钟可超过 59，`hh:mm:ss` 分秒限 0–59 |
+| learning-archive.js | 学习档案记录编解码、字段白名单、对账与恢复预演（纯内存） |
+| learning-journal.js | 学习档案 v2 清单、分卷、操作摘要、幂等与变更推进 |
+| storage-guard.js | 启动保护、档案清单和原文登记核对 |
+| storage-io.js | 档案 Markdown 适配、pending 续写、原子写与故障点 |
+| storage-session.js | 学习档案准备/确认、日常提交、模式、设备与写入权 |
+| storage-preview.js | 只读盘点与回退演练；不向界面或命令返回原文 |
 | index.js | 引擎入口、轮询、编排、内部工具注册 |

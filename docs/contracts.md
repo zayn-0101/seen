@@ -1170,3 +1170,29 @@ Lane B 的 `analyze.js` 用 `parseClock` 语义替代现有 `clockToSeconds` 的
 - 冻结样本集随 W3.1 提交（embed 在 `core/test/vault-search.test.js` 或新夹具 `core/test/fixtures/w3-retrieval-benchmark.json`，全部为虚构的临时 vault 内容，不含真实用户数据）。
 - 评测断言：原篇 Recall@5 ≥ 95% 且不低于旧版；MRR 不低于旧版；有明确证据的字幕定位 90% 在 ±15s 内；已移出、无归属、手写区泄漏为 0。旧版数值必须在改动前从原实现测得并写进测试说明，不得口算。
 - `locate` 的旧返回字段 `{ text, time, url, term }` 保持向后兼容（可追加新字段）；`retrieveEvidence` 是新唯一允许的证据接口，不得让 study.js 直接读 archive 或自写 locate。
+
+---
+
+## Track A · Wave 4 最终实现契约（2026-12-15）
+
+> Wave 4 未再改生产接口；以下是对已合入接口的最终核对，W2.6 与 Wave 3 的冻结契约继续有效。
+
+### 异步任务 HTTP 形状
+- `POST /api/queue/accept` 单条 `{ url, title, force, userConfirmed }` 成功返回 202 `{ ok:true, accepted:true, taskId, state:'queued' }`；批量 `{ urls }`（1–20 条）成功返回 202 `{ ok:true, accepted:true, count, taskId, taskIds, state:'queued' }`。批量中任一条入队失败，已接受的任务会取消，返回 429 `queue-full` 或 409。空输入 400 `invalid-input`，只读模式 409。
+- `POST /api/queue/cancel` 缺 `taskId` 返回 400 `invalid-task-id`；成功返回 200 `{ ok:true, taskId, state:'cancelled', message:'整理任务已取消' }`；未知任务 404 `task-not-found`，已结束 409 `task-finished`，`committing` 409 `committing`。`GET /api/tasks` 返回 `{ ok:true, tasks, activeCount }`（`activeCount` 不含终态）；`GET /api/tasks/:id` 返回 `{ ok:true, task }`，未知任务 404 `task-not-found`。失败统一带 `{ ok:false, code, message, error }`。
+- 终态为 `committed`、`unchanged`、`partial`、`cancelled`、`failed`、`recovery-required`。`partial` 与 `recovery-required` 的任务响应追加 `recovery:{ required, retryable:false, state, guidance }`；`recovery-required` 的 `required` 为 true。客户端不得把它们当普通失败自动重试。
+
+### 临时复测与证据
+- `POST /api/retest/add`（`{ notePath, cardId }`）→ 200 与 `study.write('retest-add')` 同形：`{ ok:true, count, total, items, added:boolean, item }`；已存在则 `added:false`。`POST /api/retest/answer`（再加 `rating: 'again' | 'hard' | 'easy'`）→ `{ ok:true, count, total, items, item }`；`POST /api/retest/clear`（可带 `notePath` 与 `cardId` 清一条，否则全清）→ `{ ok:true, count, total, items }`。
+- 复测队列只在内存，跨本地日期 `dateKey()` 变化时清空；不改 `learning` 的正式排期、streak、revision，也不写 session。未知卡或非法评分走 409 错误通道。`item` 形状为 `{ notePath, cardId, question, answer, contentRevision, addedAt, rating, answeredAt }`。`GET /api/card-evidence` 继续遵守 Wave 3 的只读证据契约。
+
+### 模型用量
+- `GET /api/usage?month=YYYY-MM` → 200 `{ ok:true, version, updatedAt, month, summary, months, lastError }`。`summary` 包含 `businessCalls`、`requests`、`actualRequests`、`elapsedMs`、`inputTokens`、`outputTokens`、`totalTokens`、`usageAvailableCalls`、`usageUnknownCalls`、`outcomes`，以及按 `stage`、`model`、`provider` 的数组分组；无 usage 的调用记为 `usageAvailable:false`，不重放请求、不伪造 token。用量账本位于 `<stateDir>/usage.json`（v1，0600，原子写），写失败只记 `lastError`，不影响总结或问答。
+
+### 打开已登记笔记
+- `POST /api/notes/open` body `{ notePath }` → 200 `{ ok:true }`；服务端只接受 `getHistory()` 中已登记的 `notePath`（可带或不带 `.md`、可带 `#fragment`）或存在且位于配置 `noteRoot` 白名单内的生成页：根下 `总览.md`、`视频索引.md`、`概念索引.md`、`标签索引.md`，`资料/{手册,概念,主题,回顾,字幕}/<单层>.md`，以及 flat 布局 `<subject>/<subject> 学习手册.md`。
+- 目标会拒绝控制字符、反斜杠、绝对路径、盘符、URL scheme、空段、`.`、`..` 和超长路径；规范化后无 `.md` 自动补。解析失败 409 `{ error }`，启动 Obsidian 失败 503 `{ error:'无法启动 Obsidian，请确认本机已安装并能打开笔记库。' }`。
+
+### 性能基准
+- `npm run benchmark:storage` 即 `node scripts/benchmark-storage.mjs`，支持 `--scale=current|10x` 与 `--samples=N`。合成库只建在系统临时目录并清理；`current` 为 63 篇笔记/280 张卡/56 份字幕/167 个 Markdown，`10x` 为 630/2800/560/1670。
+- 脚本经真实 `apply` → `storage.prepare/confirm` 启用档案，逐个 `study.write('grade', { notePath, cardId, rating:'easy', revision })` 计端到端墙钟，输出 JSON：`scale, notes, cards, transcripts, markdownFiles, samples, p50Ms, p95Ms, maxMs, minMs, meanMs, thresholdMs:500, passed, volumes, initialVolumes, changeVolumes, archiveFiles, noteFilesChanged, enableNoteFilesChanged, noteFilesChecked, sessionsRecorded, storageIssues, fullLibraryScanned:false`。两档 P95 均 ≤500ms 且原笔记哈希无变化时 exit 0，否则 exit 1。

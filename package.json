@@ -10,6 +10,7 @@
     "test": "cd core && node --test",
     "check": "node scripts/check-syntax.mjs",
     "storage:preview": "node scripts/storage-preview.mjs",
+    "benchmark:storage": "node scripts/benchmark-storage.mjs",
     "self-check": "node scripts/self-check.mjs",
     "self-check:llm": "node scripts/self-check.mjs --llm",
     "prune:build": "node scripts/prune-build-backups.mjs",
