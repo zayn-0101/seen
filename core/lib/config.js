@@ -32,6 +32,7 @@ export const DEFAULTS = Object.freeze({
   fetchTranscript: true,
   transcriptProofread: true,
   ytDlpBin: null,
+  ytdlpBin: null,
   useBrowserCookies: true,
   cookieBrowser: 'chrome',
   transcriptLangs: ['ai-zh', 'zh-Hans', 'zh-CN', 'zh'],
@@ -58,7 +59,7 @@ const NOTE_LAYOUTS = ['flat', 'structured']
 const TYPE_CLASSIFIERS = ['model', 'evidence']
 const POSITIVE_NUMBER_KEYS = ['pollIntervalMs', 'stablePolls', 'maxTokens', 'titleMinLen', 'maxSubjects', 'commentLimit', 'transcriptCacheDays', 'douyinCacheDays', 'youtubeCacheDays']
 const BOOLEAN_KEYS = ['enabled', 'autoStart', 'exposeController', 'fetchContent', 'fetchTranscript', 'transcriptProofread', 'useBrowserCookies', 'useTranscriptCache', 'enableMnemon', 'openInObsidian', 'editorPass']
-const NULLABLE_NON_EMPTY_STRING_KEYS = ['provider', 'model', 'fallbackModel', 'mnemonBin', 'ytDlpBin', 'chromePath', 'ffmpegBin', 'whisperBin', 'whisperModel']
+const NULLABLE_NON_EMPTY_STRING_KEYS = ['provider', 'model', 'fallbackModel', 'mnemonBin', 'ytDlpBin', 'ytdlpBin', 'chromePath', 'ffmpegBin', 'whisperBin', 'whisperModel']
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -188,6 +189,14 @@ export function resolveConfig(raw = {}) {
       throw new Error(`seen-core: ${key} 必须是 null 或非空字符串`)
     }
     config[key] = config[key].trim()
+  }
+
+  // ytdlpBin 是公开的规范配置键，ytDlpBin 是历史别名。两者同传且不一致时以 ytdlpBin 为准；
+  // 同步两个键的值，保证旧代码先读别名时也能拿到同一条路径。
+  if (config.ytdlpBin) {
+    config.ytDlpBin = config.ytdlpBin
+  } else if (config.ytDlpBin) {
+    config.ytdlpBin = config.ytDlpBin
   }
 
   requireNonEmptyString(config.noteRoot, 'noteRoot')

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { apply } from '../lib/index.js'
+import { apply, resolveLastForeground } from '../lib/index.js'
+import { resolveConfig } from '../lib/config.js'
 import { writeTranscriptNote, writeVideoNote } from '../lib/obsidian.js'
 import { renderTranscriptNote } from '../lib/transcript-note.js'
 
@@ -951,3 +952,276 @@ test('批量视频与历史重刷每批各重建一次索引，只更新受影�
   assert.equal(log().length, 2)
   assert.equal(api.getHistory().length, 2)
 })
+
+function w15Json(body) {
+  return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => JSON.stringify(body) }
+}
+
+function w15Text(body, contentType = 'text/xml') {
+  return { ok: true, status: 200, headers: { get: () => contentType }, text: async () => body }
+}
+
+function w15BiliMock(t) {
+  const originalFetch = globalThis.fetch
+  let viewCalls = 0
+  t.after(() => { globalThis.fetch = originalFetch })
+  globalThis.fetch = async (url) => {
+    const text = String(url)
+    if (text.includes('b23.tv/ShortAbc123')) {
+      return { ok: true, status: 200, url: 'https://www.bilibili.com/video/BV1Test00001', headers: { get: () => 'text/html' }, text: async () => '' }
+    }
+    if (text.includes('/x/frontend/finger/spi')) return w15Json({ code: 0, data: { b_3: 'test-buvid3' } })
+    if (text.includes('/x/web-interface/view')) {
+      viewCalls += 1
+      return w15Json({ code: 0, data: {
+        bvid: 'BV1Test00001', aid: 456, cid: 789, title: '-bilibili', desc: '', duration: 600,
+        pubdate: 1760000000, owner: { name: '测试 UP' }, tname: '科学科普', tid: 201,
+        stat: { view: 1000, danmaku: 10, reply: 5 },
+        pages: [{ cid: 789, page: 1, part: '', duration: 600 }], subtitle: [],
+      } })
+    }
+    if (text.includes('/x/tag/archive/tags')) return w15Json({ code: 0, data: [] })
+    if (text.includes('/x/player/')) return w15Json({ code: 0, data: { subtitle: { subtitles: [] }, view_points: [] } })
+    if (text.includes('comment.bilibili.com')) return w15Text('<i></i>')
+    if (text.includes('/x/v2/reply')) return w15Json({ code: 0, data: { replies: [], page: { count: 0 } } })
+    throw new Error('unexpected fetch: ' + text)
+  }
+  return { viewCalls: () => viewCalls }
+}
+
+test('W1.5：ytdlpBin 和旧别名归一化，ytdlpBin 优先', () => {
+  const base = { vaultPath: join(tmpdir(), 'seen-w15-config-vault'), stateDir: join(tmpdir(), 'seen-w15-config-state') }
+  const canonical = resolveConfig({ ...base, ytdlpBin: '/custom/yt-dlp' })
+  assert.equal(canonical.ytdlpBin, '/custom/yt-dlp')
+  assert.equal(canonical.ytDlpBin, '/custom/yt-dlp')
+  const legacy = resolveConfig({ ...base, ytDlpBin: '/legacy/yt-dlp' })
+  assert.equal(legacy.ytdlpBin, '/legacy/yt-dlp')
+  assert.equal(legacy.ytDlpBin, '/legacy/yt-dlp')
+  const conflict = resolveConfig({ ...base, ytdlpBin: '/winner/yt-dlp', ytDlpBin: '/loser/yt-dlp' })
+  assert.equal(conflict.ytdlpBin, '/winner/yt-dlp')
+  assert.equal(conflict.ytDlpBin, '/winner/yt-dlp')
+})
+
+test('W1.5：前台探针出错或权限被拒时保留上次前景并记录 permission', () => {
+  const previous = { at: 100, app: 'Google Chrome', title: '旧视频标题', url: 'https://www.bilibili.com/video/BV1keep00001', source: 'ax-snapshot', permission: 'ok', error: '' }
+  const normal = resolveLastForeground(previous, { app: 'Google Chrome', title: '新视频标题', url: 'https://www.bilibili.com/video/BV1keep00002', source: 'ax-snapshot', permission: 'ok' }, 200)
+  assert.deepEqual(normal, { at: 200, app: 'Google Chrome', title: '新视频标题', url: 'https://www.bilibili.com/video/BV1keep00002', source: 'ax-snapshot', permission: 'ok', error: '' })
+  const errored = resolveLastForeground(previous, { app: '', title: '', url: '', source: 'none', permission: 'unknown', error: '前台窗口读取超时' }, 300)
+  assert.equal(errored.app, 'Google Chrome')
+  assert.equal(errored.title, '旧视频标题')
+  assert.equal(errored.url, previous.url)
+  assert.equal(errored.source, 'ax-snapshot')
+  assert.equal(errored.permission, 'unknown')
+  assert.equal(errored.error, '前台窗口读取超时')
+  const denied = resolveLastForeground(previous, { app: 'Google Chrome', title: '', url: '', source: 'none', permission: 'denied', error: '辅助功能未授权' }, 400)
+  assert.equal(denied.title, '旧视频标题')
+  assert.equal(denied.permission, 'denied')
+  assert.equal(denied.error, '辅助功能未授权')
+})
+
+test('W1.5：postFetchDuplicate 三分支在 content.title 为空时不再 TDZ', async t => {
+  const scenarios = [
+    { name: '已有笔记', seen: { notePath: '已有.md' }, code: 'note-exists' },
+    { name: '手动覆盖', seen: { isCourse: false, ignored: true, at: Date.now() }, code: 'manual-override-required' },
+    { name: '已处理静默', seen: { isCourse: true, at: Date.now() }, code: undefined },
+  ]
+  for (const scenario of scenarios) {
+    const root = mkdtempSync(join(tmpdir(), 'seen-w15-tdz-'))
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    mkdirSync(join(root, 'state'), { recursive: true })
+    writeFileSync(join(root, 'state', 'state.json'), JSON.stringify({ seen: { 'bvid:BV1Test00001': scenario.seen } }))
+    w15BiliMock(t)
+    const api = apply(fakeCtx(new Map()), {
+      vaultPath: join(root, 'vault'), stateDir: join(root, 'state'), autoStart: false,
+      exposeController: true, provider: 'fake', model: 'fake-model', enableMnemon: false,
+      fetchContent: true, fetchTranscript: false, openInObsidian: false,
+    })
+    await api.ready
+    const result = await api.scan({ url: 'https://b23.tv/ShortAbc123', title: '-bilibili' })
+    assert.equal(result.ok, true, scenario.name + ': ' + result.message)
+    assert.equal(result.skipped, true, scenario.name)
+    assert.equal(result.code, scenario.code, scenario.name)
+    assert.equal(result.title, '', scenario.name)
+  }
+})
+
+test('W1.5：作者过滤用可失效临时抑制，改偏好后恢复；手动扫描不受影响', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'seen-w15-author-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const vaultPath = join(root, 'vault')
+  const stateDir = join(root, 'state')
+  const ctx = fakeCtx(new Map())
+  ctx.llm.stream = async function* ({ system }) {
+    const reply = system.includes('分类助手')
+      ? { isCourse: true, subject: '测试学科', title: '作者过滤测试' }
+      : { summary: '摘要', keyPoints: ['要点'] }
+    yield { type: 'text-delta', text: JSON.stringify(reply) }
+  }
+  const api = apply(ctx, { vaultPath, stateDir, autoStart: false, exposeController: true,
+    fetchContent: false, fetchTranscript: false, openInObsidian: false, enableMnemon: false })
+  await api.ready
+  await api.study.write('preferences', { mode: 'authors', authors: ['允许的作者'], muted: [] })
+  const first = await api.scan({ title: '作者过滤测试', url: 'https://youtu.be/AuthorVid01', automatic: true,
+    prefetchedContent: { owner: '别的作者', transcript: '本地字幕文本。' } })
+  assert.equal(first.ok, true)
+  assert.equal(first.skipped, true)
+  assert.equal(first.code, 'author-filtered')
+  const saved1 = JSON.parse(readFileSync(join(stateDir, 'state.json'), 'utf8'))
+  assert.equal(saved1.seen['youtube:AuthorVid01'], undefined)
+  const second = await api.scan({ title: '作者过滤测试', url: 'https://youtu.be/AuthorVid01', automatic: true,
+    prefetchedContent: { owner: '别的作者', transcript: '本地字幕文本。' } })
+  assert.equal(second.code, 'author-filtered')
+  await api.study.write('preferences', { mode: 'authors', authors: ['别的作者'], muted: [] })
+  const restored = await api.scan({ title: '作者过滤测试', url: 'https://youtu.be/AuthorVid01', automatic: true,
+    prefetchedContent: { owner: '别的作者', transcript: '本地字幕文本。' } })
+  assert.equal(restored.ok, true, restored.message)
+  assert.equal(restored.skipped, undefined)
+  assert.equal(api.getHistory().length, 1)
+
+  const manual = await api.scan({ title: '手动作者测试', url: 'https://youtu.be/AuthorVid02', automatic: false,
+    prefetchedContent: { owner: '不在名单的作者', transcript: '本地字幕文本。' } })
+  assert.equal(manual.ok, true, manual.message)
+  assert.equal(manual.code, undefined)
+  assert.equal(api.getHistory().length, 2)
+})
+
+test('W1.5：fallback 记 failed 不计 processed，候选已删后 confirmPending 不报 pending-failed', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'seen-w15-fallback-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const vaultPath = join(root, 'vault')
+  const stateDir = join(root, 'state')
+  const ctx = fakeCtx(new Map())
+  ctx.llm.stream = async function* ({ system }) {
+    if (system.includes('分类助手')) {
+      yield { type: 'text-delta', text: JSON.stringify({ isCourse: true, subject: '测试学科', title: '回退状态测试' }) }
+      return
+    }
+    throw new Error('模拟总结失败')
+  }
+  const api = apply(ctx, { vaultPath, stateDir, autoStart: false, exposeController: true,
+    fetchContent: false, fetchTranscript: false, openInObsidian: false, enableMnemon: false })
+  await api.ready
+  const result = await api.scan({ title: '回退状态测试', url: 'https://youtu.be/Fallback001', transcript: '本地字幕文本。' })
+  assert.equal(result.ok, false)
+  assert.equal(result.status, 'failed')
+  assert.ok(result.notePath)
+  const saved = JSON.parse(readFileSync(join(stateDir, 'state.json'), 'utf8'))
+  assert.equal(saved.stats.failed, 1)
+  assert.equal(saved.stats.processed, 0)
+  assert.equal(api.getHistory()[0].status, 'failed')
+  assert.match(result.message, /基础材料/)
+})
+
+test('W1.5：confirmPending 成功后候选已删，不再发 pending-failed', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'seen-w15-confirm-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const vaultPath = join(root, 'vault')
+  const stateDir = join(root, 'state')
+  mkdirSync(stateDir, { recursive: true })
+  const key = 'youtube:ConfirmVid01'
+  const candidate = {
+    key, activeKey: key, observedKey: key, title: '确认候选测试',
+    url: 'https://www.youtube.com/watch?v=ConfirmVid01', source: 'youtube',
+    bvid: null, videoId: 'ConfirmVid01', page: 1, author: '', duration: 0,
+    subject: '测试学科', keywords: [], confidence: 0.4, reason: 'uncertain', createdAt: Date.now(),
+  }
+  writeFileSync(join(stateDir, 'state.json'), JSON.stringify({ pendingCandidates: { [key]: candidate } }))
+  const ctx = fakeCtx(new Map())
+  ctx.llm.stream = async function* ({ system }) {
+    const reply = system.includes('分类助手')
+      ? { isCourse: true, subject: '测试学科', title: '确认候选测试' }
+      : { summary: '摘要', keyPoints: ['要点'] }
+    yield { type: 'text-delta', text: JSON.stringify(reply) }
+  }
+  const api = apply(ctx, { vaultPath, stateDir, autoStart: false, exposeController: true,
+    fetchContent: false, fetchTranscript: false, openInObsidian: false, enableMnemon: false })
+  await api.ready
+  assert.equal(api.listPendingCandidates().count, 1)
+  const resolved = new Promise(resolve => {
+    const off = api.onEvent(event => {
+      if (event.type === 'pending-resolved' && event.data?.key === key) { off(); resolve(event) }
+    })
+  })
+  const queued = api.confirmPending(key)
+  assert.equal(queued.ok, true)
+  assert.equal(queued.queued, true)
+  await resolved
+  assert.equal(api.listPendingCandidates().count, 0)
+  assert.equal(api.getHistory().length, 1)
+  assert.equal(api.getEvents().filter(event => event.type === 'pending-failed').length, 0)
+  const saved = JSON.parse(readFileSync(join(stateDir, 'state.json'), 'utf8'))
+  assert.deepEqual(saved.pendingCandidates, {})
+})
+
+test('W1.5：incomplete 状态仍 ok，tagVocabulary 只累计主题词', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'seen-w15-incomplete-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const vaultPath = join(root, 'vault')
+  const stateDir = join(root, 'state')
+  const ctx = fakeCtx(new Map())
+  ctx.llm.stream = async function* ({ system }) {
+    const reply = system.includes('分类助手')
+      ? { isCourse: true, subject: '主题学科示例', title: '主题词汇测试' }
+      : { summary: '摘要', keyPoints: ['要点'], tags: { themes: ['量子计算'] } }
+    yield { type: 'text-delta', text: JSON.stringify(reply) }
+  }
+  const api = apply(ctx, { vaultPath, stateDir, autoStart: false, exposeController: true,
+    fetchContent: false, fetchTranscript: false, openInObsidian: false, enableMnemon: false })
+  await api.ready
+  const result = await api.scan({ title: '主题词汇测试', url: 'https://youtu.be/ThemeVocab01' })
+  assert.equal(result.ok, true, result.message)
+  assert.equal(result.status, 'incomplete')
+  const saved = JSON.parse(readFileSync(join(stateDir, 'state.json'), 'utf8'))
+  assert.equal(saved.stats.processed, 1)
+  assert.deepEqual(saved.tagVocabulary, { '量子计算': 1 })
+  assert.equal(saved.tagVocabulary['主题学科示例'], undefined)
+})
+
+test('W1.5：setProtection 状态切换广播 status 事件', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'seen-w15-status-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const api = apply(fakeCtx(new Map()), { vaultPath: join(root, 'vault'), stateDir: join(root, 'state'), autoStart: false, exposeController: true })
+  await api.ready
+  const statuses = api.getEvents().filter(e => e.type === 'status')
+  assert.ok(statuses.length >= 2, JSON.stringify(statuses))
+  assert.ok(statuses.some(e => e.data.readOnlyReason === 'storage-checking'))
+  assert.equal(statuses[statuses.length - 1].data.readOnly, false)
+  assert.equal(statuses[statuses.length - 1].data.polling, false)
+  assert.equal(typeof statuses[statuses.length - 1].data.pollIntervalMs, 'number')
+})
+
+test('W1.5：番剧 bvid 解析返回时轮询已停止，不再入队', { timeout: 8000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'seen-w15-bangumi-race-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const vaultPath = join(root, 'vault')
+  const stateDir = join(root, 'state')
+  mkdirSync(stateDir, { recursive: true })
+  writeFileSync(join(stateDir, 'foreground.json'), JSON.stringify({ ok: true, app: 'Google Chrome', title: '番剧竞态测试', url: 'https://www.bilibili.com/bangumi/play/ep7654321', updatedAt: Date.now() }))
+  let startedResolve
+  const started = new Promise(resolve => { startedResolve = resolve })
+  let releaseResolve
+  const gate = new Promise(resolve => { releaseResolve = resolve })
+  const originalFetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = originalFetch })
+  globalThis.fetch = async (url) => {
+    const text = String(url)
+    if (text.includes('/pgc/view/web/season')) {
+      startedResolve()
+      await gate
+      return w15Json({ code: 0, result: { title: '测试番剧', type: 1, episodes: [{ ep_id: '7654321', bvid: 'BV1W15Race01', title: '第1话' }] } })
+    }
+    throw new Error('unexpected fetch: ' + text)
+  }
+  const api = apply(fakeCtx(new Map()), { vaultPath, stateDir, autoStart: false, exposeController: true,
+    provider: 'fake', model: 'fake-model', enableMnemon: false, fetchContent: false, fetchTranscript: false,
+    pollIntervalMs: 1000, stablePolls: 1 })
+  await api.ready
+  api.start()
+  await started
+  api.stop()
+  releaseResolve()
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal(api.getHistory().length, 0)
+  assert.equal(api.getEvents().filter(e => e.type === 'stable' || e.type === 'detected').length, 0)
+})
+

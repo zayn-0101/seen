@@ -10,6 +10,7 @@
 
 import { createStudy } from './study.js'
 import { versionStore, readRegistered, contentLoss, readCards } from './note-versions.js'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, appendFileSync, statSync, renameSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -57,6 +58,30 @@ import { acquireInstanceLock, releaseInstanceLock } from './instance-lock.js'
 export { LOCK_EMPTY_STALE_MS, inspectInstanceLock, createInstanceLock, removeStaleInstanceLock, acquireInstanceLock, releaseInstanceLock } from './instance-lock.js'
 
 export const name = 'seen-core'
+
+/**
+ * 计算要持久化到 state.lastForeground 的快照。
+ * 前台探针报错或辅助功能被拒时，不能把上一次成功观察到的前景抹成空白；
+ * 保留上一次的 app/title/url/source，同时记下 permission 和 error 供面板提示。
+ */
+export function resolveLastForeground(previous, fg, now = Date.now()) {
+  const prev = previous && typeof previous === 'object' ? previous : {}
+  const next = fg && typeof fg === 'object' ? fg : {}
+  const degraded = Boolean(next.error) || next.permission === 'denied'
+  const pick = (field) => String(degraded ? (next[field] || prev[field] || '') : (next[field] || ''))
+  const source = degraded
+    ? String(next.source && next.source !== 'none' ? next.source : (prev.source || 'none'))
+    : String(next.source || 'none')
+  return {
+    at: now,
+    app: pick('app'),
+    title: pick('title'),
+    url: pick('url'),
+    source,
+    permission: next.permission || 'unknown',
+    error: next.error || '',
+  }
+}
 
 const BANGUMI_BVID_TTL_MS = 10 * 60 * 1000
 const BANGUMI_BVID_FAIL_TTL_MS = 60 * 1000
@@ -158,13 +183,15 @@ export function apply(ctx, rawConfig = {}) {
   }
   const fixedReason = readOnlyReason
   let readOnlyLabel, readOnlyMessage
-  function setProtection(reason) {
+  function setProtection(reason, { silent = false } = {}) {
     readOnlyReason = reason
     readOnly = Boolean(reason)
     readOnlyLabel = storageReasons[reason] || reasonLabels[reason] || '另一个实例持有锁'
     readOnlyMessage = readOnly ? readOnlyLabel + '，当前为只读模式' : ''
+    if (!silent) emit('status', { polling: started, pollIntervalMs: config.pollIntervalMs, readOnly, readOnlyReason })
   }
-  setProtection(fixedReason || 'storage-checking')
+  // 首次调用发生在事件容器/started 初始化之前，不能在这里 emit；后续保护状态切换统一广播 status。
+  setProtection(fixedReason || 'storage-checking', { silent: true })
 
   function prepareLocalState() {
     // 通过保护检查后先留下有效状态，再做归一化。
@@ -308,6 +335,42 @@ export function apply(ctx, rawConfig = {}) {
     const line = match[1].match(/^review:\s*(.+)$/m)
     if (!line) return null
     try { return JSON.parse(line[1]) } catch { return null }
+  }
+
+  // 作者过滤只是临时抑制：不写 state.seen / markSeen，改了作者偏好或过期就自动恢复自动收录。
+  const AUTHOR_FILTER_SUPPRESSION_TTL_MS = 24 * 60 * 60 * 1000
+  const authorFilterSuppressions = new Map()
+  function currentAuthorPreferenceHash() {
+    const prefs = state.preferences && typeof state.preferences === 'object' ? state.preferences : {}
+    const authors = Array.isArray(prefs.authors)
+      ? [...new Set(prefs.authors.map((name) => String(name ?? '').trim()).filter(Boolean))].sort()
+      : []
+    return createHash('sha256').update(JSON.stringify([prefs.mode || '', authors])).digest('hex')
+  }
+  function isAuthorFilterSuppressed(videoKey, now = Date.now()) {
+    if (!videoKey) return false
+    const entry = authorFilterSuppressions.get(videoKey)
+    if (!entry) return false
+    if (entry.preferenceHash !== currentAuthorPreferenceHash() || entry.expiresAt <= now) {
+      authorFilterSuppressions.delete(videoKey)
+      return false
+    }
+    return true
+  }
+  function rememberAuthorFilterSuppression(videoKey) {
+    if (!videoKey) return
+    const now = Date.now()
+    const preferenceHash = currentAuthorPreferenceHash()
+    for (const mapKey of new Set([videoKey, ...authorFilterSuppressions.keys()])) {
+      const entry = authorFilterSuppressions.get(mapKey)
+      if (entry && (entry.preferenceHash !== preferenceHash || entry.expiresAt <= now)) authorFilterSuppressions.delete(mapKey)
+    }
+    authorFilterSuppressions.set(videoKey, {
+      videoKey,
+      preferenceHash,
+      reason: 'author-filtered',
+      expiresAt: now + AUTHOR_FILTER_SUPPRESSION_TTL_MS,
+    })
   }
 
   /** 取 Obsidian callout 的正文（不含 [!kind] 标题行）。 */
@@ -624,16 +687,16 @@ export function apply(ctx, rawConfig = {}) {
           removePendingCandidate(fetchedKey)
           removePendingCandidate(key)
           if (!save()) warnings.push('状态保存失败：短链别名可能未写入，下一轮可能重复抓取')
-          return { ok: true, skipped: true, code: 'note-exists', title: content?.title || title, notePath: record.notePath, message: '该视频已经有笔记，不重复生成' }
+          return { ok: true, skipped: true, code: 'note-exists', title: content?.title || rawTitle, notePath: record.notePath, message: '该视频已经有笔记，不重复生成' }
         }
         if (userConfirmed) return null
         if (!automatic && record && (record.isCourse === false || record.ignored === true || record.removed === true)) {
           if (rememberObservedAlias(record) && !save()) warnings.push('状态保存失败：短链别名可能未写入')
-          return { ok: true, skipped: true, code: 'manual-override-required', requiresConfirmation: true, title: record?.title || content?.title || title, message: '这个视频之前被判为非知识或已忽略；确认仍要整理请再操作一次' }
+          return { ok: true, skipped: true, code: 'manual-override-required', requiresConfirmation: true, title: record?.title || content?.title || rawTitle, message: '这个视频之前被判为非知识或已忽略；确认仍要整理请再操作一次' }
         }
         if (record || findPendingCandidate(fetchedKey)) {
           if (rememberObservedAlias(record) && !save()) warnings.push('状态保存失败：短链别名可能未写入')
-          return { ok: true, skipped: true, title: content?.title || title, message: label + '已处理过，保持静默' }
+          return { ok: true, skipped: true, title: content?.title || rawTitle, message: label + '已处理过，保持静默' }
         }
         return null
       }
@@ -670,6 +733,10 @@ export function apply(ctx, rawConfig = {}) {
       }
       if (!refresh && !input?.force && !input?.retryKey && !userConfirmed && shouldSkipFailure(state, key)) {
         return { ok: true, skipped: true, message: '该视频最近失败次数过多，已冷却；可稍后手动重试' }
+      }
+      if (automatic && !userConfirmed && !refresh && !input?.force &&
+          (isAuthorFilterSuppressed(key) || isAuthorFilterSuppressed(activeKey))) {
+        return { ok: true, skipped: true, code: 'author-filtered', message: '未在指定作者中' }
       }
       if (!rawTitle && !input?.url && !input?.bvid && !input?.videoId) {
         return { ok: false, message: '缺少视频标题或 URL' }
@@ -763,8 +830,15 @@ export function apply(ctx, rawConfig = {}) {
       const historyVideos = getHistory()
       if (identity && Object.values(state.removed || {}).some(r => videoIdentity(r) === identity) &&
           !historyVideos.some(r => videoIdentity(r) === identity)) return {ok:true, skipped:true, code:'removed', message:'此视频已移出，可在已移出页面恢复'}
-      if (automatic && state.preferences?.mode === 'authors' &&
-          !state.preferences.authors.includes(content?.owner || content?.author || '')) return {ok:true, skipped:true, message:'未在指定作者中'}
+      const contentAuthor = String(content?.owner || content?.author || '').trim()
+      if (automatic && !userConfirmed && state.preferences?.mode === 'authors' && contentAuthor) {
+        const preferredAuthors = Array.isArray(state.preferences.authors) ? state.preferences.authors : []
+        if (!preferredAuthors.includes(contentAuthor)) {
+          rememberAuthorFilterSuppression(activeKey)
+          rememberAuthorFilterSuppression(key)
+          return { ok: true, skipped: true, code: 'author-filtered', message: '未在指定作者中' }
+        }
+      }
       const targetPath = toPosix(input?.previousNotePath || '')
       const byPath = targetPath && historyVideos.find(video => toPosix(video.notePath || '') === targetPath)
       const pathIdentity = videoIdentity(byPath)
@@ -1155,6 +1229,7 @@ export function apply(ctx, rawConfig = {}) {
         layout: config.noteLayout,
       })
 
+      // 结果生命周期：只有 complete 进入正常学习池；incomplete 与 failed（材料已保存）都保留重试入口。
       const status = summary.fallback ? 'failed' : !transcript ? 'incomplete' : 'complete'
       if (original?.ok) {
         const loss = summary.fallback ? summaryFailure
@@ -1335,10 +1410,12 @@ export function apply(ctx, rawConfig = {}) {
       for (const alias of successAliases) markSeen(state, alias, successSeen)
       state.lastTitle = finalTitle
       state.lastRunAt = Date.now()
-      state.stats.processed += 1
-      // 词表只累计主题词，供下一篇提示词复用
-      rememberTags(state, allTags)
-      for (const alias of successAliases) clearFailure(state, alias)
+      // fallback 是 failed（只是材料已保存）：不冒充成功，不计 processed。
+      if (summary.fallback) state.stats.failed += 1
+      else state.stats.processed += 1
+      // 词表只累计主题词，供下一篇提示词复用；学科名不是主题。
+      rememberTags(state, Array.isArray(summary.tags?.themes) ? summary.tags.themes : [])
+      if (!summary.fallback) for (const alias of successAliases) clearFailure(state, alias)
       pruneSeen(state)
       delete state.pendingVideos[pendingKey]
       for (const alias of successAliases) removePendingCandidate(alias)
@@ -1608,6 +1685,15 @@ export function apply(ctx, rawConfig = {}) {
     running.then((result) => {
       for (const key of ids) pendingProcessing.delete(key)
       const resolvedPath = result?.notePath || (result?.code === 'note-exists' ? result?.notePath : '')
+      const current = findPendingCandidate(candidate.key)
+      if (!current) {
+        // processTitle 写盘成功后已自行移除了候选；这里绝不能再写 lastError 或发 pending-failed。
+        const seenAfter = ids.map((id) => state.seen?.[id]).find((entry) => entry && typeof entry === 'object')
+        const pathAfter = resolvedPath || seenAfter?.notePath || ''
+        if (pathAfter) emit('pending-resolved', { key: candidate.key, action: 'confirmed', notePath: pathAfter })
+        else emit('pending-resolved', { key: candidate.key, action: ['ignored', 'removed'].includes(seenAfter?.reason) || seenAfter?.ignored === true || seenAfter?.removed === true ? 'ignored' : 'confirmed' })
+        return
+      }
       if (resolvedPath) {
         const removed = removePendingCandidate(candidate.key)
         if (!save()) {
@@ -1619,15 +1705,17 @@ export function apply(ctx, rawConfig = {}) {
         return
       }
       const rawMessage = result?.message || (result?.skipped ? '整理未完成，稍后可重试' : '整理失败')
-      candidate.lastError = /[\u4e00-\u9fff]/.test(String(rawMessage)) ? String(rawMessage) : '整理失败，请稍后重试'
+      current.lastError = /[\u4e00-\u9fff]/.test(String(rawMessage)) ? String(rawMessage) : '整理失败，请稍后重试'
       save()
-      emit('pending-failed', { key: candidate.key, message: candidate.lastError })
+      emit('pending-failed', { key: candidate.key, message: current.lastError })
     }).catch((error) => {
       for (const key of ids) pendingProcessing.delete(key)
       logger.log('pending.confirm.failed key=' + JSON.stringify(candidate.key) + ' error=' + JSON.stringify(String(error?.message || error)))
-      candidate.lastError = '整理失败，请稍后重试'
+      const current = findPendingCandidate(candidate.key)
+      if (!current) return
+      current.lastError = '整理失败，请稍后重试'
       save()
-      emit('pending-failed', { key: candidate.key, message: candidate.lastError })
+      emit('pending-failed', { key: candidate.key, message: current.lastError })
     })
     return { ok: true, queued: true, key: candidate.key, message: '已加入整理队列' }
   }
@@ -1690,11 +1778,12 @@ export function apply(ctx, rawConfig = {}) {
     if (generation !== pollGeneration || state.preferences?.mode==='manual') return
     const previous = pending
     pending = null
-    if (!isBrowserName(fg?.app,config)) fg = {app:'',title:'',url:'',source:'none'}
-    state.lastForeground = { at: Date.now(), app: fg?.app || '', title: fg?.title || '', url: fg?.url || '', source: fg?.source || 'none', error: fg?.error || '' }
+    const foregroundDegraded = Boolean(fg?.error) || fg?.permission === 'denied'
+    if (!foregroundDegraded && !isBrowserName(fg?.app,config)) fg = {app:'',title:'',url:'',source:'none',permission:fg?.permission || 'unknown'}
+    state.lastForeground = resolveLastForeground(state.lastForeground, fg, Date.now())
     if (fg?.error) logger.logOnce('fg|' + fg.source + '|' + fg.error, 'foreground.degraded app=' + JSON.stringify(fg.app || '') + ' source=' + fg.source + ' msg=' + fg.error)
-    emit('foreground', { app: fg?.app || '', title: fg?.title || '', url: fg?.url || '', source: fg?.source || 'none', permission: fg?.permission || 'unknown', error: fg?.error || '', isBrowser: isBrowserName(fg?.app, config), at: Date.now() })
-    if (generation !== pollGeneration || !isBrowserName(fg?.app, config)) return
+    emit('foreground', { app: state.lastForeground.app, title: state.lastForeground.title, url: state.lastForeground.url, source: state.lastForeground.source, permission: state.lastForeground.permission, error: state.lastForeground.error, isBrowser: isBrowserName(state.lastForeground.app, config), at: state.lastForeground.at })
+    if (foregroundDegraded || generation !== pollGeneration || !isBrowserName(fg?.app, config)) return
 
     const rawTitle = fg?.title || ''
     const rawUrl = fg?.url || ''
@@ -1714,6 +1803,7 @@ export function apply(ctx, rawConfig = {}) {
     let bvid = source === 'bilibili' ? (extractBvid(rawUrl) || null) : null
     if (source === 'bilibili' && !bvid && bangumiEpId) {
       bvid = await resolveBangumiBvid(bangumiEpId)
+      if (generation !== pollGeneration || !started || state.preferences?.mode === 'manual') return
     }
     const videoId = source === 'douyin'
       ? (extractDouyinId(rawUrl) || null)
@@ -1733,7 +1823,7 @@ export function apply(ctx, rawConfig = {}) {
     // 多 P 视频的前台 URL 带 ?p=n，去重键也要带分 P 号，否则看完 P1 后 P2 会被当成已看过
     const page = source === 'bilibili' ? extractPage(rawUrl) : 1
     const key = seenKey({ bvid, videoId, source, title, page, url: rawUrl })
-    if (isSeen(state, key) || findPendingCandidate(key) || pendingFullKeys.has(key)) return
+    if (isSeen(state, key) || findPendingCandidate(key) || pendingFullKeys.has(key) || shouldSkipFailure(state, key) || isAuthorFilterSuppressed(key)) return
     logger.logOnce('obs|' + key, 'foreground.browser app=' + JSON.stringify(fg.app) + ' title=' + JSON.stringify(title) + ' source=' + source + ' id=' + (bvid || videoId || 'none'))
     const count = previous?.key === key ? previous.count + 1 : 1
     pending = { key, title, url: rawUrl, bvid, videoId, source, page, count, automatic: true }
