@@ -7,6 +7,8 @@ import {
   buildYoutubeChapters,
   buildYoutubeContent,
   fetchYoutubeContent,
+  fetchYoutubeMetadata,
+  fetchYoutubeTranscript,
   parseYoutubeJson,
   pickYoutubeSubtitle,
   youtubeWatchUrl,
@@ -312,4 +314,101 @@ test('fetchYoutubeContent does not write a 30-day cache when Whisper transcripti
   assert.equal(existsSync(join(cacheDir, id + '.json')), false)
   const wargs = readFileSync(whisperLog, 'utf8').split('\n')
   assert.equal(wargs[wargs.indexOf('-l') + 1], 'auto')
+})
+function installYoutubeCallLog(tool) {
+  const calls = tool.log.replace(/args\.log$/, 'calls.log')
+  const source = readFileSync(tool.script, 'utf8')
+  writeFileSync(tool.script, source.replace('#!/bin/sh\n', '#!/bin/sh\nprintf "%s\\n" "$*" >> "' + calls + '"\n'), 'utf8')
+  return calls
+}
+
+function readYoutubeCalls(file) {
+  try { return readFileSync(file, 'utf8').split('\n').filter(Boolean) } catch { return [] }
+}
+
+function writeYoutubeCallFakes(dir) {
+  const ffmpegFlag = join(dir, 'ffmpeg.called')
+  const whisperFlag = join(dir, 'whisper.called')
+  const ffmpeg = join(dir, 'fake-ffmpeg.sh')
+  const whisper = join(dir, 'fake-whisper.sh')
+  writeFileSync(ffmpeg, ['#!/bin/sh', 'touch "' + ffmpegFlag + '"', 'exit 1'].join('\n') + '\n')
+  writeFileSync(whisper, ['#!/bin/sh', 'touch "' + whisperFlag + '"', 'exit 1'].join('\n') + '\n')
+  chmodSync(ffmpeg, 0o755)
+  chmodSync(whisper, 0o755)
+  const whisperModel = join(dir, 'model.bin')
+  writeFileSync(whisperModel, 'model')
+  return { ffmpegBin: ffmpeg, whisperBin: whisper, whisperModel, ffmpegFlag, whisperFlag }
+}
+
+test('W2.4 automatic YouTube metadata gate skips non-knowledge videos with zero audio or Whisper calls', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'seen-youtube-skip-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const cacheDir = join(dir, 'cache')
+  mkdirSync(cacheDir, { recursive: true })
+  const id = 'SkipWave2001'
+  const meta = { id, title: 'Official MV', uploader: 'Channel', duration: 180, upload_date: '20260101', description: 'New single', tags: [], categories: ['Music'], language: 'en', subtitles: {}, automatic_captions: {} }
+  const tool = writeYoutubeFakeTool(dir, id, meta)
+  const callLog = installYoutubeCallLog(tool)
+  const fakes = writeYoutubeCallFakes(dir)
+  const result = await fetchYoutubeContent({
+    url: youtubeWatchUrl(id), automatic: true,
+    config: { youtubeCacheDir: cacheDir, ytdlpBin: tool.script, ffmpegBin: fakes.ffmpegBin, whisperBin: fakes.whisperBin, whisperModel: fakes.whisperModel },
+  })
+  assert.equal(result.knowledgeGate, 'skip')
+  assert.equal(result.transcript, '')
+  const calls = readYoutubeCalls(callLog)
+  assert.equal(calls.length, 1)
+  assert.match(calls[0], /(^| )-J( |$)/)
+  assert.ok(!calls.some((line) => line.includes('--write-subs') || line.includes('--write-auto-subs')))
+  assert.equal(existsSync(fakes.ffmpegFlag), false)
+  assert.equal(existsSync(fakes.whisperFlag), false)
+})
+
+test('W2.4 automatic YouTube review without subtitles returns pending without audio or Whisper calls', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'seen-youtube-review-none-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const cacheDir = join(dir, 'cache')
+  mkdirSync(cacheDir, { recursive: true })
+  const id = 'ReviewNone01'
+  const meta = { id, title: 'Music theory tutorial', uploader: 'Channel', duration: 180, upload_date: '20260101', description: 'Learn chords', tags: [], categories: ['Music'], language: 'en', subtitles: {}, automatic_captions: {} }
+  const tool = writeYoutubeFakeTool(dir, id, meta)
+  const callLog = installYoutubeCallLog(tool)
+  const fakes = writeYoutubeCallFakes(dir)
+  const config = { youtubeCacheDir: cacheDir, ytdlpBin: tool.script, ffmpegBin: fakes.ffmpegBin, whisperBin: fakes.whisperBin, whisperModel: fakes.whisperModel }
+  const metadata = await fetchYoutubeMetadata({ url: youtubeWatchUrl(id), config })
+  assert.equal(metadata.metadataGate.decision, 'review')
+  const result = await fetchYoutubeTranscript(metadata, { config, mode: 'review' })
+  assert.equal(result.pending, true)
+  assert.equal(result.pendingReason, 'review-no-transcript')
+  assert.equal(result.transcriptSample, '')
+  assert.equal(result.content.transcript, '')
+  assert.equal(result.transcriptionFailed, false)
+  const calls = readYoutubeCalls(callLog)
+  assert.equal(calls.length, 1)
+  assert.ok(!calls.some((line) => line.includes('--write-subs') || line.includes('--write-auto-subs')))
+  assert.equal(existsSync(fakes.ffmpegFlag), false)
+  assert.equal(existsSync(fakes.whisperFlag), false)
+})
+
+test('W2.4 YouTube review branch caps the classification sample at 1500 chars and never calls Whisper when subtitles exist', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'seen-youtube-review-sub-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const cacheDir = join(dir, 'cache')
+  mkdirSync(cacheDir, { recursive: true })
+  const id = 'ReviewSub01'
+  const words = Array.from({ length: 400 }, (_, i) => 'word' + i).join(' ')
+  const vtt = ['WEBVTT', '', '00:00:00.000 --> 00:00:05.000', words].join('\n')
+  const meta = { id, title: 'Music theory tutorial', uploader: 'Channel', duration: 180, upload_date: '20260101', description: 'Learn chords', tags: [], categories: ['Music'], language: 'en', subtitles: { en: [{ ext: 'vtt' }] }, automatic_captions: {} }
+  const tool = writeYoutubeFakeTool(dir, id, meta, vtt)
+  const callLog = installYoutubeCallLog(tool)
+  const fakes = writeYoutubeCallFakes(dir)
+  const config = { youtubeCacheDir: cacheDir, ytdlpBin: tool.script, ffmpegBin: fakes.ffmpegBin, whisperBin: fakes.whisperBin, whisperModel: fakes.whisperModel }
+  const metadata = await fetchYoutubeMetadata({ url: youtubeWatchUrl(id), config })
+  const result = await fetchYoutubeTranscript(metadata, { config, mode: 'review' })
+  assert.equal(result.pending, false)
+  assert.equal(result.transcriptSample.length, 1500)
+  assert.ok(result.content.transcript.length > 1500)
+  assert.equal(result.content.transcriptSource, 'youtube-subtitle')
+  assert.equal(existsSync(fakes.whisperFlag), false)
+  assert.ok(readYoutubeCalls(callLog).some((line) => line.includes('--write-subs')))
 })

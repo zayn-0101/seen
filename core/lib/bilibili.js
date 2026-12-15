@@ -15,6 +15,7 @@
 
 import { normalizePublishedAt } from './dates.js'
 import { metadataNoteGate, METADATA_GATE } from './note-gate.js'
+import { abortSignalWithTimeout, isCancelledError, throwIfCancelled, toCancelledError } from './whisper.js'
 
 export const BILI_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
@@ -30,6 +31,21 @@ const SEARCH_MIN_SIMILARITY = 0.5
 const BUVID_FAILURE_TTL_MS = 5 * 60 * 1000
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function sleepWithSignal(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(toCancelledError(signal.reason)); return }
+    const timer = setTimeout(() => { cleanup(); resolve() }, ms)
+    const onAbort = () => { clearTimeout(timer); cleanup(); reject(toCancelledError(signal.reason)) }
+    const cleanup = () => signal?.removeEventListener?.('abort', onAbort)
+    signal?.addEventListener?.('abort', onAbort, { once: true })
+  })
+}
+
+function rethrowIfCancelled(error, signal) {
+  if (isCancelledError(error)) throw error
+  if (signal?.aborted) throw toCancelledError(signal.reason)
+}
 
 /* ------------------------------------------------------------------ */
 /* 文本 / URL 工具                                                      */
@@ -179,16 +195,18 @@ function normalizeBangumiEpisode(payload, epId) {
 }
 
 /** 用 ep 号查 PGC season，拿到 bvid/aid/cid 后复用普通视频的抓取链路。失败返回 null。 */
-export async function resolveBangumiEpisode(epId) {
+export async function resolveBangumiEpisode(epId, { signal } = {}) {
   const id = String(epId ?? '').trim()
   if (!id) return null
   try {
     const data = await biliFetch(
-      BILI_API + '/pgc/view/web/season?ep_id=' + encodeURIComponent(id)
+      BILI_API + '/pgc/view/web/season?ep_id=' + encodeURIComponent(id),
+      { signal }
     )
     if (data?.code !== 0) return null
     return normalizeBangumiEpisode(data, id)
-  } catch {
+  } catch (error) {
+    rethrowIfCancelled(error, signal)
     return null
   }
 }
@@ -247,9 +265,9 @@ function extractAvId(input) {
   return null
 }
 
-async function expandShortUrl(url) {
-  const ac = new AbortController()
-  const timer = setTimeout(() => ac.abort(new Error('timeout')), DEFAULT_TIMEOUT_MS)
+async function expandShortUrl(url, signal) {
+  throwIfCancelled(signal)
+  const requestSignal = abortSignalWithTimeout(signal, DEFAULT_TIMEOUT_MS)
   try {
     const res = await fetch(url, {
       method: 'GET',
@@ -259,28 +277,29 @@ async function expandShortUrl(url) {
         Referer: BILI_REFERER,
         Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
       },
-      signal: ac.signal,
+      signal: requestSignal,
     })
     const finalUrl = typeof res?.url === 'string' && res.url ? res.url : url
     // 最终 URL 已含 BV 或番剧 ep 时无需读取 HTML 正文
     if (extractBvid(finalUrl) || extractBangumiEpId(finalUrl)) return { url: finalUrl, text: '' }
     let text = ''
-    try { text = await readResponseText(res) } catch { text = '' }
+    try { text = await readResponseText(res) } catch (error) { rethrowIfCancelled(error, signal); text = '' }
     return { url: finalUrl, text }
-  } catch {
+  } catch (error) {
+    rethrowIfCancelled(error, signal)
     return {}
-  } finally {
-    clearTimeout(timer)
   }
 }
 
-async function avToBvid(aid) {
+async function avToBvid(aid, signal) {
   try {
     const data = await biliFetch(
-      BILI_API + '/x/web-interface/view?aid=' + encodeURIComponent(String(aid))
+      BILI_API + '/x/web-interface/view?aid=' + encodeURIComponent(String(aid)),
+      { signal }
     )
     if (data?.code === 0 && data?.data?.bvid) return String(data.data.bvid)
-  } catch {
+  } catch (error) {
+    rethrowIfCancelled(error, signal)
     /* 降级 */
   }
   return null
@@ -290,8 +309,9 @@ async function avToBvid(aid) {
  * 解析视频输入：裸 BV / 完整 URL / b23.tv 短链 / 纯标题。
  * 永不抛错；无法识别时返回 { title } 或 {}。
  */
-export async function resolveVideoInput(ref) {
+export async function resolveVideoInput(ref, { signal } = {}) {
   try {
+    throwIfCancelled(signal)
     let raw = ''
     if (typeof ref === 'string') raw = ref.trim()
     else if (ref && typeof ref === 'object') {
@@ -301,7 +321,7 @@ export async function resolveVideoInput(ref) {
 
     let url = pickUrl(raw)
     if (url && isShortUrl(url)) {
-      const expanded = await expandShortUrl(url)
+      const expanded = await expandShortUrl(url, signal)
       if (expanded.url && (extractBvid(expanded.url) || extractBangumiEpId(expanded.url))) url = expanded.url
       else if (expanded.text && (extractBvid(expanded.text) || extractBangumiEpId(expanded.text))) url = expanded.text
     }
@@ -309,7 +329,7 @@ export async function resolveVideoInput(ref) {
     const source = url || raw
     const bangumiEpId = extractBangumiEpId(source) || extractBangumiEpId(raw)
     if (bangumiEpId) {
-      const bangumi = await resolveBangumiEpisode(bangumiEpId)
+      const bangumi = await resolveBangumiEpisode(bangumiEpId, { signal })
       if (bangumi?.bvid) {
         return { bvid: bangumi.bvid, aid: bangumi.aid, cid: bangumi.cid, p: 1, url: bangumi.url, title: bangumi.title || '', bangumi }
       }
@@ -327,7 +347,7 @@ export async function resolveVideoInput(ref) {
     if (!bvid) {
       const avId = extractAvId(source)
       if (avId) {
-        const converted = await avToBvid(avId)
+        const converted = await avToBvid(avId, signal)
         if (converted) bvid = converted
       }
     }
@@ -336,7 +356,8 @@ export async function resolveVideoInput(ref) {
     if (url) return { p, url }
     const title = cleanBiliTitle(raw)
     return title ? { title } : {}
-  } catch {
+  } catch (error) {
+    rethrowIfCancelled(error, signal)
     return {}
   }
 }
@@ -427,17 +448,17 @@ let cachedBuvid3ExpiresAt = 0
 let cachedBuvidPromise = null
 
 /** 获取并缓存 buvid3（用于 Cookie 风控）。成功长期缓存；失败只缓存 5 分钟，并发请求共享同一次探测。 */
-export async function getBuvid3() {
+export async function getBuvid3(signal) {
+  throwIfCancelled(signal)
   const fetchRef = globalThis.fetch
   // 若外部替换了全局 fetch（测试常见），缓存失效，避免测试间串值
   if (cachedBuvid3 !== null && cachedBuvidFetch === fetchRef) {
     if (!cachedBuvidFailure || Date.now() < cachedBuvid3ExpiresAt) return cachedBuvid3
   }
-  if (cachedBuvidPromise && cachedBuvidPromise.fetchRef === fetchRef) return cachedBuvidPromise.promise
+  // 带 signal 的调用不加入共享 Promise：任一调用方取消只中止自己的请求。
+  if (!signal && cachedBuvidPromise && cachedBuvidPromise.fetchRef === fetchRef) return cachedBuvidPromise.promise
   const entry = { fetchRef, promise: null }
   entry.promise = (async () => {
-    const ac = new AbortController()
-    const timer = setTimeout(() => ac.abort(new Error('timeout')), DEFAULT_TIMEOUT_MS)
     let value = ''
     try {
       const res = await fetch(BILI_API + '/x/frontend/finger/spi', {
@@ -446,7 +467,7 @@ export async function getBuvid3() {
           Referer: BILI_REFERER,
           Accept: 'application/json, text/plain, */*',
         },
-        signal: ac.signal,
+        signal: abortSignalWithTimeout(signal, DEFAULT_TIMEOUT_MS),
       })
       const text = await readResponseText(res)
       if (!looksLikeHtml(text)) {
@@ -457,10 +478,9 @@ export async function getBuvid3() {
           value = ''
         }
       }
-    } catch {
+    } catch (error) {
+      rethrowIfCancelled(error, signal)
       value = ''
-    } finally {
-      clearTimeout(timer)
     }
     cachedBuvid3 = value
     cachedBuvidFetch = fetchRef
@@ -468,11 +488,11 @@ export async function getBuvid3() {
     cachedBuvid3ExpiresAt = value ? Infinity : Date.now() + BUVID_FAILURE_TTL_MS
     return value
   })()
-  cachedBuvidPromise = entry
+  if (!signal) cachedBuvidPromise = entry
   try {
     return await entry.promise
   } finally {
-    if (cachedBuvidPromise === entry) cachedBuvidPromise = null
+    if (!signal && cachedBuvidPromise === entry) cachedBuvidPromise = null
   }
 }
 
@@ -517,12 +537,14 @@ export async function biliFetch(url, options = {}) {
     retries = DEFAULT_RETRIES,
     maxBytes = 0,
     headers: extraHeaders = {},
+    signal = null,
   } = options
-  const buvid3 = await getBuvid3()
+  throwIfCancelled(signal)
+  const buvid3 = await getBuvid3(signal)
   let lastError = null
   for (let attempt = 0; attempt <= retries; attempt++) {
-    const ac = new AbortController()
-    const timer = setTimeout(() => ac.abort(new Error('timeout')), timeoutMs)
+    throwIfCancelled(signal)
+    const requestSignal = abortSignalWithTimeout(signal, timeoutMs)
     try {
       const res = await fetch(url, {
         method: 'GET',
@@ -536,7 +558,7 @@ export async function biliFetch(url, options = {}) {
           ...(buvid3 ? { Cookie: 'buvid3=' + buvid3 } : {}),
           ...extraHeaders,
         },
-        signal: ac.signal,
+        signal: requestSignal,
       })
       const status = Number(res?.status ?? 0)
       const ok = typeof res?.ok === 'boolean' ? res.ok : status >= 200 && status < 300
@@ -558,10 +580,9 @@ export async function biliFetch(url, options = {}) {
         throw new Error('B站接口返回了无法解析的 JSON')
       }
     } catch (error) {
+      rethrowIfCancelled(error, signal)
       lastError = error
-      if (attempt < retries) await sleep(400 * (attempt + 1))
-    } finally {
-      clearTimeout(timer)
+      if (attempt < retries) await sleepWithSignal(400 * (attempt + 1), signal)
     }
   }
   throw lastError instanceof Error ? lastError : new Error(String(lastError ?? 'B站请求失败'))
@@ -582,14 +603,15 @@ function parseTags(value) {
  * 按标题搜索 B 站视频；相似度 < 0.5 返回 null。
  * 返回 { bvid, aid, title, desc, tags, category, categoryId }。
  */
-export async function searchVideo(title) {
+export async function searchVideo(title, { signal } = {}) {
+  throwIfCancelled(signal)
   const keyword = String(title ?? '').trim()
   if (!keyword) return null
   const url =
     BILI_API +
     '/x/web-interface/search/type?search_type=video&keyword=' +
     encodeURIComponent(keyword)
-  const data = await biliFetch(url)
+  const data = await biliFetch(url, { signal })
   if (data?.code !== 0) throw new Error('B站搜索接口返回 code ' + data?.code)
 
   const results = Array.isArray(data?.data?.result)
@@ -625,11 +647,13 @@ export async function searchVideo(title) {
  * 获取视频信息；p 为 1-based 分 P 序号，cid 按分 P 选择。
  * 返回 { bvid, aid, cid, page, part, title, desc, duration, publishedAt, owner, stat, pages, subtitle }。
  */
-export async function fetchView(bvid, p = 1) {
+export async function fetchView(bvid, p = 1, { signal } = {}) {
+  throwIfCancelled(signal)
   const id = extractBvid(String(bvid ?? '')) || String(bvid ?? '').trim()
   if (!id) throw new Error('fetchView: 缺少 bvid')
   const data = await biliFetch(
-    BILI_API + '/x/web-interface/view?bvid=' + encodeURIComponent(id)
+    BILI_API + '/x/web-interface/view?bvid=' + encodeURIComponent(id),
+    { signal }
   )
   if (data?.code !== 0) throw new Error('B站视频信息接口返回 code ' + data?.code)
 
@@ -672,17 +696,20 @@ export async function fetchView(bvid, p = 1) {
  * 获取视频标签（搜索接口不可用时的补充）。
  * 失败静默返回空数组。
  */
-export async function fetchTags(bvid) {
+export async function fetchTags(bvid, { signal } = {}) {
+  throwIfCancelled(signal)
   const id = extractBvid(String(bvid ?? '')) || String(bvid ?? '').trim()
   if (!id) return []
   try {
     const data = await biliFetch(
-      BILI_API + '/x/tag/archive/tags?bvid=' + encodeURIComponent(id)
+      BILI_API + '/x/tag/archive/tags?bvid=' + encodeURIComponent(id),
+      { signal }
     )
     if (data?.code !== 0) return []
     const list = Array.isArray(data?.data) ? data.data : []
     return [...new Set(list.map((tag) => stripHtml(tag?.tag_name ?? tag?.name ?? '')).filter(Boolean))].slice(0, 20)
-  } catch {
+  } catch (error) {
+    rethrowIfCancelled(error, signal)
     return []
   }
 }
@@ -698,7 +725,8 @@ export async function fetchTags(bvid) {
  * 注意：优先使用 /x/player/wbi/v2。部分登录态下 /x/player/v2 会把
  * “最近观看视频”的 AI 字幕 URL 返回给当前视频，不能直接采信。
  */
-export async function fetchPlayerInfo(bvid, cid, { cookieHeader = '' } = {}) {
+export async function fetchPlayerInfo(bvid, cid, { cookieHeader = '', signal } = {}) {
+  throwIfCancelled(signal)
   const id = extractBvid(String(bvid ?? '')) || String(bvid ?? '').trim()
   if (!id || !cid) return { needLoginSubtitle: false, subtitles: [], viewPoints: [] }
   const headers = cookieHeader ? { Cookie: cookieHeader } : {}
@@ -709,7 +737,7 @@ export async function fetchPlayerInfo(bvid, cid, { cookieHeader = '' } = {}) {
   ]
   for (const url of urls) {
     try {
-      const data = await biliFetch(url, { headers })
+      const data = await biliFetch(url, { headers, signal })
       if (data?.code !== 0) continue
       const d = data?.data ?? {}
       const subtitles = Array.isArray(d?.subtitle?.subtitles) ? d.subtitle.subtitles : []
@@ -726,13 +754,17 @@ export async function fetchPlayerInfo(bvid, cid, { cookieHeader = '' } = {}) {
         subtitles,
         viewPoints,
       }
-    } catch { /* 换下一个接口 */ }
+    } catch (error) {
+      rethrowIfCancelled(error, signal)
+      /* 换下一个接口 */
+    }
   }
   return { needLoginSubtitle: false, subtitles: [], viewPoints: [] }
 }
 
 /** 抓取弹幕 XML：去重、最多 150 条、响应上限 5MB。 */
-export async function fetchDanmaku(cid) {
+export async function fetchDanmaku(cid, { signal } = {}) {
+  throwIfCancelled(signal)
   const id = String(cid ?? '').trim()
   if (!id) return []
   let xml
@@ -740,8 +772,10 @@ export async function fetchDanmaku(cid) {
     xml = await biliFetch('https://comment.bilibili.com/' + encodeURIComponent(id) + '.xml', {
       json: false,
       maxBytes: DANMAKU_MAX_BYTES,
+      signal,
     })
   } catch (error) {
+    rethrowIfCancelled(error, signal)
     // 超大 / 非 XML 的弹幕响应直接降级为空
     if (/超过|上限|too large|5MB/i.test(String(error?.message ?? error))) return []
     throw error
@@ -769,7 +803,8 @@ export async function fetchDanmaku(cid) {
  * - 匿名接口每页实际约 3 条；带 Cookie 登录态可每页 20 条。
  * - limit 默认 20，最大 100；带 Cookie 时自动翻页。
  */
-export async function fetchComments(aid, { limit = 20, cookieHeader = '' } = {}) {
+export async function fetchComments(aid, { limit = 20, cookieHeader = '', signal } = {}) {
+  throwIfCancelled(signal)
   const id = String(aid ?? '').trim()
   if (!id) return []
   const max = Math.max(1, Math.min(100, Number(limit) || 20))
@@ -779,7 +814,7 @@ export async function fetchComments(aid, { limit = 20, cookieHeader = '' } = {})
   while (results.length < max && page <= 6) {
     const data = await biliFetch(
       BILI_API + '/x/v2/reply?type=1&oid=' + encodeURIComponent(id) + '&sort=2&ps=20&pn=' + page,
-      { headers: cookieHeader ? { Cookie: cookieHeader } : {} }
+      { headers: cookieHeader ? { Cookie: cookieHeader } : {}, signal }
     )
     if (data?.code !== 0) break
     const replies = Array.isArray(data?.data?.replies) ? data.data.replies : []
@@ -795,7 +830,7 @@ export async function fetchComments(aid, { limit = 20, cookieHeader = '' } = {})
     const total = Number(data?.data?.page?.count ?? data?.data?.page?.acount ?? 0)
     if (total > 0 && page * 20 >= total) break
     page += 1
-    await sleep(250)
+    await sleepWithSignal(250, signal)
   }
   return results.slice(0, max)
 }
@@ -853,6 +888,7 @@ export function parsePlayerSubtitles(body) {
 /** 播放器字幕保留原始区间与带时间文本。 */
 export async function fetchSubtitle(view, options = {}) {
   try {
+    throwIfCancelled(options.signal)
     const list = Array.isArray(options.entries)
       ? options.entries
       : Array.isArray(view?.subtitle)
@@ -866,10 +902,12 @@ export async function fetchSubtitle(view, options = {}) {
     if (!url) return ''
     const data = await biliFetch(url, {
       headers: options.cookieHeader ? { Cookie: options.cookieHeader } : {},
+      signal: options.signal,
     })
     const body = Array.isArray(data?.body) ? data.body : []
     return parsePlayerSubtitles(body)
-  } catch {
+  } catch (error) {
+    rethrowIfCancelled(error, options.signal)
     return ''
   }
 }
@@ -919,7 +957,8 @@ function emptyContent(overrides = {}) {
  */
 export async function fetchContent(input = {}) {
   const options = input && typeof input === 'object' ? input : { ref: input }
-  const { ref, title, fetchContent: withContent = true, cookieHeader = '', commentLimit = 20, automatic = false, force = false, confirmed = false } = options
+  const { ref, title, fetchContent: withContent = true, cookieHeader = '', commentLimit = 20, automatic = false, force = false, confirmed = false, signal = null } = options
+  throwIfCancelled(signal)
   const refText = typeof ref === 'string' ? ref.trim() : ''
   const titleText = typeof title === 'string' ? title.trim() : ''
 
@@ -933,8 +972,9 @@ export async function fetchContent(input = {}) {
   try {
     let resolved = {}
     try {
-      resolved = await resolveVideoInput(refText || titleText)
-    } catch {
+      resolved = await resolveVideoInput(refText || titleText, { signal })
+    } catch (error) {
+      rethrowIfCancelled(error, signal)
       resolved = {}
     }
 
@@ -951,8 +991,9 @@ export async function fetchContent(input = {}) {
     let search = null
     if (!bvid && withContent && searchTitle) {
       try {
-        search = await searchVideo(searchTitle)
-      } catch {
+        search = await searchVideo(searchTitle, { signal })
+      } catch (error) {
+        rethrowIfCancelled(error, signal)
         search = null
       }
       if (search?.bvid) bvid = search.bvid
@@ -1003,8 +1044,9 @@ export async function fetchContent(input = {}) {
 
     let view = null
     try {
-      view = await fetchView(bvid, p)
-    } catch {
+      view = await fetchView(bvid, p, { signal })
+    } catch (error) {
+      rethrowIfCancelled(error, signal)
       view = null
     }
 
@@ -1017,7 +1059,7 @@ export async function fetchContent(input = {}) {
       ? view.stat
       : (bangumi?.stat && typeof bangumi.stat === 'object' ? bangumi.stat : {})
 
-    const fetchedTags = search?.tags?.length ? search.tags : await fetchTags(bvid).catch(() => [])
+    const fetchedTags = search?.tags?.length ? search.tags : await fetchTags(bvid, { signal }).catch((error) => { rethrowIfCancelled(error, signal); return [] })
     const tags = fetchedTags.length ? fetchedTags : []
     const category = view?.category || bangumi?.category || search?.category || ''
     const categoryId = view?.categoryId ?? bangumi?.categoryId ?? search?.categoryId ?? null
@@ -1059,8 +1101,11 @@ export async function fetchContent(input = {}) {
 
     let playerInfo = { needLoginSubtitle: false, subtitles: [], viewPoints: [] }
     try {
-      playerInfo = await fetchPlayerInfo(bvid, cid, { cookieHeader })
-    } catch { /* 降级 */ }
+      playerInfo = await fetchPlayerInfo(bvid, cid, { cookieHeader, signal })
+    } catch (error) {
+      rethrowIfCancelled(error, signal)
+      /* 降级 */
+    }
     const officialSubtitles = Array.isArray(view?.subtitle)
       ? view.subtitle
       : (Array.isArray(view?.subtitle?.list) ? view.subtitle.list : [])
@@ -1079,9 +1124,9 @@ export async function fetchContent(input = {}) {
     const [subtitle, danmaku, comments] = await Promise.all([
       // 优先 wbi/v2 的 AI 字幕；pickSubtitleEntry 会校验 AI 字幕 URL 的 aid+cid，
       // 避免 player/v2 在部分登录态下返回“最近观看视频”的字幕。
-      fetchSubtitle(view, { entries: subtitleEntries, aid, cid, cookieHeader }).catch(() => ''),
-      cid ? fetchDanmaku(cid).catch(() => []) : Promise.resolve([]),
-      aid ? fetchComments(aid, { limit: commentLimit, cookieHeader }).catch(() => []) : Promise.resolve([]),
+      fetchSubtitle(view, { entries: subtitleEntries, aid, cid, cookieHeader, signal }).catch((error) => { rethrowIfCancelled(error, signal); return '' }),
+      cid ? fetchDanmaku(cid, { signal }).catch((error) => { rethrowIfCancelled(error, signal); return [] }) : Promise.resolve([]),
+      aid ? fetchComments(aid, { limit: commentLimit, cookieHeader, signal }).catch((error) => { rethrowIfCancelled(error, signal); return [] }) : Promise.resolve([]),
     ])
     const transcript = subtitle?.text || ''
     const transcriptSource = transcript ? (pickedSubtitleSource || 'up-subtitle') : ''
@@ -1126,7 +1171,8 @@ export async function fetchContent(input = {}) {
         totalComments: Number(stat?.reply) || 0,
       },
     })
-  } catch {
+  } catch (error) {
+    rethrowIfCancelled(error, signal)
     return emptyContent({
       url: '',
       title: fallbackTitle,

@@ -9,16 +9,18 @@
  *
  * 不使用 Douyin 私有的签名接口，也不保存 Cookie。
  */
-import { execFile, spawnSync } from 'node:child_process'
-import { promisify } from 'node:util'
+import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { extractDouyinId, sourceLabel } from './source.js'
 import { normalizePublishedAt } from './dates.js'
-import { ensureFfmpeg, ensureWhisperModel, estimateTranscribeMinutes, findFfmpeg, findWhisperCli, findWhisperModel, transcribeAudio, guessWhisperLanguage } from './whisper.js'
+import {
+  ensureFfmpeg, ensureWhisperModel, estimateTranscribeMinutes, findFfmpeg, findWhisperCli, findWhisperModel,
+  transcribeAudio, guessWhisperLanguage, execFileWithSignal, isCancelledError, throwIfCancelled,
+} from './whisper.js'
+import { metadataNoteGate, METADATA_GATE, PENDING_REASONS } from './note-gate.js'
 
-const execFileP = promisify(execFile)
 const CACHE_DIR = join(homedir(), '.seen', 'cache', 'douyin')
 const DOUYIN_CACHE_VERSION = 3
 const DOUYIN_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
@@ -248,28 +250,33 @@ function writeCache(id, content, config = {}) {
   } catch { /* 缓存失败不影响主流程 */ }
 }
 
-async function readPage(url, config, onProgress) {
+async function readPage(url, config, onProgress, signal) {
+  throwIfCancelled(signal)
   const chrome = findChrome(config)
   if (!chrome) throw new Error('未找到 Google Chrome，无法解析抖音页面')
   const profile = mkdtempSync(join(tmpdir(), 'seen-douyin-chrome-'))
   let last = null
   try {
     for (let attempt = 1; attempt <= 2; attempt += 1) {
+      throwIfCancelled(signal)
       if (onProgress) onProgress({ stage: 'page', message: '第 ' + attempt + '/2 次解析抖音页面' })
       try {
         const args = buildDouyinChromeArgs({ profile, url, attempt })
-        const result = await execFileP(chrome, args, {
+        const result = await execFileWithSignal(chrome, args, {
           timeout: CHROME_TIMEOUT_MS,
           maxBuffer: MAX_DOM_BYTES,
           encoding: 'utf8',
+          signal,
         })
         const outcome = classifyDouyinPage(result.stdout)
         if (outcome.ok) return outcome.detail
         last = outcome
       } catch (error) {
+        if (isCancelledError(error)) throw error
         last = { reason: 'error', message: '解析抖音页面失败：' + (error?.message || error) }
       }
       if (attempt === 1) await new Promise((resolve) => setTimeout(resolve, 800))
+      throwIfCancelled(signal)
     }
     throw new Error((last?.message || '抖音页面没有返回可解析的视频数据') + '（已尝试 2 次）')
   } finally {
@@ -277,32 +284,35 @@ async function readPage(url, config, onProgress) {
   }
 }
 
-async function downloadAudio(playUrl, config, onProgress) {
-  const ready = await ensureFfmpeg(config, { onProgress })
+async function downloadAudio(playUrl, config, onProgress, signal) {
+  throwIfCancelled(signal)
+  const ready = await ensureFfmpeg(config, { onProgress, signal })
   if (!ready.ok || !ready.path) throw new Error('未找到 ffmpeg，自动下载也失败：' + (ready.error || '未知原因'))
   const ffmpeg = ready.path
   const dir = mkdtempSync(join(tmpdir(), 'seen-douyin-audio-'))
   const wav = join(dir, 'audio.wav')
   try {
-    await execFileP(ffmpeg, [
+    await execFileWithSignal(ffmpeg, [
       '-y', '-hide_banner', '-loglevel', 'error',
       '-referer', 'https://www.douyin.com/',
       '-i', playUrl,
       '-vn', '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', wav,
-    ], { timeout: FFMPEG_TIMEOUT_MS, maxBuffer: 2 * 1024 * 1024 })
+    ], { timeout: FFMPEG_TIMEOUT_MS, maxBuffer: 2 * 1024 * 1024, signal })
     if (!existsSync(wav) || statSync(wav).size < 1000) throw new Error('抖音音频提取结果为空')
     return { dir, wav }
   } catch (error) {
     try { rmSync(dir, { recursive: true, force: true }) } catch { /* 忽略 */ }
+    if (isCancelledError(error)) throw error
     throw error
   }
 }
 
 /**
- * 抓取抖音精选视频内容和转写。
- * @param {object} input { url, title, config, force, onProgress }
+ * 第一步：轻量元数据抓取。只读抖音精选页面（或已有缓存），不下载音频、不调用 Whisper。
+ * 返回对象直接交给 fetchDouyinTranscript(metadata, ...)。
  */
-export async function fetchDouyinContent({ url, title = '', config = {}, force = false, onProgress } = {}) {
+export async function fetchDouyinMetadata({ url, config = {}, force = false, onProgress, signal } = {}) {
+  throwIfCancelled(signal)
   const id = extractDouyinId(url)
   if (!id) throw new Error('无法从抖音链接中识别视频 ID')
   let staleCache = null
@@ -321,7 +331,11 @@ export async function fetchDouyinContent({ url, title = '', config = {}, force =
           duration: Number(cached.duration) || 0,
         })
       }
-      return cached
+      return {
+        id, url, detail: null, content: cached,
+        metadataGate: metadataNoteGate({ source: 'douyin', title: cached.title, desc: cached.desc, tags: cached.tags }),
+        fromCache: true, complete: true, staleCache: null,
+      }
     }
     if (hit) {
       staleCache = hit.content
@@ -332,11 +346,16 @@ export async function fetchDouyinContent({ url, title = '', config = {}, force =
   if (onProgress) onProgress({ stage: 'page', message: '解析抖音精选页面', videoId: id })
   let detail
   try {
-    detail = await readPage(url, config, onProgress)
+    detail = await readPage(url, config, onProgress, signal)
   } catch (error) {
+    if (isCancelledError(error)) throw error
     if (staleCache) {
       if (onProgress) onProgress({ stage: 'cache', message: '抖音页面读取失败，沿用旧缓存', videoId: id })
-      return staleCache
+      return {
+        id, url, detail: null, content: staleCache,
+        metadataGate: metadataNoteGate({ source: 'douyin', title: staleCache.title, desc: staleCache.desc, tags: staleCache.tags }),
+        fromCache: true, complete: true, staleCache: null,
+      }
     }
     throw error
   }
@@ -354,6 +373,7 @@ export async function fetchDouyinContent({ url, title = '', config = {}, force =
       duration: meta.duration,
     })
   }
+  const metadataGate = metadataNoteGate({ source: 'douyin', title: meta.title, desc: meta.desc, tags: meta.tags })
   if (staleCache && String(staleCache.transcript || '').trim()) {
     const content = buildDouyinContent(detail, {
       url,
@@ -364,15 +384,52 @@ export async function fetchDouyinContent({ url, title = '', config = {}, force =
     })
     writeCache(id, content, config)
     if (onProgress) onProgress({ stage: 'transcribed', message: '已更新抖音缓存元数据', videoId: id, length: content.transcript.length })
-    return content
+    return { id, url, detail, content, metadataGate, fromCache: false, complete: true, staleCache }
   }
+  return { id, url, detail, content: meta, metadataGate, fromCache: false, complete: false, staleCache }
+}
+
+/**
+ * 第二步：按统一三分支取转写。
+ * mode='review' 不自动 Whisper（抖音没有平台字幕 → 返回 pending / review-no-transcript），
+ * mode='allow' 先校验 Whisper CLI 与模型可用，再下载音频并转写；mode='skip' 直接返回元数据。
+ */
+export async function fetchDouyinTranscript(metadata, { config = {}, mode = 'allow', signal, onProgress, maxTranscriptChars = 1500, writeCache: persist = true } = {}) {
+  throwIfCancelled(signal)
+  if (!metadata || typeof metadata !== 'object') throw new Error('fetchDouyinTranscript 需要 fetchDouyinMetadata 的返回值')
+  const metadataGate = metadata.metadataGate || { decision: METADATA_GATE.ALLOW }
+  const sampleLimit = Math.max(0, Math.min(1500, Number(maxTranscriptChars) || 1500))
+  const wrap = (content, extra = {}) => ({
+    content,
+    metadataGate,
+    transcriptSample: String(content?.transcript || '').slice(0, sampleLimit),
+    pending: extra.pending === true,
+    pendingReason: extra.pendingReason || '',
+    transcriptionFailed: extra.transcriptionFailed === true,
+  })
+  if (metadata.complete) return wrap(metadata.content)
+  if (mode === 'skip') return wrap(metadata.content)
+  if (mode === 'review') {
+    return wrap(metadata.content, { pending: true, pendingReason: PENDING_REASONS.NO_TRANSCRIPT })
+  }
+
+  const id = String(metadata.id || '')
+  const detail = metadata.detail
+  if (!detail) throw new Error('fetchDouyinTranscript 缺少元数据，请先调用 fetchDouyinMetadata')
+  const meta = metadata.content
   const playUrl = mediaUrl(detail)
   if (!playUrl) throw new Error('抖音页面没有返回可播放地址')
+
+  // 抖音在下载音视频前先校验 Whisper 模型与 CLI 可用性，任何一项缺失都不开始下载。
+  throwIfCancelled(signal)
+  const whisperCli = findWhisperCli(config)
+  if (!whisperCli) throw new Error('未找到 whisper-cli：请运行 brew install whisper.cpp（官方没有免安装的预编译包）')
+  const modelReady = await ensureWhisperModel(config)
+  if (!modelReady.ok) throw new Error(modelReady.error || '未找到可用的 Whisper 模型')
+
   if (onProgress) onProgress({ stage: 'audio', message: '下载并提取音频', videoId: id, duration: meta.duration })
-  const audio = await downloadAudio(playUrl, config, onProgress)
+  const audio = await downloadAudio(playUrl, config, onProgress, signal)
   try {
-    const modelReady = await ensureWhisperModel(config)
-    if (!modelReady.ok) throw new Error(modelReady.error || '未找到可用的 Whisper 模型')
     const estimateMinutes = estimateTranscribeMinutes(meta.duration)
     if (onProgress) {
       onProgress({
@@ -394,6 +451,7 @@ export async function fetchDouyinContent({ url, title = '', config = {}, force =
       config,
       language: guessWhisperLanguage({ title: meta.title, desc: meta.desc }),
       totalSeconds: meta.duration,
+      signal,
       onProgress: (progress) => onProgress && onProgress({
         stage: 'transcribe-progress',
         message: '本地 Whisper 转写中 ' + progress.percent + '%',
@@ -404,11 +462,22 @@ export async function fetchDouyinContent({ url, title = '', config = {}, force =
       }),
     })
     const transcript = transcription.text
-    const content = buildDouyinContent(detail, { url, id, transcript, timedTranscript: transcription.timed })
-    writeCache(id, content, config)
+    const content = buildDouyinContent(detail, { url: metadata.url, id, transcript, timedTranscript: transcription.timed })
+    if (persist) writeCache(id, content, config)
     if (onProgress) onProgress({ stage: 'transcribed', message: '转写完成', videoId: id, length: transcript.length })
-    return content
+    return wrap(content)
   } finally {
     try { rmSync(audio.dir, { recursive: true, force: true }) } catch { /* 忽略 */ }
   }
+}
+
+/**
+ * 兼容旧调用：元数据先行 → 转写阶段。
+ * 新代码（W2.6）应直接分两步调用 fetchDouyinMetadata / fetchDouyinTranscript。
+ */
+export async function fetchDouyinContent({ url, title = '', config = {}, force = false, onProgress, signal } = {}) {
+  const metadata = await fetchDouyinMetadata({ url, config, force, onProgress, signal })
+  if (metadata.complete) return metadata.content
+  const result = await fetchDouyinTranscript(metadata, { config, mode: 'allow', signal, onProgress })
+  return result.content
 }

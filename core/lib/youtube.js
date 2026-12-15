@@ -9,8 +9,6 @@
  *
  * 结果缓存到 ~/.seen/cache/youtube，避免重复下载与转写。
  */
-import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -18,11 +16,13 @@ import { ensureYtDlp, findYtDlp } from './ytdlp.js'
 import { buildTimedTranscript } from './transcript.js'
 import { parseSubtitleSegments } from './subtitle-parse.js'
 import { normalizePublishedAt } from './dates.js'
-import { ensureFfmpeg, ensureWhisperModel, estimateTranscribeMinutes, findFfmpeg, transcribeAudio, guessWhisperLanguage } from './whisper.js'
+import {
+  ensureFfmpeg, ensureWhisperModel, estimateTranscribeMinutes, findFfmpeg, transcribeAudio, guessWhisperLanguage,
+  execFileWithSignal, isCancelledError, throwIfCancelled, toCancelledError,
+} from './whisper.js'
 import { extractYoutubeId, sourceLabel } from './source.js'
-import { metadataNoteGate, METADATA_GATE } from './note-gate.js'
+import { metadataNoteGate, METADATA_GATE, PENDING_REASONS } from './note-gate.js'
 
-const execFileP = promisify(execFile)
 const CACHE_DIR = join(homedir(), '.seen', 'cache', 'youtube')
 const YOUTUBE_CACHE_VERSION = 3
 const META_TIMEOUT_MS = 120000
@@ -171,13 +171,15 @@ export function pickYoutubeSubtitle(meta) {
   return null
 }
 
-async function runYtDlp(args, { config = {}, timeout = META_TIMEOUT_MS } = {}) {
+async function runYtDlp(args, { config = {}, timeout = META_TIMEOUT_MS, signal } = {}) {
+  throwIfCancelled(signal)
   const bin = findYtDlp(config)
   if (!bin) throw new Error('未找到 yt-dlp，也无法自动安装（可运行 brew install yt-dlp 手动安装）')
   try {
-    const result = await execFileP(bin, args, { timeout, maxBuffer: MAX_OUTPUT, encoding: 'utf8' })
+    const result = await execFileWithSignal(bin, args, { timeout, maxBuffer: MAX_OUTPUT, encoding: 'utf8', signal })
     return String(result.stdout || '')
   } catch (error) {
+    if (isCancelledError(error) || signal?.aborted) throw isCancelledError(error) ? error : toCancelledError(signal?.reason)
     const detail = String((error && (error.stderr || error.message)) || error || '')
       .split(/\r?\n/)
       .map((line) => line.trim())
@@ -192,7 +194,7 @@ async function runYtDlp(args, { config = {}, timeout = META_TIMEOUT_MS } = {}) {
  * 轻量探测 yt-dlp 能否解析一条公开 YouTube 视频，供诊断使用。
  * Node 的 fetch 在开启 HTTPS 中间人代理的机器上会因证书链失败，所以这里走 yt-dlp 本身。
  */
-export async function probeYoutube(config = {}) {
+export async function probeYoutube(config = {}, { signal } = {}) {
   try {
     const stdout = await runYtDlp([
       '--no-warnings',
@@ -200,16 +202,18 @@ export async function probeYoutube(config = {}) {
       '--skip-download',
       '--print', 'id',
       'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
-    ], { config, timeout: 20000 })
+    ], { config, timeout: 20000, signal })
     const id = String(stdout || '').trim().split(/\r?\n/).pop()
     if (!id) return { ok: false, detail: 'yt-dlp 没有返回视频信息' }
     return { ok: true, detail: 'yt-dlp 可解析 YouTube（' + id.slice(0, 16) + '）' }
   } catch (error) {
+    if (isCancelledError(error)) throw error
     return { ok: false, detail: String(error?.message || error).slice(0, 160) }
   }
 }
 
-async function fetchMetadata({ url, config, onProgress }) {
+async function fetchMetadata({ url, config, onProgress, signal }) {
+  throwIfCancelled(signal)
   if (onProgress) onProgress({ stage: 'meta', message: '读取 YouTube 视频信息' })
   const stdout = await runYtDlp([
     '-J',
@@ -217,13 +221,14 @@ async function fetchMetadata({ url, config, onProgress }) {
     '--no-playlist',
     '--skip-download',
     url,
-  ], { config })
+  ], { config, signal })
   const meta = parseYoutubeJson(stdout)
   if (!meta) throw new Error('yt-dlp 返回的 YouTube 数据无法解析')
   return meta
 }
 
-async function downloadSubtitle({ url, track, config }) {
+async function downloadSubtitle({ url, track, config, signal }) {
+  throwIfCancelled(signal)
   const dir = mkdtempSync(join(tmpdir(), 'seen-youtube-sub-'))
   try {
     // 只指定一个精确语言键：一次请求几十条轨道会触发 YouTube 429。
@@ -237,7 +242,7 @@ async function downloadSubtitle({ url, track, config }) {
       '--sub-langs', track.lang,
       '-o', join(dir, '%(id)s.%(ext)s'),
       url,
-    ], { config, timeout: SUB_TIMEOUT_MS })
+    ], { config, timeout: SUB_TIMEOUT_MS, signal })
     const files = readdirSync(dir)
       .filter((name) => /\.(?:srt|vtt)$/i.test(name))
       .sort((a, b) => Number(b.toLowerCase().endsWith('.srt')) - Number(a.toLowerCase().endsWith('.srt')))
@@ -254,15 +259,17 @@ async function downloadSubtitle({ url, track, config }) {
       source: track.auto ? 'auto-subtitle' : 'youtube-subtitle',
       lang: track.lang,
     }
-  } catch {
+  } catch (error) {
+    if (isCancelledError(error)) throw error
     return null
   } finally {
     try { rmSync(dir, { recursive: true, force: true }) } catch { /* 忽略 */ }
   }
 }
 
-async function downloadAudioOnce({ url, config, onProgress, clients }) {
-  const ready = await ensureFfmpeg(config, { onProgress })
+async function downloadAudioOnce({ url, config, onProgress, clients, signal }) {
+  throwIfCancelled(signal)
+  const ready = await ensureFfmpeg(config, { onProgress, signal })
   if (!ready.ok || !ready.path) throw new Error('未找到 ffmpeg，自动下载也失败：' + (ready.error || '未知原因'))
   const ffmpeg = ready.path
   const dir = mkdtempSync(join(tmpdir(), 'seen-youtube-audio-'))
@@ -274,15 +281,15 @@ async function downloadAudioOnce({ url, config, onProgress, clients }) {
       ...clients,
       '-o', join(dir, 'audio.%(ext)s'),
       url,
-    ], { config, timeout: MEDIA_TIMEOUT_MS })
+    ], { config, timeout: MEDIA_TIMEOUT_MS, signal })
     const files = readdirSync(dir).filter((name) => /^audio\./i.test(name))
     if (files.length === 0) throw new Error('yt-dlp 没有下载到 YouTube 音频')
     const wav = join(dir, 'audio.wav')
-    await execFileP(ffmpeg, [
+    await execFileWithSignal(ffmpeg, [
       '-y', '-hide_banner', '-loglevel', 'error',
       '-i', join(dir, files[0]),
       '-vn', '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', wav,
-    ], { timeout: FFMPEG_TIMEOUT_MS, maxBuffer: 2 * 1024 * 1024 })
+    ], { timeout: FFMPEG_TIMEOUT_MS, maxBuffer: 2 * 1024 * 1024, signal })
     if (!existsSync(wav) || statSync(wav).size < 1000) throw new Error('YouTube 音频提取结果为空')
     return { dir, wav }
   } catch (error) {
@@ -292,12 +299,13 @@ async function downloadAudioOnce({ url, config, onProgress, clients }) {
 }
 
 /** YouTube 的媒体直链偶发 403，重试一次（实测第二次通常能过）。 */
-async function downloadAudio({ url, config, onProgress }) {
+async function downloadAudio({ url, config, onProgress, signal }) {
   let lastError = null
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      return await downloadAudioOnce({ url, config, onProgress, clients: attempt ? [] : MEDIA_CLIENT_ARGS })
+      return await downloadAudioOnce({ url, config, onProgress, clients: attempt ? [] : MEDIA_CLIENT_ARGS, signal })
     } catch (error) {
+      if (isCancelledError(error)) throw error
       lastError = error
     }
   }
@@ -349,18 +357,22 @@ export function buildYoutubeContent({ meta = {}, id, url, transcript = '', timed
 }
 
 /**
- * 抓取 YouTube 视频内容。
- * @param {{ url?: string, title?: string, config?: object, force?: boolean, onProgress?: Function }} input
+ * 第一步：轻量元数据抓取。只跑 yt-dlp -J（或读已有缓存），不下载字幕/音频，也不调用 Whisper。
+ * 返回的 metadataGate 是 note-gate.metadataNoteGate 的完整结果，供 W2.6 做统一三分支。
+ * 返回值直接交给 fetchYoutubeTranscript(metadata, ...)。
  */
-export async function fetchYoutubeContent({ url = '', title = '', config = {}, force = false, automatic = false, confirmed = false, onProgress } = {}) {
+export async function fetchYoutubeMetadata({ url = '', config = {}, force = false, automatic = false, confirmed = false, onProgress, signal } = {}) {
+  throwIfCancelled(signal)
   const id = extractYoutubeId(url)
   if (!id) throw new Error('无法从链接中识别 YouTube 视频 ID')
+  const watchUrl = youtubeWatchUrl(id)
   let staleCache = null
+
   if (!force) {
     const hit = readCache(id, config)
     if (hit) {
       const content = hit.content
-      // 旧缓存没有 timedTranscript 字段时重建一次，否则无章节视频切不出逻辑段
+      // 旧缓存没有 timedTranscript 字段时重建一次，否则无章节视频切不出逻辑段。
       const complete = hit.version >= YOUTUBE_CACHE_VERSION && typeof content.timedTranscript === 'string'
       if (complete) {
         const cachedGate = metadataNoteGate({
@@ -370,15 +382,12 @@ export async function fetchYoutubeContent({ url = '', title = '', config = {}, f
           desc: content.desc,
           tags: content.tags,
         })
-        if (automatic && !force && !confirmed && cachedGate.decision === METADATA_GATE.SKIP) {
-          if (onProgress) onProgress({ stage: 'cache', message: '命中 YouTube 缓存（元数据判定跳过）', videoId: id })
-          return { ...content, knowledgeGate: cachedGate.decision }
-        }
         const emptyTranscript = !String(content.transcript || '').trim()
         const refreshEmpty = emptyTranscript && (confirmed || config.fetchTranscript !== false)
         if (!refreshEmpty) {
-          if (onProgress) onProgress({ stage: 'cache', message: '命中 YouTube 缓存', videoId: id })
-          return content
+          const skipMessage = automatic && !force && !confirmed && cachedGate.decision === METADATA_GATE.SKIP
+          if (onProgress) onProgress({ stage: 'cache', message: skipMessage ? '命中 YouTube 缓存（元数据判定跳过）' : '命中 YouTube 缓存', videoId: id })
+          return { id, url: watchUrl, meta: null, content: { ...content, knowledgeGate: cachedGate.decision }, metadataGate: cachedGate, fromCache: true, complete: true, staleCache: null }
         }
         // 旧缓存为空字幕（可能由转写瞬时失败写入）时重拉一次；不直接相信空转写。
         staleCache = content
@@ -388,18 +397,24 @@ export async function fetchYoutubeContent({ url = '', title = '', config = {}, f
     }
   }
 
-  const ready = await ensureYtDlp(config, { onProgress })
+  const ready = await ensureYtDlp(config, { onProgress, signal })
   if (!ready.ok) throw new Error('未找到 yt-dlp，自动安装也失败：' + (ready.error || '未知原因'))
+  throwIfCancelled(signal)
 
-  const watchUrl = youtubeWatchUrl(id)
   let meta = null
   try {
-    meta = await fetchMetadata({ url: watchUrl, config, onProgress })
+    meta = await fetchMetadata({ url: watchUrl, config, onProgress, signal })
   } catch (error) {
+    if (isCancelledError(error)) throw error
     if (staleCache) {
       if (onProgress) onProgress({ stage: 'cache', message: 'YouTube 信息刷新失败，沿用旧缓存', videoId: id })
       // 旧缓存没有 categories，不能当成 allow；交给上层按 review 再判断。
-      return { ...staleCache, knowledgeGate: METADATA_GATE.REVIEW }
+      return {
+        id, url: watchUrl, meta: null,
+        content: { ...staleCache, knowledgeGate: METADATA_GATE.REVIEW },
+        metadataGate: { decision: METADATA_GATE.REVIEW, reason: 'cache-refresh-failed', marker: null },
+        fromCache: true, complete: true, staleCache: null,
+      }
     }
     throw error
   }
@@ -413,10 +428,45 @@ export async function fetchYoutubeContent({ url = '', title = '', config = {}, f
     tags: meta.tags,
   })
   meta.knowledgeGate = metadataGate.decision
-  if (automatic && !force && !confirmed && metadataGate.decision === METADATA_GATE.SKIP) {
-    return buildYoutubeContent({ meta, id, url: watchUrl })
+  return {
+    id,
+    url: watchUrl,
+    meta,
+    content: buildYoutubeContent({ meta, id, url: watchUrl }),
+    metadataGate,
+    fromCache: false,
+    complete: false,
+    staleCache,
   }
-  const reviewMode = automatic && !confirmed && metadataGate.decision === METADATA_GATE.REVIEW
+}
+
+/**
+ * 第二步：按统一三分支取字幕/转写。
+ * mode='review' 只抓已有字幕（不自动 Whisper；分类样本最多 1500 字；无字幕返回 pending）；
+ * mode='allow' 在无字幕且允许时下载音频并本地 Whisper；mode='skip' 直接返回元数据。
+ * 返回值：{ content, metadataGate, transcriptSample, pending, pendingReason, transcriptionFailed }。
+ */
+export async function fetchYoutubeTranscript(metadata, { config = {}, mode = 'allow', signal, onProgress, maxTranscriptChars = 1500, writeCache: persist = true } = {}) {
+  throwIfCancelled(signal)
+  if (!metadata || typeof metadata !== 'object') throw new Error('fetchYoutubeTranscript 需要 fetchYoutubeMetadata 的返回值')
+  const metadataGate = metadata.metadataGate || { decision: METADATA_GATE.ALLOW }
+  const sampleLimit = Math.max(0, Math.min(1500, Number(maxTranscriptChars) || 1500))
+  const wrap = (content, extra = {}) => ({
+    content,
+    metadataGate,
+    transcriptSample: String(content?.transcript || '').slice(0, sampleLimit),
+    pending: extra.pending === true,
+    pendingReason: extra.pendingReason || '',
+    transcriptionFailed: extra.transcriptionFailed === true,
+  })
+  if (metadata.complete) return wrap(metadata.content)
+  if (mode === 'skip') return wrap(metadata.content)
+
+  const id = String(metadata.id || '')
+  const watchUrl = metadata.url || youtubeWatchUrl(id)
+  const meta = metadata.meta
+  if (!meta) throw new Error('fetchYoutubeTranscript 缺少元数据，请先调用 fetchYoutubeMetadata')
+  const staleCache = metadata.staleCache || null
 
   let transcript = ''
   let timedTranscript = ''
@@ -431,7 +481,7 @@ export async function fetchYoutubeContent({ url = '', title = '', config = {}, f
         lang: track.lang,
       })
     }
-    const subtitle = await downloadSubtitle({ url: watchUrl, track, config })
+    const subtitle = await downloadSubtitle({ url: watchUrl, track, config, signal })
     if (subtitle?.text) {
       transcript = subtitle.text
       transcriptSource = subtitle.source
@@ -449,13 +499,20 @@ export async function fetchYoutubeContent({ url = '', title = '', config = {}, f
     if (onProgress) onProgress({ stage: 'cache', message: '字幕刷新失败，沿用旧转写', videoId: id })
   }
 
+  if (mode === 'review') {
+    const content = buildYoutubeContent({ meta, id, url: watchUrl, transcript, timedTranscript, transcriptSource })
+    const pending = !String(transcript || '').trim()
+    return wrap(content, { pending, pendingReason: pending ? PENDING_REASONS.NO_TRANSCRIPT : '' })
+  }
+
   let transcriptionFailed = false
-  if (!transcript && config.fetchTranscript !== false && !reviewMode) {
+  if (!transcript && config.fetchTranscript !== false) {
     try {
+      throwIfCancelled(signal)
       const modelReady = await ensureWhisperModel(config)
       if (!modelReady.ok) throw new Error(modelReady.error || '未找到可用的 Whisper 模型')
       if (onProgress) onProgress({ stage: 'audio', message: '没有可用字幕，下载音频后本地转写', videoId: id })
-      const audio = await downloadAudio({ url: watchUrl, config, onProgress })
+      const audio = await downloadAudio({ url: watchUrl, config, onProgress, signal })
       try {
         const estimateMinutes = estimateTranscribeMinutes(meta.duration)
         if (onProgress) {
@@ -478,6 +535,7 @@ export async function fetchYoutubeContent({ url = '', title = '', config = {}, f
           config,
           language: guessWhisperLanguage(meta),
           totalSeconds: meta.duration,
+          signal,
           onProgress: (progress) => onProgress && onProgress({
             stage: 'transcribe-progress',
             message: '本地 Whisper 转写中 ' + progress.percent + '%',
@@ -495,6 +553,7 @@ export async function fetchYoutubeContent({ url = '', title = '', config = {}, f
         try { rmSync(audio.dir, { recursive: true, force: true }) } catch { /* 忽略 */ }
       }
     } catch (error) {
+      if (isCancelledError(error)) throw error
       transcriptionFailed = true
       // 转写失败不影响元数据笔记，交给上层标记「内容依据有限」。
       if (onProgress) {
@@ -509,6 +568,21 @@ export async function fetchYoutubeContent({ url = '', title = '', config = {}, f
 
   const content = buildYoutubeContent({ meta, id, url: watchUrl, transcript, timedTranscript, transcriptSource })
   // review/no-Whisper 不写完整缓存；音频或 Whisper 瞬时失败也不写入 30 天空字幕缓存。
-  if (!reviewMode && !transcriptionFailed) writeCache(id, content, config)
-  return content
+  if (persist && !transcriptionFailed) writeCache(id, content, config)
+  return wrap(content, { transcriptionFailed })
+}
+
+/**
+ * 兼容旧调用：元数据先行 → 按原自动 gate 规则决定是否取字幕/转写。
+ * 新代码（W2.6）应直接分两步调用 fetchYoutubeMetadata / fetchYoutubeTranscript。
+ */
+export async function fetchYoutubeContent({ url = '', title = '', config = {}, force = false, automatic = false, confirmed = false, onProgress, signal } = {}) {
+  const metadata = await fetchYoutubeMetadata({ url, config, force, automatic, confirmed, onProgress, signal })
+  if (metadata.complete) return metadata.content
+  if (automatic && !force && !confirmed && metadata.metadataGate.decision === METADATA_GATE.SKIP) return metadata.content
+  const reviewMode = automatic && !confirmed && metadata.metadataGate.decision === METADATA_GATE.REVIEW
+  const result = await fetchYoutubeTranscript(metadata, {
+    config, mode: reviewMode ? 'review' : 'allow', signal, onProgress,
+  })
+  return result.content
 }

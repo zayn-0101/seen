@@ -8,17 +8,17 @@
  *
  * 每一步失败都会记录在 detail/attempts 中，便于诊断；不再静默返回空文本。
  */
-import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join, basename } from 'node:path'
 import { BILI_UA, BILI_REFERER, parsePlayerSubtitles, pickSubtitleEntry, subtitleSourceFromEntry } from './bilibili.js'
 import { ensureYtDlp } from './ytdlp.js'
-import { ensureFfmpeg, ensureWhisperModel, estimateTranscribeMinutes, transcribeAudio, guessWhisperLanguage } from './whisper.js'
+import {
+  ensureFfmpeg, ensureWhisperModel, estimateTranscribeMinutes, transcribeAudio, guessWhisperLanguage,
+  abortSignalWithTimeout, execFileWithSignal, isCancelledError, throwIfCancelled, toCancelledError,
+} from './whisper.js'
 import { parseSubtitleSegments, parseSubtitleText } from './subtitle-parse.js'
 
-const execFileP = promisify(execFile)
 const SUBTITLE_TIMEOUT_MS = 30000
 const MEDIA_TIMEOUT_MS = 600000
 const CACHE_VERSION = 2
@@ -155,7 +155,8 @@ function subtitleSource(entry) {
   return lan.startsWith('ai-') || doc.includes('ai') || doc.includes('自动') ? 'ai-subtitle' : 'up-subtitle'
 }
 
-async function fetchSubtitleText(entry, cookieHeader = '') {
+async function fetchSubtitleText(entry, cookieHeader = '', signal) {
+  throwIfCancelled(signal)
   let url = String(entry?.subtitle_url || '').trim()
   if (!url) return ''
   if (url.startsWith('//')) url = 'https:' + url
@@ -165,16 +166,24 @@ async function fetchSubtitleText(entry, cookieHeader = '') {
     Accept: 'application/json, text/plain, */*',
     ...(cookieHeader ? { Cookie: cookieHeader } : {}),
   }
-  const res = await fetch(url, { headers, signal: AbortSignal.timeout(SUBTITLE_TIMEOUT_MS) })
+  let res
+  try {
+    res = await fetch(url, { headers, signal: abortSignalWithTimeout(signal, SUBTITLE_TIMEOUT_MS) })
+  } catch (error) {
+    if (signal?.aborted) throw toCancelledError(signal.reason)
+    throw error
+  }
   if (!res.ok) return ''
   const data = await res.json()
   const body = Array.isArray(data?.body) ? data.body : []
   return parsePlayerSubtitles(body)
 }
 
-async function downloadViaYtDlp({ url, config = {} } = {}) {
+async function downloadViaYtDlp({ url, config = {}, signal } = {}) {
+  throwIfCancelled(signal)
   if (!url) return { error: '缺少视频地址' }
-  const ready = await ensureYtDlp(config)
+  const ready = await ensureYtDlp(config, { signal })
+  throwIfCancelled(signal)
   if (!ready.ok || !ready.path) return { error: ready.error || 'yt-dlp 不可用' }
   const ytdlp = ready.path
   const langs = Array.isArray(config.transcriptLangs) && config.transcriptLangs.length
@@ -197,7 +206,7 @@ async function downloadViaYtDlp({ url, config = {} } = {}) {
       ]
       if (cookieBrowser) args.push('--cookies-from-browser', cookieBrowser)
       args.push(url)
-      await execFileP(ytdlp, args, { timeout: 120000, maxBuffer: 30 * 1024 * 1024 })
+      await execFileWithSignal(ytdlp, args, { timeout: 120000, maxBuffer: 30 * 1024 * 1024, signal })
       const files = []
       for (const entry of readdirSync(tmpDir)) {
         const file = join(tmpDir, entry)
@@ -236,10 +245,12 @@ async function downloadViaYtDlp({ url, config = {} } = {}) {
   const cookieBrowser = config.useBrowserCookies !== false ? (config.cookieBrowser || 'chrome') : ''
   if (cookieBrowser) {
     try { return await run(cookieBrowser) } catch (error) {
+      if (isCancelledError(error)) throw error
       attempts.push('带 Cookie 失败：' + (error?.message || error))
     }
   }
   try { return await run('') } catch (error) {
+    if (isCancelledError(error)) throw error
     attempts.push('无 Cookie 失败：' + (error?.message || error))
   }
   return { error: attempts.join('；') || 'yt-dlp 没有找到字幕' }
@@ -258,23 +269,24 @@ export function buildBilibiliAudioArgs({ url = '', dir = '', cookieBrowser = '' 
   return args
 }
 
-async function downloadBilibiliAudio({ url, config = {}, onProgress } = {}) {
+async function downloadBilibiliAudio({ url, config = {}, onProgress, signal } = {}) {
+  throwIfCancelled(signal)
   if (!url) throw new Error('缺少视频地址')
-  const ytdlpReady = await ensureYtDlp(config, { onProgress })
+  const ytdlpReady = await ensureYtDlp(config, { onProgress, signal })
   if (!ytdlpReady.ok || !ytdlpReady.path) throw new Error(ytdlpReady.error || 'yt-dlp 不可用')
-  const ffmpegReady = await ensureFfmpeg(config, { onProgress })
+  const ffmpegReady = await ensureFfmpeg(config, { onProgress, signal })
   if (!ffmpegReady.ok || !ffmpegReady.path) throw new Error(ffmpegReady.error || 'ffmpeg 不可用')
 
   const tryDownload = async (cookieBrowser) => {
     const tmpDir = mkdtempSync(join(tmpdir(), 'seen-bili-audio-'))
     try {
       const args = buildBilibiliAudioArgs({ url, dir: tmpDir, cookieBrowser })
-      await execFileP(ytdlpReady.path, args, { timeout: MEDIA_TIMEOUT_MS, maxBuffer: 30 * 1024 * 1024 })
+      await execFileWithSignal(ytdlpReady.path, args, { timeout: MEDIA_TIMEOUT_MS, maxBuffer: 30 * 1024 * 1024, signal })
       const files = readdirSync(tmpDir).filter((name) => /^audio\./i.test(name))
       if (files.length === 0) throw new Error('没有下载到音频文件')
       const audioFile = join(tmpDir, files[0])
       const wav = join(tmpDir, 'audio-16k.wav')
-      await execFileP(ffmpegReady.path, ['-y', '-i', audioFile, '-vn', '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', wav], { timeout: MEDIA_TIMEOUT_MS, maxBuffer: 2 * 1024 * 1024 })
+      await execFileWithSignal(ffmpegReady.path, ['-y', '-i', audioFile, '-vn', '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', wav], { timeout: MEDIA_TIMEOUT_MS, maxBuffer: 2 * 1024 * 1024, signal })
       if (!existsSync(wav) || statSync(wav).size < 1000) throw new Error('音频转 wav 失败')
       return { dir: tmpDir, wav }
     } catch (error) {
@@ -287,10 +299,12 @@ async function downloadBilibiliAudio({ url, config = {}, onProgress } = {}) {
   const cookieBrowser = config.useBrowserCookies !== false ? (config.cookieBrowser || 'chrome') : ''
   if (cookieBrowser) {
     try { return await tryDownload(cookieBrowser) } catch (error) {
+      if (isCancelledError(error)) throw error
       attempts.push('带 Cookie 下载音频失败：' + (error?.message || error))
     }
   }
   try { return await tryDownload('') } catch (error) {
+    if (isCancelledError(error)) throw error
     attempts.push('无 Cookie 下载音频失败：' + (error?.message || error))
   }
   throw new Error(attempts.join('；') || '音频下载失败')
@@ -301,7 +315,8 @@ async function downloadBilibiliAudio({ url, config = {}, onProgress } = {}) {
  * 每一步的失败原因都放进 detail/attempts，避免再次出现“瞬间返回空、日志里什么都没有”。
  * @returns {Promise<{ text: string, timed: string, source: string, detail: string, attempts?: string[] }>}
  */
-export async function fetchTranscript({ bvid, cid, page = 1, url, title = '', author = '', duration = 0, config = {}, cookieHeader = '', force = false, allowWhisper = true, onProgress, aid = null, subtitleEntries = [] } = {}) {
+export async function fetchTranscript({ bvid, cid, page = 1, url, title = '', author = '', duration = 0, config = {}, cookieHeader = '', force = false, allowWhisper = true, onProgress, aid = null, subtitleEntries = [], signal } = {}) {
+  throwIfCancelled(signal)
   const attempts = []
   try {
     if (!force) {
@@ -312,7 +327,7 @@ export async function fetchTranscript({ bvid, cid, page = 1, url, title = '', au
     const picked = pickSubtitleEntry(subtitleEntries, { aid, cid })
     if (picked) {
       try {
-        const { text, timed, segments } = await fetchSubtitleText(picked, cookieHeader)
+        const { text, timed, segments } = await fetchSubtitleText(picked, cookieHeader, signal)
         if (text) {
           const result = { text, timed, segments, source: subtitleSourceFromEntry(picked), detail: 'player-info', page }
           writeCache(bvid, cid, result)
@@ -320,6 +335,7 @@ export async function fetchTranscript({ bvid, cid, page = 1, url, title = '', au
         }
         attempts.push('播放器字幕为空')
       } catch (error) {
+        if (isCancelledError(error)) throw error
         attempts.push('播放器字幕失败：' + (error?.message || error))
       }
     } else if (Array.isArray(subtitleEntries) && subtitleEntries.length > 0) {
@@ -329,7 +345,8 @@ export async function fetchTranscript({ bvid, cid, page = 1, url, title = '', au
     }
 
     // 2) yt-dlp：优先带 Cookie，失败后自动无 Cookie 重试（B站音频通常无 Cookie 也能拿）。
-    const downloaded = await downloadViaYtDlp({ url, config })
+    const downloaded = await downloadViaYtDlp({ url, config, signal })
+    throwIfCancelled(signal)
     if (downloaded?.text) {
       const result = { ...downloaded, page }
       writeCache(bvid, cid, result)
@@ -337,6 +354,7 @@ export async function fetchTranscript({ bvid, cid, page = 1, url, title = '', au
     }
     if (downloaded?.error) attempts.push(downloaded.error)
   } catch (error) {
+    if (isCancelledError(error)) throw error
     attempts.push('字幕尝试失败：' + (error?.message || error))
   }
   if (config.fetchTranscript === false) return { text: '', timed: '', source: '', detail: '已关闭转写', attempts }
@@ -344,10 +362,11 @@ export async function fetchTranscript({ bvid, cid, page = 1, url, title = '', au
 
   // 3) 音频 + 本地 Whisper。
   try {
+    throwIfCancelled(signal)
     const modelReady = await ensureWhisperModel(config)
     if (!modelReady.ok) return { text: '', timed: '', source: '', detail: modelReady.error || '未找到可用的 Whisper 模型', attempts }
     if (onProgress) onProgress({ stage: 'audio', message: '没有可用字幕，下载音频后本地转写', bvid, page })
-    const audio = await downloadBilibiliAudio({ url, config, onProgress })
+    const audio = await downloadBilibiliAudio({ url, config, onProgress, signal })
     try {
       const seconds = Number(duration) || 0
       const estimateMinutes = estimateTranscribeMinutes(seconds)
@@ -370,6 +389,7 @@ export async function fetchTranscript({ bvid, cid, page = 1, url, title = '', au
         config,
         language: guessWhisperLanguage({ title }),
         totalSeconds: seconds,
+        signal,
         onProgress: (progress) => onProgress && onProgress({
           stage: 'transcribe-progress',
           message: '本地 Whisper 转写中 ' + progress.percent + '%',
@@ -387,6 +407,7 @@ export async function fetchTranscript({ bvid, cid, page = 1, url, title = '', au
       try { rmSync(audio.dir, { recursive: true, force: true }) } catch { /* 忽略 */ }
     }
   } catch (error) {
+    if (isCancelledError(error)) throw error
     if (onProgress) onProgress({ stage: 'transcribe-failed', message: '音频转写失败：' + (error?.message || error), bvid, page })
     return { text: '', timed: '', source: '', detail: '转写失败：' + String(error?.message || error || '未知错误'), attempts }
   }

@@ -4,9 +4,10 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { detectSource, extractDouyinId, isDouyinJingxuanUrl } from '../lib/source.js'
-import { buildDouyinContent, fetchDouyinContent, parseRenderData, buildDouyinChromeArgs, classifyDouyinPage } from '../lib/douyin.js'
+import { buildDouyinContent, fetchDouyinContent, fetchDouyinMetadata, fetchDouyinTranscript, parseRenderData, buildDouyinChromeArgs, classifyDouyinPage } from '../lib/douyin.js'
 import { seenKey } from '../lib/state.js'
 import { renderVideoNote } from '../lib/render.js'
+import { classifyNoteDecision } from '../lib/note-gate.js'
 
 test('detectSource and Douyin ID parsing', () => {
   assert.equal(detectSource({ url: 'https://www.bilibili.com/video/BV1REx46NEc4' }), 'bilibili')
@@ -128,4 +129,80 @@ test('fetchDouyinContent corrects a legacy dirty duration cache by refetching me
   assert.equal(saved.version, 3)
   assert.equal(saved.content.duration, 60)
   assert.equal(saved.content.transcript, '旧转写文本')
+})
+function writeDouyinMetadataFixture(dir, detail) {
+  const html = '<script id="RENDER_DATA" type="application/json">' + encodeURIComponent(JSON.stringify({ app: { videoDetail: detail } })) + '</script>'
+  const htmlFile = join(dir, 'page-' + detail.awemeId + '.html')
+  writeFileSync(htmlFile, html)
+  const chrome = join(dir, 'fake-chrome-' + detail.awemeId + '.sh')
+  writeFileSync(chrome, ['#!/bin/sh', 'cat "' + htmlFile + '"'].join('\n') + '\n')
+  chmodSync(chrome, 0o755)
+  const chromeKey = 'chromePath'
+  const cacheDir = join(dir, 'cache-' + detail.awemeId)
+  mkdirSync(cacheDir, { recursive: true })
+  return { douyinCacheDir: cacheDir, [chromeKey]: chrome }
+}
+
+function writeDouyinCounterTools(dir) {
+  const ffmpegFlag = join(dir, 'dy-ffmpeg.calls')
+  const whisperFlag = join(dir, 'dy-whisper.calls')
+  writeFileSync(ffmpegFlag, '')
+  writeFileSync(whisperFlag, '')
+  const ffmpeg = join(dir, 'dy-fake-ffmpeg.sh')
+  const whisper = join(dir, 'dy-fake-whisper.sh')
+  writeFileSync(ffmpeg, ['#!/bin/sh', 'printf x >> "' + ffmpegFlag + '"', 'exit 1'].join('\n') + '\n')
+  writeFileSync(whisper, ['#!/bin/sh', 'printf x >> "' + whisperFlag + '"', 'exit 1'].join('\n') + '\n')
+  chmodSync(ffmpeg, 0o755)
+  chmodSync(whisper, 0o755)
+  const whisperModel = join(dir, 'dy-model.bin')
+  writeFileSync(whisperModel, 'model')
+  return { ffmpegBin: ffmpeg, whisperBin: whisper, whisperModel, ffmpegFlag, whisperFlag }
+}
+
+function douyinMetadataDetail(id, overrides = {}) {
+  return { awemeId: id, itemTitle: '周末舞蹈现场', desc: '纯娱乐现场', video: { duration: 60000, playAddr: [{ src: 'https://example.com/v.mp4' }] }, authorInfo: { nickname: '作者' }, stats: { commentCount: 1 }, textExtra: [{ hashtagName: '日常' }], ...overrides }
+}
+
+test('W2.4 automatic mode Douyin non-knowledge decision never downloads audio or calls Whisper', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'seen-douyin-skip-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const id = '7300000000000000101'
+  const detail = douyinMetadataDetail(id)
+  const config = { ...writeDouyinMetadataFixture(dir, detail), ...writeDouyinCounterTools(dir) }
+  const metadata = await fetchDouyinMetadata({ url: 'https://www.douyin.com/jingxuan?modal_id=' + id, config })
+  const decision = classifyNoteDecision({ isCourse: false, metadataGate: metadata.metadataGate })
+  assert.equal(decision.decision, 'skip')
+  const result = await fetchDouyinTranscript(metadata, { config, mode: 'skip' })
+  assert.equal(result.transcriptSample, '')
+  assert.equal(readFileSync(config.ffmpegFlag, 'utf8'), '')
+  assert.equal(readFileSync(config.whisperFlag, 'utf8'), '')
+})
+
+test('W2.4 Douyin review branch returns review-no-transcript without audio or Whisper calls', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'seen-douyin-review-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const id = '7300000000000000102'
+  const detail = douyinMetadataDetail(id, { itemTitle: '理论讲解', desc: '知识讲解内容' })
+  const config = { ...writeDouyinMetadataFixture(dir, detail), ...writeDouyinCounterTools(dir) }
+  const metadata = await fetchDouyinMetadata({ url: 'https://www.douyin.com/jingxuan?modal_id=' + id, config })
+  const result = await fetchDouyinTranscript(metadata, { config, mode: 'review' })
+  assert.equal(result.pending, true)
+  assert.equal(result.pendingReason, 'review-no-transcript')
+  assert.equal(result.transcriptSample, '')
+  assert.equal(result.transcriptionFailed, false)
+  assert.equal(readFileSync(config.ffmpegFlag, 'utf8'), '')
+  assert.equal(readFileSync(config.whisperFlag, 'utf8'), '')
+})
+
+test('W2.4 Douyin validates the Whisper model before downloading audio', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'seen-douyin-preflight-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const id = '7300000000000000103'
+  const detail = douyinMetadataDetail(id)
+  const config = { ...writeDouyinMetadataFixture(dir, detail), ...writeDouyinCounterTools(dir) }
+  config.whisperModel = join(dir, 'missing-model.bin')
+  const metadata = await fetchDouyinMetadata({ url: 'https://www.douyin.com/jingxuan?modal_id=' + id, config })
+  await assert.rejects(fetchDouyinTranscript(metadata, { config, mode: 'allow' }), /还没有转写模型/)
+  assert.equal(readFileSync(config.ffmpegFlag, 'utf8'), '')
+  assert.equal(readFileSync(config.whisperFlag, 'utf8'), '')
 })

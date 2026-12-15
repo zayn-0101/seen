@@ -12,7 +12,6 @@
  */
 import { execFile, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { promisify } from 'node:util'
 import {
   chmodSync, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync,
 } from 'node:fs'
@@ -20,7 +19,6 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { downloadCandidates } from './download.js'
 
-const execFileP = promisify(execFile)
 const BIN_DIR = join(homedir(), '.seen', 'bin')
 const MODEL_DIR = join(homedir(), '.seen', 'models')
 const WHISPER_TIMEOUT_MS = 30 * 60 * 1000
@@ -28,6 +26,88 @@ const VERIFY_TIMEOUT_MS = 20000
 const BINARY_DOWNLOAD_TIMEOUT_MS = 300000
 const MODEL_DOWNLOAD_TIMEOUT_MS = 900000
 const DEFAULT_MODEL = 'large-v3-turbo'
+const CANCEL_KILL_GRACE_MS = 1000
+
+/** 统一取消错误码；所有取消路径都以这个 code 结束，调用方不应重试。 */
+export const CANCELLED_ERROR_CODE = 'cancelled'
+
+export class TaskCancelledError extends Error {
+  constructor(message = '任务已取消') {
+    super(message)
+    this.name = 'AbortError'
+    this.code = CANCELLED_ERROR_CODE
+  }
+}
+
+export function toCancelledError(reason) {
+  if (isCancelledError(reason)) return reason instanceof TaskCancelledError ? reason : new TaskCancelledError(String(reason?.message || reason || '任务已取消'))
+  const message = typeof reason === 'string' && reason.trim() ? reason : String(reason?.message || '') || '任务已取消'
+  const error = new TaskCancelledError(message)
+  if (reason !== undefined) error.cause = reason
+  return error
+}
+
+export function isCancelledError(error) {
+  const code = error?.code
+  return code === CANCELLED_ERROR_CODE || code === 'CANCELLED' || code === 'cancelled'
+}
+
+export function throwIfCancelled(signal) {
+  if (signal?.aborted) throw toCancelledError(signal.reason)
+}
+
+/** 外部 AbortSignal 与单次请求超时合并；超时保持原生 TimeoutError，不等同于用户取消。 */
+export function abortSignalWithTimeout(signal, timeoutMs) {
+  const timeout = Number(timeoutMs) > 0 ? AbortSignal.timeout(Number(timeoutMs)) : null
+  if (!signal) return timeout || undefined
+  return timeout ? AbortSignal.any([signal, timeout]) : signal
+}
+
+/**
+ * 可取消的 execFile：外部 signal 中止时先 SIGTERM，宽限期后升级 SIGKILL。
+ * 取消以 TaskCancelledError（code: cancelled）拒绝，区别于普通失败/超时，上层不得吞掉或重试。
+ */
+export function execFileWithSignal(file, args, {
+  timeout = 0, maxBuffer = 10 * 1024 * 1024, encoding = 'utf8', signal, killGraceMs = CANCEL_KILL_GRACE_MS,
+  windowsHide = true,
+} = {}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(toCancelledError(signal.reason)); return }
+    let child = null
+    let settled = false
+    let aborting = false
+    let timedOut = false
+    let timer = null
+    let killTimer = null
+    const cleanup = () => {
+      if (timer) clearTimeout(timer)
+      if (killTimer) clearTimeout(killTimer)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    const stopChild = () => {
+      try { child?.kill('SIGTERM') } catch { /* 忽略 */ }
+      if (!killTimer) killTimer = setTimeout(() => { try { child?.kill('SIGKILL') } catch { /* 忽略 */ } }, Math.max(50, killGraceMs))
+    }
+    const onAbort = () => { aborting = true; stopChild() }
+    try {
+      child = execFile(file, args, { maxBuffer, encoding, windowsHide }, (error, stdout, stderr) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        if (aborting || signal?.aborted) { reject(toCancelledError(signal?.reason)); return }
+        if (timedOut) { reject(new Error('命令执行超时（' + timeout + 'ms）')); return }
+        if (error) { reject(error); return }
+        resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? '') })
+      })
+    } catch (error) {
+      cleanup()
+      reject(error)
+      return
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    if (timeout > 0) timer = setTimeout(() => { timedOut = true; stopChild() }, timeout)
+  })
+}
 
 /**
  * 可选转写模型，按推荐力度排序。
@@ -219,9 +299,16 @@ function stagingPath(target) {
 }
 
 /** 把响应写入调用方给出的临时文件；处理背压与写入流错误，不改动最终目标。 */
-async function downloadTo(url, destination, { timeout = BINARY_DOWNLOAD_TIMEOUT_MS, minBytes = 1024, onProgress } = {}) {
+async function downloadTo(url, destination, { timeout = BINARY_DOWNLOAD_TIMEOUT_MS, minBytes = 1024, onProgress, signal } = {}) {
+  throwIfCancelled(signal)
   mkdirSync(dirname(destination), { recursive: true })
-  const res = await fetch(url, { signal: AbortSignal.timeout(timeout) })
+  let res
+  try {
+    res = await fetch(url, { signal: abortSignalWithTimeout(signal, timeout) })
+  } catch (error) {
+    if (signal?.aborted) throw toCancelledError(signal.reason)
+    throw error
+  }
   if (!res.ok || !res.body) throw new Error('HTTP ' + res.status)
   const total = Number(res.headers.get('content-length')) || 0
   let received = 0
@@ -299,6 +386,7 @@ async function downloadTo(url, destination, { timeout = BINARY_DOWNLOAD_TIMEOUT_
     try { out.destroy() } catch { /* 忽略 */ }
     try { await reader.cancel(error) } catch { /* 忽略 */ }
     try { rmSync(destination, { force: true }) } catch { /* 忽略 */ }
+    if (signal?.aborted) throw toCancelledError(signal.reason)
     throw error
   }
   const size = statSync(destination).size
@@ -309,11 +397,12 @@ async function downloadTo(url, destination, { timeout = BINARY_DOWNLOAD_TIMEOUT_
   return size
 }
 
-async function verifyRuns(file, args = ['-version']) {
+async function verifyRuns(file, args = ['-version'], signal) {
   try {
-    const result = await execFileP(file, args, { timeout: VERIFY_TIMEOUT_MS, encoding: 'utf8' })
+    const result = await execFileWithSignal(file, args, { timeout: VERIFY_TIMEOUT_MS, encoding: 'utf8', signal })
     return Boolean(String((result.stdout || '') + (result.stderr || '')).trim())
-  } catch {
+  } catch (error) {
+    if (isCancelledError(error)) throw error
     return false
   }
 }
@@ -322,9 +411,10 @@ let ffmpegTask = null
 let ffmpegTried = false
 
 /** 下载 ffmpeg 静态二进制到 ~/.seen/bin 并校验；并发调用共享同一次下载。 */
-export async function installFfmpeg({ force = false, onProgress, target: targetOverride = '' } = {}) {
+export async function installFfmpeg({ force = false, onProgress, target: targetOverride = '', signal } = {}) {
+  throwIfCancelled(signal)
   const target = targetOverride ? String(targetOverride) : ffmpegInstallPath()
-  if (!force && existsSync(target) && await verifyRuns(target)) {
+  if (!force && existsSync(target) && await verifyRuns(target, ['-version'], signal)) {
     return { ok: true, path: target, skipped: true }
   }
   if (ffmpegTask) return ffmpegTask
@@ -344,21 +434,24 @@ export async function installFfmpeg({ force = false, onProgress, target: targetO
           await downloadTo(candidate, stage, {
             timeout: BINARY_DOWNLOAD_TIMEOUT_MS,
             minBytes: 1024 * 1024,
+            signal,
             onProgress: (p) => onProgress && onProgress({ ...p, stage: 'download', message: '正在下载 ffmpeg' }),
           })
           const actualSha = createHash('sha256').update(readFileSync(stage)).digest('hex')
           if (actualSha !== expectedSha) throw new Error('SHA256 校验失败：下载的 ffmpeg 与官方校验值不符，已中止安装')
           chmodSync(stage, 0o755)
-          if (!await verifyRuns(stage)) throw new Error('下载的 ffmpeg 无法运行')
+          if (!await verifyRuns(stage, ['-version'], signal)) throw new Error('下载的 ffmpeg 无法运行')
           renameSync(stage, target)
           return { ok: true, path: target }
         } catch (error) {
           lastError = error
           try { rmSync(stage, { force: true }) } catch { /* 忽略 */ }
+          if (isCancelledError(error)) throw error
         }
       }
       throw lastError || new Error('下载失败')
     } catch (error) {
+      if (isCancelledError(error)) throw error
       return { ok: false, error: String(error?.message || error || '下载失败') }
     } finally {
       ffmpegTask = null
@@ -368,12 +461,13 @@ export async function installFfmpeg({ force = false, onProgress, target: targetO
 }
 
 /** 确保有可用的 ffmpeg：已安装直接用，缺失时自动下载一次。 */
-export async function ensureFfmpeg(config = {}, { onProgress } = {}) {
+export async function ensureFfmpeg(config = {}, { onProgress, signal } = {}) {
+  throwIfCancelled(signal)
   const found = findFfmpeg(config)
   if (found) return { ok: true, path: found, skipped: true }
   if (ffmpegTried) return { ok: false, error: 'ffmpeg 不可用（本次运行已尝试过自动下载）' }
   ffmpegTried = true
-  const result = await installFfmpeg({ onProgress })
+  const result = await installFfmpeg({ onProgress, signal })
   if (!result.ok) return result
   const after = findFfmpeg(config)
   return after ? { ok: true, path: after } : { ok: false, error: '安装完成但找不到 ffmpeg' }
@@ -382,7 +476,8 @@ export async function ensureFfmpeg(config = {}, { onProgress } = {}) {
 let modelTask = null
 
 /** 下载 Whisper 模型到 ~/.seen/models；HF_ENDPOINT → huggingface → hf-mirror 依次尝试。 */
-export async function installWhisperModel({ model = DEFAULT_MODEL, force = false, onProgress, target: targetOverride = '' } = {}) {
+export async function installWhisperModel({ model = DEFAULT_MODEL, force = false, onProgress, target: targetOverride = '', signal } = {}) {
+  throwIfCancelled(signal)
   const target = targetOverride ? String(targetOverride) : whisperModelPath(model)
   const modelInfo = WHISPER_MODELS.find((item) => item.id === model)
   const sizeText = modelInfo ? `（约 ${modelInfo.sizeMb}MB）` : ''
@@ -400,6 +495,7 @@ export async function installWhisperModel({ model = DEFAULT_MODEL, force = false
         await downloadTo(url, stage, {
           timeout: MODEL_DOWNLOAD_TIMEOUT_MS,
           minBytes: 100 * 1024 * 1024,
+          signal,
           onProgress: (p) => onProgress && onProgress({
             ...p,
             stage: 'download',
@@ -411,8 +507,10 @@ export async function installWhisperModel({ model = DEFAULT_MODEL, force = false
       } catch (error) {
         lastError = error
         try { rmSync(stage, { force: true }) } catch { /* 忽略 */ }
+        if (isCancelledError(error)) throw error
       }
     }
+    if (isCancelledError(lastError)) throw lastError
     return { ok: false, error: String(lastError?.message || lastError || '下载失败') }
   })()
   try {
@@ -461,7 +559,8 @@ export function findHomebrew() {
  * 用 Homebrew 安装 whisper.cpp（官方没有免安装的预编译包）。
  * 只在用户明确触发时调用；进度按 brew 的输出行回调。
  */
-export async function installWhisperCli({ onProgress, timeout = 15 * 60 * 1000 } = {}) {
+export async function installWhisperCli({ onProgress, timeout = 15 * 60 * 1000, signal } = {}) {
+  throwIfCancelled(signal)
   const existing = findWhisperCli()
   if (existing) return { ok: true, path: existing, skipped: true }
 
@@ -470,7 +569,7 @@ export async function installWhisperCli({ onProgress, timeout = 15 * 60 * 1000 }
     return { ok: false, error: '未找到 Homebrew：请先安装 https://brew.sh，或自行编译 whisper.cpp' }
   }
 
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const env = {
       ...process.env,
       HOMEBREW_NO_AUTO_UPDATE: '1',
@@ -479,12 +578,30 @@ export async function installWhisperCli({ onProgress, timeout = 15 * 60 * 1000 }
     }
     const child = spawn(brew, ['install', 'whisper.cpp'], { env, windowsHide: true })
     let settled = false
+    let killTimer = null
+    const cleanup = () => {
+      clearTimeout(timer)
+      if (killTimer) clearTimeout(killTimer)
+      signal?.removeEventListener?.('abort', onAbort)
+    }
     const finish = (result) => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      cleanup()
       resolve(result)
     }
+    const fail = (error) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(error)
+    }
+    const onAbort = () => {
+      if (settled) return
+      try { child.kill('SIGTERM') } catch { /* 忽略 */ }
+      killTimer = setTimeout(() => { try { child.kill('SIGKILL') } catch { /* 忽略 */ } }, CANCEL_KILL_GRACE_MS)
+    }
+    signal?.addEventListener?.('abort', onAbort, { once: true })
     const timer = setTimeout(() => {
       try { child.kill('SIGTERM') } catch { /* 忽略 */ }
       finish({ ok: false, error: '安装超时（15 分钟）' })
@@ -497,12 +614,17 @@ export async function installWhisperCli({ onProgress, timeout = 15 * 60 * 1000 }
     }
     child.stdout.on('data', report)
     child.stderr.on('data', report)
-    child.on('error', (error) => finish({ ok: false, error: String(error?.message || error) }))
+    child.on('error', (error) => {
+      if (signal?.aborted) return fail(toCancelledError(signal.reason))
+      finish({ ok: false, error: String(error?.message || error) })
+    })
     child.on('close', (code) => {
+      if (signal?.aborted) return fail(toCancelledError(signal.reason))
       if (code !== 0) return finish({ ok: false, error: 'brew install 退出码 ' + code })
       const bin = findWhisperCli()
       finish(bin ? { ok: true, path: bin } : { ok: false, error: '安装完成但找不到 whisper-cli' })
     })
+    if (signal?.aborted) onAbort()
   })
 }
 
@@ -566,15 +688,34 @@ export function parseWhisperProgress(chunk, totalSeconds, previous = 0) {
 /**
  * 跑 whisper-cli，同时从 stderr 的分段输出里解析进度。
  */
-function runWhisper(argv, { timeout = WHISPER_TIMEOUT_MS, totalSeconds = 0, onProgress } = {}) {
+function runWhisper(argv, { timeout = WHISPER_TIMEOUT_MS, totalSeconds = 0, onProgress, signal } = {}) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(toCancelledError(signal.reason)); return }
     const child = spawn(argv[0], argv.slice(1), { windowsHide: true })
     let stderrTail = ''
     let lastPercent = 0
-    const timer = setTimeout(() => {
-      try { child.kill('SIGKILL') } catch { /* 忽略 */ }
-      reject(new Error('Whisper 转写超时'))
-    }, timeout)
+    let settled = false
+    let aborting = false
+    let timedOut = false
+    let killTimer = null
+    const cleanup = () => {
+      clearTimeout(timer)
+      if (killTimer) clearTimeout(killTimer)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    const settle = (fn) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      fn()
+    }
+    const stopChild = () => {
+      try { child.kill('SIGTERM') } catch { /* 忽略 */ }
+      if (!killTimer) killTimer = setTimeout(() => { try { child.kill('SIGKILL') } catch { /* 忽略 */ } }, CANCEL_KILL_GRACE_MS)
+    }
+    const onAbort = () => { aborting = true; stopChild() }
+    const timer = setTimeout(() => { timedOut = true; stopChild() }, timeout)
+    signal?.addEventListener('abort', onAbort, { once: true })
     const handleOutput = (chunk) => {
       const text = String(chunk ?? '')
       stderrTail = (stderrTail + text).slice(-4000)
@@ -589,16 +730,16 @@ function runWhisper(argv, { timeout = WHISPER_TIMEOUT_MS, totalSeconds = 0, onPr
     child.stdout.on('data', handleOutput)
     child.stderr.on('data', handleOutput)
     child.on('error', (error) => {
-      clearTimeout(timer)
-      reject(error)
+      settle(() => reject(aborting || signal?.aborted ? toCancelledError(signal?.reason) : error))
     })
     child.on('close', (code) => {
-      clearTimeout(timer)
+      if (aborting || signal?.aborted) return settle(() => reject(toCancelledError(signal?.reason)))
+      if (timedOut) return settle(() => reject(new Error('Whisper 转写超时')))
       if (code !== 0) {
         const detail = stderrTail.trim().split(/\r?\n/).filter(Boolean).slice(-2).join(' / ')
-        return reject(new Error('whisper-cli 退出码 ' + code + (detail ? '：' + detail.slice(0, 200) : '')))
+        return settle(() => reject(new Error('whisper-cli 退出码 ' + code + (detail ? '：' + detail.slice(0, 200) : ''))))
       }
-      resolve()
+      settle(resolve)
     })
   })
 }
@@ -617,7 +758,9 @@ export async function transcribeAudio(wav, {
   language = 'zh',
   totalSeconds = 0,
   onProgress,
+  signal,
 } = {}) {
+  throwIfCancelled(signal)
   const bin = findWhisperCli(config)
   if (!bin) throw new Error('未找到 whisper-cli：请运行 brew install whisper.cpp（官方没有免安装的预编译包）')
   const model = findWhisperModel(config)
@@ -625,7 +768,8 @@ export async function transcribeAudio(wav, {
   const prompt = [title, author, ...(Array.isArray(tags) ? tags.slice(0, 8) : [])]
     .filter(Boolean).join(' ')
   const argv = buildWhisperArgs({ bin, model, wav, prompt, language })
-  await runWhisper(argv, { timeout: WHISPER_TIMEOUT_MS, totalSeconds, onProgress })
+  await runWhisper(argv, { timeout: WHISPER_TIMEOUT_MS, totalSeconds, onProgress, signal })
+  throwIfCancelled(signal)
   const txt = String(wav).replace(/\.wav$/i, '') + '.txt'
   if (!existsSync(txt)) throw new Error('Whisper 没有生成转写文本')
   const text = readFileSync(txt, 'utf8')
