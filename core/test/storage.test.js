@@ -901,3 +901,70 @@ test('W2.3 reflection 的 thoughtDays 随 pendingEdit 原子恢复，不在写�
   assert.equal(after.pendingEdit, undefined)
   assert.equal(hash(await readFile(join(f.vaultPath, notePath), 'utf8')), hash(next))
 })
+
+test('LV-W2-01 storageSession.open 校验 rebuild 返回值：{ok:true} 正常，{ok:false} 记录 storage.open 并 block', async t => {
+  const { storageSession } = await import('../lib/storage-session.js')
+  const { f, api, offer } = await prepareFixture(t)
+  await api.storage.confirm(offer.token)
+  const snapshot = JSON.parse(await readFile(join(f.stateDir, 'state.json'), 'utf8'))
+  const make = (state, rebuild) => {
+    const protects = []
+    const logs = []
+    const session = storageSession({
+      config: f, state, persistState() {}, protect: reason => protects.push(reason),
+      busy: () => false, disabled: () => false, recoverEdits: async () => {}, rebuildDerivedPages: rebuild,
+      logger: item => logs.push(item),
+    })
+    return { session, protects, logs }
+  }
+  let calls = 0
+  const good = make(structuredClone(snapshot), async () => { calls += 1; return { ok: true } })
+  assert.equal(await good.session.open(false), true)
+  assert.equal(calls, 1)
+  assert.equal(good.session.api.status().mode, 'writer')
+  assert.deepEqual(good.protects, ['storage-checking', ''])
+  assert.equal(good.logs.length, 0)
+
+  let legacyCalls = 0
+  const legacy = make(structuredClone(snapshot), async () => { legacyCalls += 1 })
+  assert.equal(await legacy.session.open(false), true)
+  assert.equal(legacyCalls, 1)
+  assert.equal(legacy.session.api.status().mode, 'writer')
+  assert.deepEqual(legacy.protects, ['storage-checking', ''])
+
+  const bad = make(structuredClone(snapshot), async () => ({ ok: false, message: '启动重建被拒绝：只读守卫' }))
+  assert.equal(await bad.session.open(false), true)
+  assert.equal(bad.session.api.status().mode, 'blocked')
+  assert.deepEqual(bad.protects, ['storage-checking', 'storage-archive'])
+  assert.equal(bad.logs.length, 1)
+  assert.equal(bad.session.api.status().lastError.scope, 'storage.open')
+  assert.match(bad.session.api.status().lastError.message, /启动重建被拒绝：只读守卫/)
+  assert.equal(bad.session.api.status().lastError.code, 'storage-rebuild-failed')
+
+  const thrown = make(structuredClone(snapshot), async () => { throw new Error('重建回调抛错') })
+  assert.equal(await thrown.session.open(false), true)
+  assert.equal(thrown.session.api.status().mode, 'blocked')
+  assert.equal(thrown.session.api.status().lastError.scope, 'storage.open')
+  assert.match(thrown.session.api.status().lastError.message, /重建回调抛错/)
+})
+
+test('LV-W2-01 真实启动在 storage-checking 中重建派生页并开放 writer，其他只读仍受保护', async t => {
+  const { cp } = await import('node:fs/promises')
+  const { f, api, offer } = await prepareFixture(t)
+  await api.storage.confirm(offer.token)
+  const b = await fixture(t)
+  await cp(f.vaultPath, b.vaultPath, { recursive: true })
+  for (const name of ['state.json', 'storage-device.json']) await cp(join(f.stateDir, name), join(b.stateDir, name))
+  const indexPath = join(b.vaultPath, noteRoot, '视频索引.md')
+  await writeFile(indexPath, '旧索引占位')
+  const booted = await b.boot()
+  assert.equal(booted.storage.status().mode, 'writer')
+  assert.equal((await booted.getStatus()).readOnlyReason, '')
+  assert.match(await readFile(indexPath, 'utf8'), /经度/)
+
+  const blocked = await fixture(t)
+  await writeFile(join(blocked.vaultPath, notePath), '已有旧笔记')
+  const apiBlocked = await blocked.boot()
+  assert.equal((await apiBlocked.getStatus()).readOnlyReason, 'storage-unregistered')
+  assert.equal((await apiBlocked.rebuildKnowledgePages({ allowStorageCheckRebuild: true })).ok, false)
+})
