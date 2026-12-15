@@ -10,6 +10,8 @@ import { storageIO } from './storage-io.js'
 import { encode, isArchiveRecordTooLarge } from './learning-archive.js'
 import { advance, append, initialize, operation, readJournal, requestMatches, transfer } from './learning-journal.js'
 
+const STORAGE_CONTEXT = Symbol.for('seen.storageContext')
+
 // 前台采样是纯运行态信息：不参与换机档案，也不参与启用前的业务状态一致性比较。
 function businessState(value) {
   const { lastForeground, ...rest } = value
@@ -20,6 +22,15 @@ export function storageSession({ config, state, persistState, protect, busy, dis
   const io = storageIO(config)
   let mode = 'legacy', journal, offer
   let queue = Promise.resolve()
+  // 批次意图只在本地，这里给 note-edits 提供当前档案的只读身份快照。
+  try {
+    Object.defineProperty(state, STORAGE_CONTEXT, {
+      configurable: true,
+      enumerable: false,
+      value: () => ({ libraryId: journal?.libraryId ?? state.libraryId ?? null,
+        generation: journal?.manifest?.generation ?? null, baseHead: journal?.manifest?.head ?? null }),
+    })
+  } catch {}
   const logs = []
   function recordError(scope, error) {
     const item = { at: Date.now(), scope, name: error?.name || 'Error', code: error?.code || 'unknown',
@@ -47,6 +58,7 @@ export function storageSession({ config, state, persistState, protect, busy, dis
   }
   function adopt(current, writable) {
     const source = current.state
+    const localSubjects = state.pendingBatch ? state.subjects : null
     const local = new Map(registeredNotes(state).map(row => [noteKey(row), row]))
     const subjects = structuredClone(source.subjects)
     for (const group of Object.values(subjects))
@@ -57,6 +69,8 @@ export function storageSession({ config, state, persistState, protect, busy, dis
     Object.assign(state, { subjects, seen: { ...seen, ...source.seen }, learning: source.learning,
       subjectAliases: source.subjectAliases, subjectMerge: source.subjectMerge, removed: source.removed,
       libraryId: current.libraryId })
+    // 批次尚未并入档案记录之前，state.json 里的局部进度比档案快照新。
+    if (localSubjects) state.subjects = localSubjects
     journal = current
     mode = writable ? 'writer' : 'reader'
   }
@@ -82,7 +96,8 @@ export function storageSession({ config, state, persistState, protect, busy, dis
           throw new Error('未完成的整理与设备记录不匹配')
         await io.verify(current)
         await recoverEdits()
-        if (state.pendingEdit || Object.keys(state.pendingVideos).length || Object.keys(state.pendingReviews).length)
+        if (state.pendingEdit || Object.keys(state.pendingVideos).length || Object.keys(state.pendingReviews).length ||
+            (state.pendingBatch && !state.pendingBatch.completed))
           throw new Error('仍有未完成的原文写入')
         journal = current
         await save(edit.action, {}, edit.op)
@@ -90,6 +105,10 @@ export function storageSession({ config, state, persistState, protect, busy, dis
         io.endEdit()
       }
       adopt(current, writable)
+      if (!edit && writable && state.pendingBatch && !state.pendingBatch.completed) {
+        await recoverEdits()
+        if (state.pendingBatch && !state.pendingBatch.completed) throw new Error('仍有未完成的批量编辑')
+      }
       if (writable || tx) {
         persistState()
         if (tx) io.finish()
@@ -203,7 +222,8 @@ export function storageSession({ config, state, persistState, protect, busy, dis
         result = await task(draft)
       } catch (error) {
         if (!draft) {
-          if (state.pendingEdit || Object.keys(state.pendingVideos).length || Object.keys(state.pendingReviews).length) block()
+          if (state.pendingEdit || Object.keys(state.pendingVideos).length || Object.keys(state.pendingReviews).length ||
+              (state.pendingBatch && !state.pendingBatch.completed)) block()
           else io.endEdit()
         }
         throw error

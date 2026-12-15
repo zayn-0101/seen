@@ -27,7 +27,7 @@ export function createStudy({
   submit,
   repair,
 }) {
-  const edits = editing({ state, config, vaultPath, versions, persistState, rebuild })
+  const edits = editing({ state, config, vaultPath, versions, persistState, rebuild, getHistory })
   const prefs = () => state.preferences || { mode: 'smart', authors: [], muted: [] }
   // 菜单栏每五秒查询状态。只在清单变化或用户打开复习时更新题库。
   let cachedDeck, preparing
@@ -303,11 +303,10 @@ export function createStudy({
       const text = await readRegistered(vaultPath, row)
       if (args.hash && digest(text) !== args.hash) throw new Error('笔记已经变动，请重新查看')
       if (action === 'reflection') {
-        await edits.commit(row, text, reflection(text, args.text), row, '写下想法')
         const learning = structuredClone(state.learning || {})
         const info = ((learning.notes ||= {})[noteKey(row)] ||= {})
         info.thoughtDays = [...new Set([...(info.thoughtDays || []), dateKey()])]
-        saveField('learning', learning)
+        await edits.commit(row, text, reflection(text, args.text), row, '写下想法', { learningAfter: learning })
         return { ok: true }
       } else if (action === 'subject') {
         const { next, record } = changeSubject(text, row, String(args.subject || '').trim(), config)

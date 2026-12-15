@@ -72,9 +72,10 @@ export function changeSubject(text, row, subject, config) {
   }
 }
 
-export function editing({ state, vaultPath, versions, persistState, rebuild }) {
+export function editing({ state, config, vaultPath, versions, persistState, rebuild, getHistory }) {
   function applyEdit(edit) {
     const { row, record } = edit
+    if (edit.learningAfter) state.learning = structuredClone(edit.learningAfter)
     const from = state.subjects[row.subject]
     const existing = from?.videos.find((v) => v.notePath === row.notePath)
     // 文件写入完成、最终状态保存失败时，本进程内重试可能已经换过学科。
@@ -109,7 +110,7 @@ export function editing({ state, vaultPath, versions, persistState, rebuild }) {
       throw error
     }
   }
-  async function recover() {
+  async function recoverEdit() {
     const pending = state.pendingEdit
     if (!pending) return
     const file = await readVaultText({ vaultPath, relPath: pending.row.notePath })
@@ -123,11 +124,12 @@ export function editing({ state, vaultPath, versions, persistState, rebuild }) {
       persistState()
     } else throw new Error('未完成的写入与现有正文冲突，请检查版本')
   }
-  async function commit(row, text, next, record, reason) {
-    if (state.pendingEdit) await recover()
+  async function commit(row, text, next, record, reason, extra) {
+    if (state.pendingEdit) await recoverEdit()
     if ((await readRegistered(vaultPath, row)) !== text) throw new Error('笔记已改变，请刷新')
-    await versions.snapshot(row, text, reason)
+    const versionId = await versions.snapshot(row, text, reason)
     const edit = { row, record, before: digest(text), after: digest(next) }
+    if (extra?.learningAfter) edit.learningAfter = structuredClone(extra.learningAfter)
     state.pendingEdit = edit
     try {
       persistState({ checkpoint: false })
@@ -155,8 +157,130 @@ export function editing({ state, vaultPath, versions, persistState, rebuild }) {
       }
       throw e
     }
+    return versionId
   }
-  return { recover, commit }
+
+  function findBatchRow(item) {
+    if (typeof getHistory === 'function') {
+      const row = getHistory().find((value) => noteKey(value) === item.noteId)
+      if (row) return row
+    }
+    for (const group of Object.values(state.subjects || {})) {
+      const row = (group?.videos || []).find((v) => noteKey(v) === item.noteId)
+      if (row) return row
+    }
+    return null
+  }
+  function batchResult(batch, outcome, warnings = []) {
+    const changed = batch.items.filter((item) => item.status === 'done').length
+    const remaining = batch.items.length - changed
+    const common = { outcome, operationId: batch.operationId, notePath: null, persisted: true,
+      changed, remaining, warnings }
+    if (outcome === 'committed') return { ok: true, count: batch.items.length, ...common, partial: false, retryable: false }
+    return { ok: false, partial: changed > 0, ...common, retryable: true }
+  }
+  async function rebuildBatch(batch, warnings) {
+    try {
+      await rebuild({ manualSubjects: [batch.from, batch.to] })
+    } catch (error) {
+      warnings.push('知识库页面重建失败：' + (error?.message || error))
+    }
+  }
+  // 本地批次意图：逐项用 beforeHash / afterHash 判断进度。第三种内容属于用户最新手写，立即停止。
+  async function runBatch(batch) {
+    if (batch.completed) return batchResult(batch, 'committed')
+    batch.phase = 'committing'
+    for (let index = 0; index < batch.items.length; index++) {
+      const item = batch.items[index]
+      const file = await readVaultText({ vaultPath, relPath: item.path })
+      if (!file.ok) {
+        item.status = 'conflict'
+        batch.phase = 'recovery-required'
+        try { persistState() } catch {}
+        const warnings = ['第 ' + (index + 1) + ' 项原文不可读，已停止恢复：' + String(file.error || '读取失败')]
+        await rebuildBatch(batch, warnings)
+        return batchResult(batch, 'recovery-required', warnings)
+      }
+      const current = digest(file.text)
+      if (current === item.afterHash) {
+        item.status = 'done'
+        continue
+      }
+      if (current !== item.beforeHash) {
+        item.status = 'conflict'
+        batch.phase = 'recovery-required'
+        try { persistState() } catch {}
+        const warnings = ['第 ' + (index + 1) + ' 项已出现用户最新手写，已停止恢复，未覆盖现有内容']
+        await rebuildBatch(batch, warnings)
+        return batchResult(batch, 'recovery-required', warnings)
+      }
+      const row = findBatchRow(item)
+      if (!row) {
+        item.status = 'conflict'
+        batch.phase = 'recovery-required'
+        try { persistState() } catch {}
+        const warnings = ['第 ' + (index + 1) + ' 项的原记录已变化，已停止恢复']
+        await rebuildBatch(batch, warnings)
+        return batchResult(batch, 'recovery-required', warnings)
+      }
+      let change
+      try {
+        change = changeSubject(file.text, row, batch.to, config)
+        if (digest(change.next) !== item.afterHash) throw new Error('候选正文与批次意图不一致')
+      } catch (error) {
+        item.status = 'conflict'
+        batch.phase = 'recovery-required'
+        try { persistState() } catch {}
+        const warnings = ['第 ' + (index + 1) + ' 项无法按批次意图恢复，已停止：' + (error?.message || error)]
+        await rebuildBatch(batch, warnings)
+        return batchResult(batch, 'recovery-required', warnings)
+      }
+      try {
+        const versionId = await commit(row, file.text, change.next, change.record, batch.reason)
+        item.versionId = versionId || null
+        item.status = 'done'
+        persistState()
+      } catch (error) {
+        const after = await readVaultText({ vaultPath, relPath: item.path }).catch(() => null)
+        if (after?.ok && digest(after.text) === item.afterHash) item.status = 'done'
+        else item.status = 'pending'
+        batch.phase = 'partial'
+        try { persistState() } catch {}
+        const warnings = ['部分笔记已更新，剩余笔记未处理，可稍后重试：' + (error?.message || error)]
+        await rebuildBatch(batch, warnings)
+        return batchResult(batch, 'partial', warnings)
+      }
+    }
+    const aliases = { ...state.subjectAliases }
+    if (batch.undo) {
+      if (aliases[batch.key] === batch.from) {
+        const old = state.subjectMerge?.oldAlias
+        if (old) aliases[batch.key] = old
+        else delete aliases[batch.key]
+      }
+      delete state.subjectMerge
+    } else aliases[batch.key] = batch.to
+    state.subjectAliases = aliases
+    batch.completed = true
+    batch.phase = 'committed'
+    try {
+      persistState()
+    } catch (error) {
+      batch.completed = false
+      batch.phase = 'partial'
+      return batchResult(batch, 'partial', ['笔记已更新，但保存状态失败：' + (error?.message || error)])
+    }
+    const warnings = []
+    await rebuildBatch(batch, warnings)
+    return batchResult(batch, 'committed', warnings)
+  }
+  async function recover() {
+    await recoverEdit()
+    const batch = state.pendingBatch
+    if (!batch || batch.completed) return
+    return runBatch(batch)
+  }
+  return { recover, commit, runBatch }
 }
 
 // 学科合并只调整归属，不移动文件。记录原来的名单，撤销时不误改后来加入的笔记。
@@ -189,6 +313,23 @@ export async function mergeSubjects({ state, config, vaultPath, edits, rows, reb
   if (!args.apply)
     return { ok: true, token, from, to, titles: candidates.map((r) => r.title), count: changes.length }
   if (args.token !== token) throw new Error('预览后内容已改变，请重新预览')
+  const ctx = typeof state[Symbol.for('seen.storageContext')] === 'function'
+    ? state[Symbol.for('seen.storageContext')]() || {} : {}
+  const batch = {
+    operationId: String(args.operationId || digest(JSON.stringify(['subject-merge-batch', token]))),
+    action: 'subject-merge',
+    libraryId: ctx.libraryId ?? state.libraryId ?? null,
+    generation: ctx.generation ?? null,
+    baseHead: ctx.baseHead ?? null,
+    items: changes.map((c) => ({ noteId: noteKey(c.row), path: c.row.notePath,
+      beforeHash: digest(c.text), afterHash: digest(c.next), versionId: null, status: 'pending' })),
+    completed: false,
+    phase: 'accepted',
+    from, to, undo, key,
+    reason: undo ? '撤销学科合并' : '合并学科',
+  }
+  const previousBatch = state.pendingBatch
+  state.pendingBatch = batch
   if (!undo) {
     state.subjectMerge = {
       from,
@@ -197,29 +338,13 @@ export async function mergeSubjects({ state, config, vaultPath, edits, rows, reb
       oldAlias: state.subjectAliases?.[key] || '',
       at: Date.now(),
     }
-    try {
-      persistState()
-    } catch (e) {
-      state.subjectMerge = prior
-      throw e
-    }
   }
   try {
-    for (const { row, text, next, record } of changes)
-      await edits.commit(row, text, next, record, undo ? '撤销学科合并' : '合并学科')
-    const aliases = { ...state.subjectAliases }
-    if (!undo) aliases[key] = to
-    else {
-      if (aliases[key] === from) {
-        if (prior.oldAlias) aliases[key] = prior.oldAlias
-        else delete aliases[key]
-      }
-      delete state.subjectMerge
-    }
-    state.subjectAliases = aliases
     persistState()
-  } finally {
-    await rebuild({ manualSubjects: [from, to] })
+  } catch (e) {
+    state.pendingBatch = previousBatch
+    state.subjectMerge = prior
+    throw e
   }
-  return { ok: true, count: changes.length }
+  return edits.runBatch(batch)
 }

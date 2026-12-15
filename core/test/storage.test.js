@@ -767,3 +767,137 @@ test('W2.2 旧 operationId 的旧六元素摘要仍被接受，新请求摘要�
   assert.match(partId(op.id, 1), /^[a-f0-9]{64}$/)
   assert.throws(() => operation('grade', { ...args, operationId: 'a'.repeat(64) + ':part:1' }), /内部保留编号/)
 })
+
+
+async function w23MergeFixture(t, count = 6) {
+  const f = await fixture(t)
+  const { state: base, documents: baseDocuments } = sample()
+  const rows = []
+  const documents = new Map()
+  for (let i = 0; i < count; i++) {
+    const path = i === 0 ? notePath : noteRoot + '/笔记/地理/经度' + i + '.md'
+    const id = 'Journey' + String(i).padStart(4, '0')
+    const item = { ...base.subjects.地理.videos[0], notePath: path, title: '经度' + i, videoId: id,
+      url: 'https://www.youtube.com/watch?v=' + id, transcriptPath: '' }
+    rows.push(item)
+    documents.set(path, i === 0 ? baseDocuments.get(notePath) : renderVideoNoteV5({ ...item, noteRoot,
+      reviewCards: [{ question: '这一页讲什么？', answer: '地理知识' }] })
+      .replace('<!-- MANUAL:START -->', '<!-- MANUAL:START -->\n私密手写内容'))
+  }
+  const state = JSON.parse(JSON.stringify(base))
+  state.subjects = { 地理: { createdAt: Date.now(), videos: rows }, 历史: { createdAt: Date.now(), videos: [] } }
+  state.removed = {}
+  state.subjectAliases = {}
+  state.seen = {}
+  delete state.subjectMerge
+  await installFiles(f, documents)
+  await writeFile(join(f.stateDir, 'state.json'), JSON.stringify(state))
+  const api = await f.boot()
+  const offer = await api.storage.prepare('enable')
+  await api.storage.confirm(offer.token)
+  return { f, api, documents, rows }
+}
+
+test('W2.3 第6篇学科合并遇正文冲突返回 partial，重启遇用户新写停止且不覆盖，改正后可续完', async t => {
+  const { parseNoteMarkdown } = await import('../lib/note-check.js')
+  const { f, api, documents, rows } = await w23MergeFixture(t)
+  const previewed = await api.study.write('subject-merge', { from: '地理', to: '历史' })
+  assert.equal(previewed.count, 6)
+  const pending = api.study.write('subject-merge', { from: '地理', to: '历史', apply: true, token: previewed.token })
+  while ((await readFile(join(f.vaultPath, rows[0].notePath), 'utf8')) === documents.get(rows[0].notePath))
+    await new Promise(resolve => setTimeout(resolve, 1))
+  const sixth = rows[5].notePath
+  const modified = documents.get(sixth).replace('私密手写内容', '私密手写内容\n- 2026-12-15 用户新增手写')
+  await writeFile(join(f.vaultPath, sixth), modified)
+  const partial = await pending
+  assert.equal(partial.ok, false)
+  assert.equal(partial.partial, true)
+  assert.equal(partial.changed, 5)
+  assert.equal(partial.remaining, 1)
+  assert.equal(partial.retryable, true)
+  assert.equal(partial.outcome, 'recovery-required')
+  let disk = JSON.parse(await readFile(join(f.stateDir, 'state.json'), 'utf8'))
+  assert.equal(disk.pendingBatch.phase, 'recovery-required')
+  assert.equal(disk.pendingBatch.action, 'subject-merge')
+  assert.equal(disk.pendingBatch.items.length, 6)
+  assert.ok(disk.pendingBatch.libraryId)
+  assert.ok(disk.pendingBatch.generation)
+  assert.ok(disk.pendingBatch.baseHead)
+  assert.equal(disk.pendingBatch.items.filter(item => item.status === 'done').length, 5)
+  assert.equal(disk.subjects.历史.videos.length, 5)
+  assert.equal(parseNoteMarkdown(await readFile(join(f.vaultPath, rows[0].notePath), 'utf8')).subject, '历史')
+  assert.equal(await readFile(join(f.vaultPath, sixth), 'utf8'), modified)
+  const { cp } = await import('node:fs/promises')
+  const copyFrom = async source => {
+    const next = await fixture(t)
+    await cp(source.vaultPath, next.vaultPath, { recursive: true })
+    for (const name of ['state.json', 'storage-device.json']) await cp(join(source.stateDir, name), join(next.stateDir, name))
+    return next
+  }
+  const second = await copyFrom(f)
+  const stopped = await second.boot()
+  assert.equal(stopped.storage.status().mode, 'blocked')
+  assert.match(stopped.storage.status().lastError.message, /批量编辑/)
+  disk = JSON.parse(await readFile(join(second.stateDir, 'state.json'), 'utf8'))
+  assert.equal(disk.pendingBatch.phase, 'recovery-required')
+  assert.equal(await readFile(join(second.vaultPath, sixth), 'utf8'), modified)
+  assert.equal(parseNoteMarkdown(await readFile(join(second.vaultPath, sixth), 'utf8')).subject, '地理')
+  await writeFile(join(second.vaultPath, sixth), documents.get(sixth))
+  const third = await copyFrom(second)
+  const recovered = await third.boot()
+  assert.equal(recovered.storage.status().mode, 'writer')
+  assert.equal(recovered.getHistory().filter(row => row.subject === '历史').length, 6)
+  disk = JSON.parse(await readFile(join(third.stateDir, 'state.json'), 'utf8'))
+  assert.equal(disk.pendingBatch.completed, true)
+  assert.equal(disk.pendingBatch.phase, 'committed')
+  assert.equal(disk.pendingBatch.items.every(item => item.status === 'done'), true)
+  assert.equal(parseNoteMarkdown(await readFile(join(third.vaultPath, sixth), 'utf8')).subject, '历史')
+})
+
+test('W2.3 同步冲突副本在下一次评分前仍被拦截且原进度不动', async t => {
+  const { f, api, offer, documents, row } = await prepareFixture(t)
+  await api.storage.confirm(offer.token)
+  const archive = join(f.vaultPath, noteRoot, '资料/学习记录')
+  const before = await readFile(join(f.stateDir, 'state.json'), 'utf8')
+  const manifest = await readFile(join(archive, '清单.md'), 'utf8')
+  await writeFile(join(archive, '清单 (同步冲突).md'), '意外改写')
+  const [{ cardId }] = readCards(documents.get(notePath), row)
+  await assert.rejects(api.study.write('grade', { notePath, cardId, revision: 3, rating: 'easy' }), /清单/)
+  assert.equal(api.isReadOnly(), true)
+  assert.equal(await readFile(join(f.stateDir, 'state.json'), 'utf8'), before)
+  assert.equal(await readFile(join(archive, '清单.md'), 'utf8'), manifest)
+})
+
+test('W2.3 reflection 的 thoughtDays 随 pendingEdit 原子恢复，不在写原文后单独漂移', async t => {
+  const { writeFileSync } = await import('node:fs')
+  const { editing, reflection } = await import('../lib/note-edits.js')
+  const { noteKey: keyOf, digest: hash } = await import('../lib/note-versions.js')
+  const { state, documents, row } = sample()
+  const f = await fixture(t)
+  await installFiles(f, documents)
+  const statePath = join(f.stateDir, 'state.json')
+  const text = documents.get(notePath)
+  const next = reflection(text, '原子恢复测试')
+  const versions = { async snapshot() { return '1-' + 'a'.repeat(36) } }
+  let calls = 0
+  const persistState = () => {
+    calls += 1
+    if (calls === 2) throw new Error('写盘失败')
+    writeFileSync(statePath, JSON.stringify(state))
+  }
+  const edits = editing({ state, config: { noteRoot }, vaultPath: f.vaultPath, versions, persistState, rebuild: async () => {} })
+  await assert.rejects(edits.commit(row, text, next, row, '写下想法', {
+    learningAfter: { ...state.learning, notes: { [keyOf(row)]: { thoughtDays: ['2026-12-15'] } } },
+  }), /写盘失败/)
+  const disk = JSON.parse(await readFile(statePath, 'utf8'))
+  assert.ok(disk.pendingEdit)
+  assert.deepEqual(disk.pendingEdit.learningAfter.notes[keyOf(row)].thoughtDays, ['2026-12-15'])
+  assert.equal(disk.learning.notes?.[keyOf(row)]?.thoughtDays?.includes('2026-12-15') || false, false)
+  const resumed = editing({ state: disk, config: { noteRoot }, vaultPath: f.vaultPath, versions,
+    persistState: () => writeFileSync(statePath, JSON.stringify(disk)), rebuild: async () => {} })
+  await resumed.recover()
+  const after = JSON.parse(await readFile(statePath, 'utf8'))
+  assert.deepEqual(after.learning.notes[keyOf(row)].thoughtDays, ['2026-12-15'])
+  assert.equal(after.pendingEdit, undefined)
+  assert.equal(hash(await readFile(join(f.vaultPath, notePath), 'utf8')), hash(next))
+})
