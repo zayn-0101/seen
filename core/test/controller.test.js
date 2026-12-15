@@ -1429,3 +1429,52 @@ test('W2.6：ready-to-commit 可取消丢弃候选，committing 不可取消且�
   assert.equal(committingCancel.ok, false)
   assert.equal(committingCancel.code, 'committing')
 })
+
+
+test('W2.2 修复：storage-checking 保护期内启动重建真实执行并恢复派生页（LV-W2-01）', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'seen-w2-startup-rebuild-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const vaultPath = join(root, 'vault')
+  const stateDir = join(root, 'state')
+  const makeCtx = () => {
+    const disposers = []
+    const base = fakeCtx(new Map())
+    const ctx = {
+      ...base,
+      effect: (fn) => { const dispose = fn(); if (typeof dispose === 'function') disposers.push(dispose); return dispose },
+      llm: { ...base.llm, stream: async function* ({ system }) {
+        const reply = system.includes('分类助手')
+          ? { isCourse: true, subject: '测试学科', title: '启动重建' }
+          : { summary: '摘要', keyPoints: ['要点'] }
+        yield { type: 'text-delta', text: JSON.stringify(reply) }
+      } },
+    }
+    return { ctx, disposers }
+  }
+  const first = makeCtx()
+  const a = apply(first.ctx, { vaultPath, stateDir, autoStart: false, exposeController: true,
+    provider: 'fake', model: 'fake-model', enableMnemon: false, fetchContent: false, fetchTranscript: false, openInObsidian: false })
+  await a.ready
+  const scanned = await a.scan({ title: '启动重建', url: 'https://youtu.be/W2StartUp01', transcript: '本地测试字幕文本。' })
+  assert.equal(scanned.ok, true)
+  assert.equal(scanned.outcome, 'committed')
+  const index = join(vaultPath, '视频笔记', '视频索引.md')
+  assert.equal(existsSync(index), true)
+  const offer = await a.storage.prepare('enable')
+  await a.storage.confirm(offer.token)
+  assert.equal(a.storage.status().mode, 'writer')
+  assert.equal(existsSync(index), true)
+  const pollLog = join(stateDir, 'poll.log')
+  const before = (readFileSync(pollLog, 'utf8').match(/rebuild\.pages/g) || []).length
+  for (const dispose of first.disposers) dispose()
+  const second = makeCtx()
+  const b = apply(second.ctx, { vaultPath, stateDir, autoStart: false, exposeController: true,
+    provider: 'fake', model: 'fake-model', enableMnemon: false, fetchContent: false, fetchTranscript: false, openInObsidian: false })
+  await b.ready
+  const status = await b.getStatus()
+  assert.equal(status.readOnly, false)
+  assert.equal(b.storage.status().mode, 'writer')
+  assert.equal(b.storage.status().lastError, null)
+  assert.equal(existsSync(index), true)
+  assert.ok((readFileSync(pollLog, 'utf8').match(/rebuild\.pages/g) || []).length > before, 'storage-checking 保护期内的启动重建应实际执行')
+})
