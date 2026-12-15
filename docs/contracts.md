@@ -989,7 +989,7 @@ export async function rememberVideo({ config, title, subject, summary, keyPoints
 - 服务保存模型设置后同步调用 `setModel({ provider, model })`，后续模型请求和状态快照立即采用新选择。模型和界面设置通过同目录临时文件原子替换，模型配置权限为 `0600`。
 - 自动识别、扫描、重试、重刷和字幕重整共用队列。失败重试跳过冷却，成功后才清理失败记录。批量重刷遇到队满时返回实际完成数和剩余数。
 - `GET /api/status?view=menubar` 返回菜单栏所需的状态和模型配置标志。默认状态接口提供完整快照。
-- `GET /api/update` 缓存最近一次成功查询 24 小时。查询失败返回 HTTP 502，可以立即重试。`force=1` 跳过成功缓存，并发检查共享请求。
+- `GET /api/update` 缓存最近一次成功查询 24 小时。优先对 GitHub 的 `zayn-0101/seen/releases/latest` 发 HEAD 请求，仅接受该仓库正式发布路径下的有效版本标签，不跟随跳转。无法确认时改查本仓库 Releases API，不跟随 API 重定向。发布链接一律由本仓库地址和已校验的标签构造。API 返回 403 或 429 时，按 `Retry-After` 或剩余额度为零时的 `X-RateLimit-Reset` 暂停使用 API，缺少时间时等待一分钟。冷却期满后，下次需要时恢复查询。两种方式均无法确认时返回 HTTP 502，保留上次成功结果。`force=1` 跳过成功缓存，可立即重查发布页，并发检查共享请求。
 - `getReviews()` 返回 `collectReviews(getHistory())` 的到期队列与统计；`recordReview({ notePath, rating })` 先写 `pendingReviews` 落盘，再更新笔记里的 `review`（format 5 为 seen-meta，format 4 为 frontmatter）与 state。首次落盘失败返回 `{ ok:false, stateSaved:false, retryable:true }`，服务端按失败返回 400，且不碰笔记；笔记更新成功但最终 state 落盘失败时返回 `{ ok:false, partial:true, stateSaved:false, retryable:true }`，保留 pending 供下次启动恢复。
 - `setNoteType({ notePath, contentType })`：`contentType='auto'` 解锁并保留当前类型，其余必须是 8 类之一。先查同篇是否在队列中（`processQueue.busy`），再用 `updateNoteType` 只改笔记类型字段，更新 state 后保存并重建索引。笔记写入成功但 `save()` 失败时返回 `ok:true, stateSaved:false, warnings`，不回滚笔记；下次启动从 seen-meta 恢复。错误码：`missing-note-path` / `invalid-type` / `note-not-found` / `note-format-unsupported` / `busy` / `read-only`。`POST /api/note-type` 的 body 是 `{ notePath, contentType }`，成功返回 `snapshot + result`；400（参数）、404（笔记不存在）、409（旧格式/忙/只读）。
 - `saved` 事件 payload 带 `contentType` / `contentTypeDisplay` / `contentTypeLocked`，面板据此立即显示类型，不用等快照重绘。

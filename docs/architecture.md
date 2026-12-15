@@ -77,7 +77,7 @@
 ```
 浏览器 http://127.0.0.1:4780
   ├─ GET  /api/status     状态、前台、历史、LLM 健康（?view=menubar 返回精简状态）
-  ├─ GET  /api/update     检查最新版本（?force=1 跳过 24 小时缓存）
+  ├─ GET  /api/update     先查 GitHub 发布页，再按需查 API（?force=1 跳过成功缓存）
   ├─ GET  /api/events     SSE：foreground / detected / fetching /
   │                       content / classified / transcript /
   │                       summarizing / summarized / saved / error

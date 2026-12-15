@@ -283,29 +283,69 @@ if (ui.started && !engine.isReadOnly()) {
   if (!result.ok) log('自动启动轮询失败：' + result.message)
 }
 
-// ---- 版本与更新检查（每天最多一次，可用 SEEN_DISABLE_UPDATE_CHECK=1 关闭）----
+// ---- 版本与更新检查（成功缓存 24 小时，可用 SEEN_DISABLE_UPDATE_CHECK=1 关闭）----
 const APP_VERSION = JSON.parse(await readFile(join(here, '..', 'package.json'), 'utf8')).version
 const UPDATE_REPO = 'zayn-0101/seen'
 const UPDATE_DISABLED = process.env.SEEN_DISABLE_UPDATE_CHECK === '1'
+const RELEASES = 'https://github.com/' + UPDATE_REPO + '/releases'
+const UPDATE_AGENT = 'seen/' + APP_VERSION
 let updateInfo = { checkedAt: 0, latest: '', url: '', available: false }
-
 let checkingUpdate = null
+let apiRetryAt = 0
+
+function releaseTag(value) {
+  return typeof value === 'string' && /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/i.test(value)
+    ? value : null
+}
+
+// 只读官方跳转，不下载页面、不跟随跳转，也不占用 REST API 的匿名额度。
+async function pageTag() {
+  const page = RELEASES + '/latest'
+  const res = await fetch(page, {
+    method: 'HEAD', redirect: 'manual', headers: { 'User-Agent': UPDATE_AGENT },
+    signal: AbortSignal.timeout(3000),
+  })
+  const location = res.headers.get('location')
+  if (!location || ![301, 302, 303, 307, 308].includes(res.status)) return null
+  const target = new URL(location, page).href
+  const prefix = RELEASES + '/tag/'
+  return target.startsWith(prefix) ? releaseTag(target.slice(prefix.length)) : null
+}
+
+function rateLimitReset(headers) {
+  const now = Date.now()
+  const retry = headers.get('retry-after')
+  const after = /^\d+$/.test(retry) ? now + Number(retry) * 1000 : Date.parse(retry)
+  if (Number.isFinite(after) && after > now) return after
+  const reset = Number(headers.get('x-ratelimit-reset')) * 1000
+  if (headers.get('x-ratelimit-remaining') === '0' && Number.isFinite(reset) && reset > now) return reset
+  return now + 60000
+}
+
+async function apiTag() {
+  if (Date.now() < apiRetryAt) throw new Error('GitHub API 暂时限流，请稍后重试')
+  const res = await fetch('https://api.github.com/repos/' + UPDATE_REPO + '/releases/latest', {
+    redirect: 'error',
+    headers: { 'User-Agent': UPDATE_AGENT, Accept: 'application/vnd.github+json' },
+    signal: AbortSignal.timeout(5000),
+  })
+  if (!res.ok) {
+    if (res.status === 403 || res.status === 429) apiRetryAt = rateLimitReset(res.headers)
+    await res.body?.cancel()
+    throw new Error('GitHub Releases 返回 HTTP ' + res.status)
+  }
+  return releaseTag((await res.json())?.tag_name)
+}
 
 async function fetchUpdate() {
-  const res = await fetch('https://api.github.com/repos/' + UPDATE_REPO + '/releases/latest', {
-    headers: { 'User-Agent': 'seen/' + APP_VERSION, Accept: 'application/vnd.github+json' },
-    signal: AbortSignal.timeout(8000),
-  })
-  if (!res.ok) throw new Error('GitHub Releases 返回 HTTP ' + res.status)
-  const data = await res.json()
-  const latest = String(data?.tag_name || '').replace(/^v/i, '')
-  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(latest)) {
-    throw new Error('GitHub Releases 未返回有效的版本号')
-  }
+  const page = await pageTag().catch(() => null)
+  const tag = page ?? await apiTag()
+  if (!tag) throw new Error('GitHub Releases 未返回有效的版本号')
+  const latest = tag.replace(/^v/i, '')
   updateInfo = {
     checkedAt: Date.now(),
     latest,
-    url: String(data.html_url || ('https://github.com/' + UPDATE_REPO + '/releases')),
+    url: RELEASES + '/tag/' + tag,
     available: compareVersions(latest, APP_VERSION) > 0,
   }
   return updateInfo

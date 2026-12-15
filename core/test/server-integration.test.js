@@ -12,7 +12,7 @@ import { renderVideoNoteV5 } from '../lib/render.js'
 const serverEntry = resolve(dirname(fileURLToPath(import.meta.url)), '../../server/index.js')
 const fixtureKey = 'fixture-key-do-not-use'
 
-async function startFixture({ video = true, videoCount = 1, locked = false, release, envModel = false, orphan = false, damaged = false, mnemon = null, pendingCandidates = null, ui = null } = {}) {
+async function startFixture({ video = true, videoCount = 1, locked = false, release, envModel = false, orphan = false, damaged = false, releasePage, mnemon = null, pendingCandidates = null, ui = null } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'seen-server-test-'))
   const vault = join(root, 'vault')
   const stateDir = join(root, 'state')
@@ -30,6 +30,11 @@ async function startFixture({ video = true, videoCount = 1, locked = false, rele
 
   const modelRequests = []
   const modelServer = createServer(async (req, res) => {
+    if (req.url === '/release-page') {
+      if (releasePage) return releasePage(req, res)
+      res.writeHead(503)
+      return res.end()
+    }
     if (req.url === '/releases/latest' && release) return release(req, res)
     const chunks = []
     for await (const chunk of req) chunks.push(chunk)
@@ -83,8 +88,11 @@ cp.execFile = (bin, args, options, done) => {
 }
 if (process.env.SEEN_TEST_RELEASE) {
   const originalFetch = globalThis.fetch
-  globalThis.fetch = (input, options) => originalFetch(
-    String(input) === 'https://api.github.com/repos/zayn-0101/seen/releases/latest' ? process.env.SEEN_TEST_RELEASE : input, options)
+  globalThis.fetch = (input, options) => {
+    if (String(input) === 'https://api.github.com/repos/zayn-0101/seen/releases/latest') input = process.env.SEEN_TEST_RELEASE
+    if (String(input) === 'https://github.com/zayn-0101/seen/releases/latest') input = new URL('/release-page', process.env.SEEN_TEST_RELEASE)
+    return originalFetch(input, options)
+  }
 }
 const createServer = http.createServer
 http.createServer = function (...args) {
@@ -327,6 +335,79 @@ test('菜单栏状态请求省略笔记和事件，默认接口仍提供完整�
   assert.equal(compact.llm.configured, full.llm.configured)
 })
 
+test('优先读取官方发布页，拒绝外站和其他仓库，API 限流时仍能手动检查', async t => {
+  let location = 'https://github.com/zayn-0101/seen/releases/tag/v12.0.1'
+  let limited = false
+  let apiCalls = 0
+  const methods = []
+  const f = await startFixture({
+    releasePage(req, res) {
+      methods.push(req.method)
+      res.writeHead(302, { Location: location })
+      res.end()
+    },
+    release(_req, res) {
+      apiCalls++
+      if (limited) {
+        res.writeHead(403, { 'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset': String(Math.ceil(Date.now() / 1000) + 120) })
+        return res.end()
+      }
+      res.end(JSON.stringify({ tag_name: 'v12.0.2', html_url: 'https://example.org/other' }))
+    },
+  })
+  t.after(() => f.stop())
+  const query = (force = true) => fetch(f.base + '/api/update' + (force ? '?force=1' : ''))
+  const first = await (await query(false)).json()
+  assert.equal(first.latest, '12.0.1')
+  assert.equal(first.url, location)
+  assert.equal(first.available, true)
+  assert.deepEqual(methods, ['HEAD'])
+  assert.equal(apiCalls, 0)
+
+  for (location of ['https://example.org/zayn-0101/seen/releases/tag/v99.0.0',
+    '/someone/seen/releases/tag/v99.0.0', '/zayn-0101/seen/releases/tag/not-a-version']) {
+    const result = await (await query()).json()
+    assert.equal(result.latest, '12.0.2')
+    assert.equal(result.url, 'https://github.com/zayn-0101/seen/releases/tag/v12.0.2')
+  }
+  limited = true
+  assert.equal((await query()).status, 502)
+  assert.equal((await query()).status, 502)
+  assert.equal(apiCalls, 4)
+  assert.equal((await (await query(false)).json()).latest, '12.0.2')
+  location = '/zayn-0101/seen/releases/tag/v12.0.3'
+  assert.equal((await (await query()).json()).latest, '12.0.3')
+  assert.equal(apiCalls, 4)
+})
+
+test('发布页不可用时按 Retry-After 恢复 API 检查，不跟随 API 跳转', async t => {
+  let calls = 0
+  const f = await startFixture({
+    release(_req, res) {
+      calls++
+      if (calls === 1) {
+        res.writeHead(429, { 'Retry-After': '1' })
+        return res.end()
+      }
+      if (calls === 2) {
+        res.writeHead(302, { Location: '/releases/latest' })
+        return res.end()
+      }
+      res.end(JSON.stringify({ tag_name: 'v12.0.4' }))
+    },
+  })
+  t.after(() => f.stop())
+  const query = () => fetch(f.base + '/api/update?force=1')
+  assert.equal((await query()).status, 502)
+  assert.equal((await query()).status, 502)
+  assert.equal(calls, 1)
+  await new Promise(resolve => setTimeout(resolve, 1100))
+  assert.equal((await query()).status, 502)
+  assert.equal(calls, 2)
+  assert.equal((await (await query()).json()).latest, '12.0.4')
+  assert.equal(calls, 3)
+})
+
 test('更新检查失败可以立即重试，并发检查共享结果，只缓存成功响应', async t => {
   let calls = 0
   let reply = () => ({ status: 503, data: {} })
@@ -357,6 +438,8 @@ test('更新检查失败可以立即重试，并发检查共享结果，只缓�
   assert.equal(calls, before + 1)
   reply = () => ({ status: 429, data: {} })
   assert.equal((await query(true)).status, 502)
+  assert.equal((await query(true)).status, 502)
+  assert.equal(calls, before + 2)
   assert.equal((await (await query()).json()).latest, '12.0.1')
 })
 
