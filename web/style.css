@@ -146,6 +146,40 @@ a { color: inherit; }
 .toggle:disabled, .toggle:disabled:hover { color: var(--muted); background: var(--surface-soft); border-color: var(--line); }
 .toggle:disabled .toggle-dot { background: transparent; box-shadow: inset 0 0 0 1.5px var(--faint); }
 
+/* W2.7：全局顶栏后台任务进度与恢复提示。 */
+.task-bar {
+  display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+  flex: 1 1 100%; min-width: 0; padding-top: 2px; color: var(--muted); font-size: 11.5px;
+}
+.task-state {
+  display: inline-flex; align-items: center; min-height: 26px; padding: 3px 9px;
+  border-radius: 999px; background: var(--amber-soft); color: var(--amber); font-weight: 600; white-space: nowrap;
+}
+.task-title { min-width: 0; max-width: 24vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+.task-stage { white-space: nowrap; color: var(--muted); }
+.task-cancel, .task-dismiss {
+  min-height: 28px; padding: 0 10px; border: 1px solid var(--line-strong); border-radius: 8px;
+  background: var(--surface); color: var(--ink); font: inherit; font-weight: 600; cursor: pointer;
+}
+.task-cancel:hover, .task-dismiss:hover { border-color: var(--focus); }
+.task-cancel:disabled { opacity: .5; cursor: not-allowed; }
+.task-cancel[data-state="committing"] { color: var(--amber); border-color: var(--amber); cursor: help; }
+.task-notice {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 10px;
+  margin: 12px clamp(24px, 4.2vw, 64px) 0; padding: 11px 14px;
+  border: 1px solid rgba(136, 82, 11, .22); border-radius: 11px;
+  background: var(--amber-soft); color: var(--amber); font-size: 12.5px; line-height: 1.65;
+}
+.task-notice[data-state="recovery-required"] { background: var(--red-soft); color: var(--red); border-color: rgba(180, 50, 40, .28); }
+.task-notice strong { font-weight: 700; }
+.task-notice .task-guidance { flex-basis: 100%; margin: 0; }
+.task-notice .task-warning { flex-basis: 100%; margin: 0; font-size: 12px; }
+.task-notice .task-dismiss { margin-left: auto; flex: none; }
+@media (max-width: 650px) {
+  .task-title { max-width: 40vw; }
+  .task-notice { margin-inline: 16px; }
+}
+
 .app { max-width: 1440px; margin: 0 auto; padding: 44px clamp(24px, 4.2vw, 64px) 30px; }
 .intro { margin-bottom: 38px; }
 .capture-title { display: flex; align-items: center; flex-wrap: wrap; gap: 9px 16px; }

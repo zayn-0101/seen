@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 /// 仅接收本机服务提供的两组 sRGB 色值。旧版服务没有此字段。
 struct PanelAppearance {
@@ -50,6 +51,141 @@ struct ServiceStatus {
     var llmModel = ""
     var llmDetail = ""
     var llmSource = ""
+    var tasks: [ServiceTask] = []
+}
+
+/// W2.7 后台整理任务快照（来自 task SSE 事件或 status.tasks）。
+struct ServiceTask: Equatable {
+    let taskId: String
+    let state: String
+    let title: String
+    let source: String
+    let outcome: String
+    let notePath: String?
+    let warnings: [String]
+    let message: String
+    let createdAt: Double
+    let updatedAt: Double
+    let guidance: String
+
+    static let terminalStates: Set<String> = ["committed", "unchanged", "partial", "cancelled", "failed", "recovery-required"]
+
+    var isActive: Bool { !ServiceTask.terminalStates.contains(state) }
+
+    var stateLabel: String {
+        switch state {
+        case "queued": return "排队中"
+        case "preparing": return "准备中"
+        case "ready-to-commit": return "待提交"
+        case "committing": return "提交中"
+        case "committed": return "已完成"
+        case "unchanged": return "无变化"
+        case "cancelled": return "已取消"
+        case "failed": return "失败"
+        case "partial": return "部分完成 · 请核对"
+        case "recovery-required": return "需要恢复 · 请勿重试"
+        default: return state
+        }
+    }
+
+    var guidanceText: String? {
+        if !guidance.isEmpty { return guidance }
+        if state == "recovery-required" {
+            return "笔记正文已写入，但学习档案提交失败。请按恢复指引确认并修复学习档案；恢复完成前不要再次写入，也不要把本任务当普通失败自动重试。"
+        }
+        if state == "partial" {
+            return "任务产生了部分可观察副作用：请先检查已经写入的笔记和状态，再决定是否继续。系统不会自动重试。"
+        }
+        return nil
+    }
+
+    init?(_ data: Any?) {
+        guard let value = data as? [String: Any],
+              let taskId = value["taskId"] as? String, !taskId.isEmpty,
+              let state = value["state"] as? String else { return nil }
+        self.taskId = taskId
+        self.state = state
+        self.title = value["title"] as? String ?? ""
+        self.source = value["source"] as? String ?? ""
+        self.outcome = value["outcome"] as? String ?? ""
+        self.notePath = value["notePath"] as? String
+        self.warnings = value["warnings"] as? [String] ?? []
+        self.message = value["message"] as? String ?? ""
+        self.createdAt = (value["createdAt"] as? NSNumber)?.doubleValue ?? 0
+        self.updatedAt = (value["updatedAt"] as? NSNumber)?.doubleValue ?? 0
+        let recovery = value["recovery"] as? [String: Any]
+        self.guidance = recovery?["guidance"] as? String ?? ""
+    }
+}
+
+/// 菜单栏侧的任务状态中心：消费 task/stats SSE，也接收 5 秒刷新带来的 status.tasks。
+final class TaskCenter: ObservableObject, @unchecked Sendable {
+    static let shared = TaskCenter()
+
+    @Published private(set) var activeTasks: [ServiceTask] = []
+    @Published private(set) var notice: ServiceTask?
+    @Published private(set) var statLines: [String: String] = [:]
+    @Published var actionMessage: String?
+
+    private var activeById: [String: ServiceTask] = [:]
+    private var attached = false
+
+    func markAttached() -> Bool {
+        if attached { return false }
+        attached = true
+        return true
+    }
+
+    func ingest(_ event: [String: Any]) {
+        guard let type = event["type"] as? String else { return }
+        if type == "task", let task = ServiceTask(event["data"]) {
+            DispatchQueue.main.async { self.apply(task) }
+            return
+        }
+        if type == "stats", let data = event["data"] as? [String: Any],
+           let taskId = data["taskId"] as? String {
+            var parts: [String] = []
+            if let stage = data["stage"] as? String, !stage.isEmpty { parts.append("阶段：" + stage) }
+            if let elapsed = (data["elapsedMs"] as? NSNumber)?.intValue, elapsed > 0 { parts.append(String(elapsed) + " ms") }
+            if let outcome = data["outcome"] as? String, !outcome.isEmpty { parts.append("结果：" + outcome) }
+            let line = parts.joined(separator: " · ")
+            DispatchQueue.main.async { self.statLines[taskId] = line }
+        }
+    }
+
+    private func apply(_ task: ServiceTask) {
+        if task.isActive {
+            activeById[task.taskId] = task
+            if notice != nil { notice = nil }
+            actionMessage = nil
+        } else {
+            activeById.removeValue(forKey: task.taskId)
+            if task.state == "partial" || task.state == "recovery-required" { notice = task }
+        }
+        activeTasks = activeById.values.sorted { $0.createdAt < $1.createdAt }
+    }
+
+    func sync(from tasks: [ServiceTask]) {
+        activeById = Dictionary(uniqueKeysWithValues: tasks.filter { $0.isActive }.map { ($0.taskId, $0) })
+        activeTasks = activeById.values.sorted { $0.createdAt < $1.createdAt }
+    }
+
+    func statLine(for taskId: String) -> String { statLines[taskId] ?? "" }
+
+    func dismissNotice() { notice = nil }
+
+    func cancel(_ taskId: String) async {
+        do {
+            let message = try await API.cancelTask(taskId)
+            DispatchQueue.main.async {
+                self.actionMessage = message
+                self.activeById.removeValue(forKey: taskId)
+                self.activeTasks = self.activeById.values.sorted { $0.createdAt < $1.createdAt }
+            }
+        } catch {
+            DispatchQueue.main.async { self.actionMessage = error.localizedDescription }
+        }
+    }
 }
 
 enum ServiceError: LocalizedError {
@@ -100,6 +236,16 @@ enum API {
         } catch {
             throw ServiceError.unreachable(error.localizedDescription)
         }
+    }
+
+    static func cancelTask(_ taskId: String) async throws -> String {
+        let body = try JSONSerialization.data(withJSONObject: ["taskId": taskId])
+        let req = request(path: "/api/queue/cancel", method: "POST", body: body)
+        let (data, response) = try await URLSession.shared.data(for: req)
+        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        guard let http = response as? HTTPURLResponse else { throw ServiceError.badResponse("取消任务失败") }
+        if http.statusCode == 200 { return object["message"] as? String ?? "整理任务已取消" }
+        throw ServiceError.badResponse(object["message"] as? String ?? object["error"] as? String ?? "无法取消任务")
     }
 
     static func setStarted(_ started: Bool) async throws {
@@ -194,6 +340,9 @@ enum API {
                 guard let name = item["subject"] as? String, let count = item["videos"] as? Int else { return nil }
                 return (name, count)
             }
+        }
+        if let tasks = status["tasks"] as? [[String: Any]] {
+            result.tasks = tasks.compactMap { ServiceTask($0) }
         }
         return result
     }

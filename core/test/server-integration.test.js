@@ -12,7 +12,7 @@ import { renderVideoNoteV5 } from '../lib/render.js'
 const serverEntry = resolve(dirname(fileURLToPath(import.meta.url)), '../../server/index.js')
 const fixtureKey = 'fixture-key-do-not-use'
 
-async function startFixture({ video = true, videoCount = 1, locked = false, release, envModel = false, orphan = false, damaged = false, releasePage, mnemon = null, pendingCandidates = null, ui = null, modelsStatus = 200 } = {}) {
+async function startFixture({ video = true, videoCount = 1, locked = false, release, envModel = false, orphan = false, damaged = false, releasePage, mnemon = null, pendingCandidates = null, ui = null, modelsStatus = 200, seen = null, blockExec = false, holdBili = false, fakeBili = false, autoModel = false, faultStage = null, faultDelayMs = 0, failStateSave = false, faultSkip = 0 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'seen-server-test-'))
   const vault = join(root, 'vault')
   const stateDir = join(root, 'state')
@@ -45,7 +45,16 @@ async function startFixture({ video = true, videoCount = 1, locked = false, rele
       return res.end(JSON.stringify({ error: { message: 'models endpoint unavailable' } }))
     }
     res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify({ data: [{ id: 'fixture-model' }], choices: [{ message: { content: 'ok' } }] }))
+    let content = 'ok'
+    if (autoModel && !req.url.endsWith('/models')) {
+      const prompt = Array.isArray(body.messages) ? body.messages.map(item => String(item?.content || '')).join('\n') : ''
+      if (prompt.includes('分类助手') || prompt.includes('是否值得整理为知识笔记')) {
+        content = JSON.stringify({ isCourse: true, subject: '计算机', title: 'W2.7 测试视频', keywords: ['测试', '知识'], confidence: 0.9 })
+      } else {
+        content = JSON.stringify({ summary: '这是一段用于验证提交的测试总结。', keyPoints: [{ title: '测试要点', points: [{ text: '测试知识点' }] }] })
+      }
+    }
+    res.end(JSON.stringify({ data: [{ id: 'fixture-model' }], choices: [{ message: { content } }] }))
   })
   modelServer.listen(0, '127.0.0.1')
   await once(modelServer, 'listening')
@@ -62,6 +71,7 @@ async function startFixture({ video = true, videoCount = 1, locked = false, rele
     initialState.subjects = { 示例: { videos } }
   }
   if (pendingCandidates) initialState.pendingCandidates = pendingCandidates
+  if (seen) initialState.seen = seen
   if (Object.keys(initialState).length) await writeFile(join(stateDir, 'state.json'), JSON.stringify(initialState))
   if (orphan) {
     await mkdir(join(vault, '视频笔记'), { recursive: true })
@@ -86,9 +96,16 @@ os.homedir = () => process.env.SEEN_TEST_ROOT
 const cp = require('node:child_process')
 const execFile = cp.execFile
 cp.execFile = (bin, args, options, done) => {
-  if (bin !== 'open') return execFile(bin, args, options, done)
-  require('node:fs').appendFileSync(process.env.SEEN_TEST_ROOT + '/open.jsonl', JSON.stringify(args) + '\\n')
-  done(null, '', '')
+  if (bin === 'open') {
+    require('node:fs').appendFileSync(process.env.SEEN_TEST_ROOT + '/open.jsonl', JSON.stringify(args) + '\\n')
+    return done(null, '', '')
+  }
+  if (process.env.SEEN_TEST_BLOCK_EXEC === '1') {
+    const error = new Error('test blocked exec')
+    if (typeof options === 'function') return options(error)
+    return done(error, '', '')
+  }
+  return execFile(bin, args, options, done)
 }
 if (process.env.SEEN_TEST_RELEASE) {
   const originalFetch = globalThis.fetch
@@ -96,6 +113,60 @@ if (process.env.SEEN_TEST_RELEASE) {
     if (String(input) === 'https://api.github.com/repos/zayn-0101/seen/releases/latest') input = process.env.SEEN_TEST_RELEASE
     if (String(input) === 'https://github.com/zayn-0101/seen/releases/latest') input = new URL('/release-page', process.env.SEEN_TEST_RELEASE)
     return originalFetch(input, options)
+  }
+}
+if (process.env.SEEN_TEST_HOLD_BILI === '1') {
+  const baseFetch = globalThis.fetch
+  globalThis.fetch = (input, options) => {
+    if (/bilibili\.com|b23\.tv|hdslb\.com/.test(String(input))) return new Promise(() => {})
+    return baseFetch(input, options)
+  }
+}
+if (process.env.SEEN_TEST_FAKE_BILI === '1') {
+  const baseFetch = globalThis.fetch
+  const asJson = (value) => new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json' } })
+  globalThis.fetch = (input, options) => {
+    const url = String(input)
+    if (url.includes('api.bilibili.com/x/frontend/finger/spi')) return Promise.resolve(asJson({ code: 0, data: { b_3: 'test-buvid' } }))
+    if (url.includes('api.bilibili.com/x/web-interface/view')) return Promise.resolve(asJson({ code: 0, data: { bvid: 'BV1xx411c7mD', aid: 12345, cid: 23456, pages: [{ cid: 23456, page: 1, part: '', duration: 300 }], title: 'W2.7 测试视频', desc: '一段用于测试的科普描述', duration: 300, pubdate: 1700000000, tname: '知识', tid: 36, owner: { name: '测试UP' }, stat: { danmaku: 1, reply: 0 }, subtitle: { list: [{ lan: 'zh-CN', lan_doc: '中文', subtitle_url: 'https://i0.hdslb.com/sub.json' }] } } }))
+    if (url.includes('api.bilibili.com/x/tag/archive/tags')) return Promise.resolve(asJson({ code: 0, data: [{ tag_name: '测试' }] }))
+    if (url.includes('api.bilibili.com/x/player/')) return Promise.resolve(asJson({ code: 0, data: { need_login_subtitle: false, subtitle: { subtitles: [] }, view_points: [] } }))
+    if (url.includes('comment.bilibili.com')) return Promise.resolve(new Response('<i><d>测试弹幕</d></i>', { status: 200, headers: { 'content-type': 'text/xml' } }))
+    if (url.includes('api.bilibili.com/x/v2/reply')) return Promise.resolve(asJson({ code: 0, data: { replies: [], page: { count: 0 } } }))
+    if (url.includes('i0.hdslb.com/sub.json')) return Promise.resolve(asJson({ body: [{ from: 0, to: 1, content: '这是一段测试字幕内容' }, { from: 1, to: 2, content: '用于验证完整提交流程' }] }))
+    if (url.includes('bilibili.com') || url.includes('hdslb.com')) return Promise.resolve(asJson({ code: 0, data: {} }))
+    return baseFetch(input, options)
+  }
+}
+if (process.env.SEEN_TEST_FAULT_STAGE) {
+  const faultStage = process.env.SEEN_TEST_FAULT_STAGE
+  const faultDelay = Number(process.env.SEEN_TEST_FAULT_DELAY_MS || 0)
+  const faultSkip = Number(process.env.SEEN_TEST_FAULT_SKIP || 0)
+  let faultCalls = 0
+  Object.defineProperty(Object.prototype, Symbol.for('seen.test.fault'), {
+    configurable: true,
+    value: async (stage) => {
+      if (stage !== faultStage) return
+      faultCalls += 1
+      if (faultCalls <= faultSkip) return
+      if (faultDelay > 0) await new Promise(resolve => setTimeout(resolve, faultDelay))
+      throw new Error('测试注入故障：' + stage)
+    },
+  })
+}
+if (process.env.SEEN_TEST_FAIL_STATE_SAVE === '1') {
+  const fs = require('node:fs')
+  const originalRenameSync = fs.renameSync
+  let tripped = false
+  fs.renameSync = (from, to) => {
+    if (!tripped && String(to).endsWith('state.json') && String(from).includes('.tmp.')) {
+      const content = fs.readFileSync(from, 'utf8')
+      if (content.includes('W2.7 测试视频.md') && content.includes('"processed": 1')) {
+        tripped = true
+        throw new Error('test injected state save failure')
+      }
+    }
+    return originalRenameSync(from, to)
   }
 }
 const createServer = http.createServer
@@ -123,6 +194,11 @@ syncBuiltinESMExports()
       ...(release ? { SEEN_TEST_RELEASE: modelBase + '/releases/latest' } : { SEEN_DISABLE_UPDATE_CHECK: '1' }),
       SEEN_DISABLE_NOTIFY: '1', SEEN_DISABLE_MNEMON: !mnemon || mnemon.disabled ? '1' : '0',
       ...(mnemon ? { PATH: bin + ':' + process.env.PATH } : {}),
+      ...(blockExec ? { SEEN_TEST_BLOCK_EXEC: '1' } : {}),
+      ...(holdBili ? { SEEN_TEST_HOLD_BILI: '1' } : {}),
+      ...(fakeBili ? { SEEN_TEST_FAKE_BILI: '1' } : {}),
+      ...(faultStage ? { SEEN_TEST_FAULT_STAGE: faultStage, SEEN_TEST_FAULT_DELAY_MS: String(faultDelayMs), SEEN_TEST_FAULT_SKIP: String(faultSkip) } : {}),
+      ...(failStateSave ? { SEEN_TEST_FAIL_STATE_SAVE: '1' } : {}),
     },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   })
@@ -825,4 +901,246 @@ test('GET /api/events?view=menubar 只推精简快照首包', async t => {
   t.diagnostic('SSE 完整首包 ' + fullBytes + ' 字节，menubar 首包 ' + compactBytes + ' 字节')
   await compact.close()
   await full.close()
+})
+
+
+test('W2.7：异步受理立即 202，并推送完整 task 终态', async t => {
+  const f = await startFixture()
+  t.after(() => f.stop())
+  const stream = await openEventStream(f.base + '/api/events')
+  t.after(() => stream.close())
+  await stream.waitFor(event => event.type === 'snapshot')
+
+  const missing = await post(f.base, '/api/queue/accept', {})
+  assert.equal(missing.status, 400)
+  const missingBody = await missing.json()
+  assert.equal(missingBody.ok, false)
+  assert.equal(missingBody.code, 'invalid-input')
+
+  const badType = await post(f.base, '/api/queue/accept', { url: 42 })
+  assert.equal(badType.status, 400)
+  assert.equal((await badType.json()).code, 'invalid-input')
+
+  const acceptedResponse = await post(f.base, '/api/queue/accept', { url: 'https://example.com/not-a-video', title: '未知来源测试' })
+  assert.equal(acceptedResponse.status, 202)
+  const accepted = await acceptedResponse.json()
+  assert.deepEqual(Object.keys(accepted).sort(), ['accepted', 'ok', 'state', 'taskId'])
+  assert.equal(accepted.ok, true)
+  assert.equal(accepted.accepted, true)
+  assert.equal(accepted.state, 'queued')
+  assert.match(accepted.taskId, /^task-/)
+
+  const terminal = await stream.waitFor(event => event.type === 'task' && event.data?.taskId === accepted.taskId && event.data.state === 'failed')
+  assert.equal(terminal.data.state, 'failed')
+  assert.equal(terminal.data.outcome, 'failed')
+  assert.equal(terminal.data.notePath, null)
+  assert.equal(Array.isArray(terminal.data.warnings), true)
+  assert.match(terminal.data.message, /无法识别视频来源/)
+  assert.equal(typeof terminal.data.createdAt, 'number')
+  assert.equal(typeof terminal.data.updatedAt, 'number')
+  assert.equal(typeof terminal.at, 'number')
+  assert.deepEqual(Object.keys(terminal.data).sort(), [
+    'automatic', 'createdAt', 'key', 'message', 'notePath', 'outcome', 'source', 'state', 'stats', 'taskId', 'title', 'updatedAt', 'warnings',
+  ])
+
+  const detail = await (await fetch(f.base + '/api/tasks/' + accepted.taskId)).json()
+  assert.equal(detail.ok, true)
+  assert.equal(detail.task.taskId, accepted.taskId)
+  assert.equal(detail.task.state, 'failed')
+  assert.equal(detail.task.recovery, undefined)
+  const list = await (await fetch(f.base + '/api/tasks')).json()
+  assert.equal(list.ok, true)
+  assert.equal(list.activeCount, 0)
+  assert.ok(list.tasks.some(task => task.taskId === accepted.taskId && task.state === 'failed'))
+})
+
+test('W2.7：queued 与 preparing 可取消，取消后无 saved 事件、无历史，menubar 快照带活跃任务', async t => {
+  const f = await startFixture({ blockExec: true, holdBili: true })
+  t.after(() => f.stop())
+  const initial = await (await fetch(f.base + '/api/status')).json()
+  const initialHistory = initial.history.length
+  const stream = await openEventStream(f.base + '/api/events')
+  t.after(() => stream.close())
+  await stream.waitFor(event => event.type === 'snapshot')
+
+  const invalid = await post(f.base, '/api/queue/cancel', {})
+  assert.equal(invalid.status, 400)
+  assert.equal((await invalid.json()).code, 'invalid-task-id')
+  const absent = await post(f.base, '/api/queue/cancel', { taskId: 'task-does-not-exist' })
+  assert.equal(absent.status, 404)
+  assert.equal((await absent.json()).code, 'task-not-found')
+
+  const firstResponse = await post(f.base, '/api/queue/accept', { url: 'https://www.bilibili.com/video/BV1xx411c7mD', title: '准备中取消' })
+  assert.equal(firstResponse.status, 202)
+  const first = await firstResponse.json()
+  await stream.waitFor(event => event.type === 'task' && event.data?.taskId === first.taskId && event.data.state === 'preparing')
+
+  const secondResponse = await post(f.base, '/api/queue/accept', { url: 'https://www.bilibili.com/video/BV1xx411c7mE', title: '排队中取消' })
+  assert.equal(secondResponse.status, 202)
+  const second = await secondResponse.json()
+  const secondDetail = await (await fetch(f.base + '/api/tasks/' + second.taskId)).json()
+  assert.equal(secondDetail.task.state, 'queued')
+
+  const menubar = await (await fetch(f.base + '/api/status?view=menubar')).json()
+  assert.equal(menubar.status.tasks.length, 2)
+  assert.equal(menubar.status.tasks.find(task => task.taskId === first.taskId).state, 'preparing')
+  assert.equal(menubar.status.tasks.find(task => task.taskId === second.taskId).state, 'queued')
+
+  const cancelSecond = await post(f.base, '/api/queue/cancel', { taskId: second.taskId })
+  assert.equal(cancelSecond.status, 200)
+  const cancelSecondBody = await cancelSecond.json()
+  assert.equal(cancelSecondBody.ok, true)
+  assert.equal(cancelSecondBody.state, 'cancelled')
+  await stream.waitFor(event => event.type === 'task' && event.data?.taskId === second.taskId && event.data.state === 'cancelled')
+
+  const cancelFirst = await post(f.base, '/api/queue/cancel', { taskId: first.taskId })
+  assert.equal(cancelFirst.status, 200)
+  assert.equal((await cancelFirst.json()).state, 'cancelled')
+  await stream.waitFor(event => event.type === 'task' && event.data?.taskId === first.taskId && event.data.state === 'cancelled')
+
+  const again = await post(f.base, '/api/queue/cancel', { taskId: first.taskId })
+  assert.equal(again.status, 409)
+  const againBody = await again.json()
+  assert.equal(againBody.code, 'task-finished')
+  assert.equal(againBody.state, 'cancelled')
+
+  await new Promise(resolve => setTimeout(resolve, 80))
+  assert.equal(stream.events.filter(event => event.type === 'saved').length, 0)
+  const after = await (await fetch(f.base + '/api/status')).json()
+  assert.equal(after.history.length, initialHistory)
+  const finished = await (await fetch(f.base + '/api/tasks/' + first.taskId)).json()
+  assert.equal(finished.task.state, 'cancelled')
+  assert.equal(finished.task.outcome, 'cancelled')
+  assert.equal(finished.task.message, '整理任务已取消')
+  const all = await (await fetch(f.base + '/api/tasks')).json()
+  assert.equal(all.activeCount, 0)
+  assert.equal(all.tasks.filter(task => task.state === 'cancelled').length, 2)
+})
+
+
+test('W2.7：异步受理命中已有笔记时推 unchanged 终态，不产生 saved 或历史', async t => {
+  const seen = { 'bvid:BV1xx411c7mD': { notePath: '视频笔记/笔记/示例/已有视频.md', title: '已有视频', at: Date.now(), isCourse: true } }
+  const f = await startFixture({ seen })
+  t.after(() => f.stop())
+  const initial = await (await fetch(f.base + '/api/status')).json()
+  const stream = await openEventStream(f.base + '/api/events')
+  t.after(() => stream.close())
+  await stream.waitFor(event => event.type === 'snapshot')
+  const response = await post(f.base, '/api/queue/accept', { url: 'https://www.bilibili.com/video/BV1xx411c7mD' })
+  assert.equal(response.status, 202)
+  const { taskId } = await response.json()
+  const terminal = await stream.waitFor(event => event.type === 'task' && event.data?.taskId === taskId && event.data.state === 'unchanged')
+  assert.equal(terminal.data.outcome, 'unchanged')
+  assert.equal(terminal.data.notePath, '视频笔记/笔记/示例/已有视频.md')
+  assert.match(terminal.data.message, /已经有笔记/)
+  await new Promise(resolve => setTimeout(resolve, 80))
+  assert.equal(stream.events.filter(event => event.type === 'saved').length, 0)
+  const after = await (await fetch(f.base + '/api/status')).json()
+  assert.equal(after.history.length, initial.history.length)
+})
+
+test('W2.7：完整提交经异步受理推 committed 终态并发出 saved', async t => {
+  const f = await startFixture({ fakeBili: true, autoModel: true, blockExec: true })
+  t.after(() => f.stop())
+  const initial = await (await fetch(f.base + '/api/status')).json()
+  const stream = await openEventStream(f.base + '/api/events')
+  t.after(() => stream.close())
+  await stream.waitFor(event => event.type === 'snapshot')
+  const response = await post(f.base, '/api/queue/accept', { url: 'https://www.bilibili.com/video/BV1xx411c7mD' })
+  assert.equal(response.status, 202)
+  const { taskId } = await response.json()
+  const terminal = await stream.waitFor(event => event.type === 'task' && event.data?.taskId === taskId && ['committed', 'failed', 'partial', 'recovery-required'].includes(event.data.state), 10000)
+  assert.equal(terminal.data.state, 'committed', JSON.stringify({ message: terminal.data.message, warnings: terminal.data.warnings }))
+  assert.equal(terminal.data.outcome, 'committed')
+  assert.match(terminal.data.notePath, /W2\.7 测试视频\.md$/)
+  assert.deepEqual(terminal.data.warnings, [])
+  const saved = await stream.waitFor(event => event.type === 'saved' && event.data?.notePath === terminal.data.notePath, 5000)
+  assert.equal(saved.data.title, 'W2.7 测试视频')
+  const detail = await (await fetch(f.base + '/api/tasks/' + taskId)).json()
+  assert.equal(detail.task.state, 'committed')
+  const after = await (await fetch(f.base + '/api/status')).json()
+  assert.equal(after.history.length, initial.history.length + 1)
+  const note = await readFile(join(f.vault, terminal.data.notePath), 'utf8')
+  assert.match(note, /这是一段用于验证提交的测试总结/)
+})
+
+
+test('W2.7：committing 时取消返回 409，提交后故障推 recovery-required 与恢复指引', async t => {
+  const f = await startFixture({ video: false, fakeBili: true, autoModel: true, blockExec: true, faultStage: 'after-manifest', faultDelayMs: 800, faultSkip: 1 })
+  t.after(() => f.stop())
+  const stream = await openEventStream(f.base + '/api/events')
+  t.after(() => stream.close())
+  await stream.waitFor(event => event.type === 'snapshot')
+  // 先在 legacy 模式完成一篇合法笔记，再通过正式预览/确认启用学习档案（writer 模式）。
+  const warmResponse = await post(f.base, '/api/queue/accept', { url: 'https://www.bilibili.com/video/BV1xx411c7mD' })
+  assert.equal(warmResponse.status, 202)
+  const warmId = (await warmResponse.json()).taskId
+  const warmTerminal = await stream.waitFor(event => event.type === 'task' && event.data?.taskId === warmId && ['committed', 'failed', 'partial', 'recovery-required'].includes(event.data.state), 10000)
+  assert.equal(warmTerminal.data.state, 'committed', JSON.stringify(warmTerminal.data).slice(0, 1000))
+  const preview = await (await fetch(f.base + '/api/storage/preview')).json()
+  assert.equal(preview.rehearsal?.ok, true, 'preview ' + JSON.stringify(preview).slice(0, 1000))
+  const prepared = await (await post(f.base, '/api/storage/prepare', { action: 'enable' }, { Origin: f.base })).json()
+  const confirmed = await post(f.base, '/api/storage/confirm', { token: prepared.token, confirmed: true }, { Origin: f.base })
+  assert.equal(confirmed.status, 200, JSON.stringify(await confirmed.clone().text().catch(() => '')).slice(0, 500))
+  const savedBefore = stream.events.filter(event => event.type === 'saved').length
+  const response = await post(f.base, '/api/queue/accept', { url: 'https://www.bilibili.com/video/BV1xx411c7mD', force: true })
+  assert.equal(response.status, 202)
+  const { taskId } = await response.json()
+  await stream.waitFor(event => event.type === 'task' && event.data?.taskId === taskId && event.data.state === 'committing', 10000)
+  const blocked = await post(f.base, '/api/queue/cancel', { taskId })
+  assert.equal(blocked.status, 409)
+  const blockedBody = await blocked.json()
+  assert.equal(blockedBody.ok, false)
+  assert.equal(blockedBody.code, 'committing')
+  assert.match(blockedBody.message, /不能取消/)
+  const terminal = await stream.waitFor(event => event.type === 'task' && event.data?.taskId === taskId && event.data.state === 'recovery-required', 10000)
+  assert.equal(terminal.data.outcome, 'recovery-required')
+  assert.match(terminal.data.message, /学习档案提交失败/)
+  assert.ok(terminal.data.warnings.some(item => String(item).includes('学习档案提交失败')))
+  const detail = await (await fetch(f.base + '/api/tasks/' + taskId)).json()
+  assert.equal(detail.task.state, 'recovery-required')
+  assert.equal(detail.task.recovery.required, true)
+  assert.equal(detail.task.recovery.retryable, false)
+  assert.match(detail.task.recovery.guidance, /恢复/)
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal(stream.events.filter(event => event.type === 'saved').length, savedBefore)
+  const allTasks = await (await fetch(f.base + '/api/tasks')).json()
+  assert.equal(allTasks.tasks.filter(task => task.taskId === taskId).length, 1)
+  assert.equal(allTasks.tasks.find(task => task.taskId === taskId).recovery.retryable, false)
+})
+
+
+test('W2.7：状态保存失败时推 partial 终态与恢复指引，不自动重试', async t => {
+  const f = await startFixture({ video: false, fakeBili: true, autoModel: true, blockExec: true, failStateSave: true })
+  t.after(() => f.stop())
+  const stream = await openEventStream(f.base + '/api/events')
+  t.after(() => stream.close())
+  await stream.waitFor(event => event.type === 'snapshot')
+  const response = await post(f.base, '/api/queue/accept', { url: 'https://www.bilibili.com/video/BV1xx411c7mD' })
+  assert.equal(response.status, 202)
+  const { taskId } = await response.json()
+  const terminal = await stream.waitFor(event => event.type === 'task' && event.data?.taskId === taskId && ['committed', 'unchanged', 'partial', 'cancelled', 'failed', 'recovery-required'].includes(event.data.state), 15000)
+  assert.equal(terminal.data.state, 'partial')
+  assert.equal(terminal.data.outcome, 'partial')
+  assert.match(String(terminal.data.notePath), /W2\.7 测试视频\.md$/)
+  assert.ok(terminal.data.warnings.some(item => String(item).includes('状态保存失败')))
+  const detailResponse = await fetch(f.base + '/api/tasks/' + taskId)
+  assert.equal(detailResponse.status, 200)
+  const detail = await detailResponse.json()
+  assert.equal(detail.task.state, 'partial')
+  assert.equal(detail.task.recovery.required, false)
+  assert.equal(detail.task.recovery.retryable, false)
+  assert.match(detail.task.recovery.guidance, /部分/)
+  assert.match(detail.task.recovery.guidance, /不会自动重试/)
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal(stream.events.filter(event => event.type === 'saved').length, 0)
+  const allTasks = await (await fetch(f.base + '/api/tasks')).json()
+  assert.equal(allTasks.tasks.filter(task => task.taskId === taskId).length, 1)
+  assert.equal(allTasks.activeCount, 0)
+  await new Promise(resolve => setTimeout(resolve, 200))
+  const after = await (await fetch(f.base + '/api/tasks')).json()
+  assert.equal(after.tasks.length, allTasks.tasks.length)
+  assert.equal(after.tasks.find(task => task.taskId === taskId).state, 'partial')
+  const appSource = await readFile(resolve(dirname(fileURLToPath(import.meta.url)), '../../web/app.js'), 'utf8')
+  assert.match(appSource, /不得当普通失败自动重试|不会自动重试/)
 })
