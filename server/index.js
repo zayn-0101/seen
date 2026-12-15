@@ -18,6 +18,7 @@ import { appearanceCss, colorWoodland, defaultAppearance, menuAppearance, parseA
 import { atomicWrite } from '../core/lib/state.js'
 import { apply } from '../core/lib/index.js'
 import { previewStorage } from '../core/lib/storage-preview.js'
+import { isArchiveRecordTooLarge } from '../core/lib/learning-archive.js'
 import { DEFAULTS, resolveConfig } from '../core/lib/config.js'
 import { createNotifier } from '../core/lib/notify.js'
 import {
@@ -640,6 +641,7 @@ const server = createServer(async (req, res) => {
       try {
         uri = await engine.study.read('obsidian', { notePath })
       } catch (error) {
+        if (isArchiveRecordTooLarge(error)) return json(res, 409, error.toJSON())
         return json(res, 409, { error: error.message })
       }
       try {
@@ -660,7 +662,10 @@ const server = createServer(async (req, res) => {
         if (writeAction==='preferences') broadcast({type:'preferences',data:{},at:Date.now()})
         if(result?.ok===false) return json(res,409,{...result,error:result.message})
         return json(res,200,{ok:true,...result})
-      } catch(error) { return json(res,error.statusCode || 409,{error:error.message}) }
+      } catch(error) {
+        if (isArchiveRecordTooLarge(error)) return json(res, 409, error.toJSON())
+        return json(res,error.statusCode || 409,{error:error.message})
+      }
     }
 
     if (pathname === '/api/storage/preview' && req.method === 'GET') {
@@ -678,6 +683,7 @@ const server = createServer(async (req, res) => {
         const { backup, ...result } = await engine.storage.confirm(body.token)
         return json(res, 200, { ...result, backup: basename(backup) })
       } catch (error) {
+        if (isArchiveRecordTooLarge(error)) return json(res, 409, error.toJSON())
         const message = /^[一-鿿]/.test(error.message) ? error.message : '操作未完成，请检查权限、剩余空间和学习档案'
         return json(res, 409, { error: message })
       }
@@ -1004,7 +1010,10 @@ const server = createServer(async (req, res) => {
       const body = await readBody(req)
       if (body.cardId) {
         try { return json(res,200,{ok:true,result:await engine.study.write('grade',body)}) }
-        catch(error) {return json(res,409,{error:error.message})}
+        catch(error) {
+          if (isArchiveRecordTooLarge(error)) return json(res, 409, error.toJSON())
+          return json(res,409,{error:error.message})
+        }
       }
       const result = await engine.recordReview({ notePath: body.notePath, rating: body.rating })
       const data = await snapshot()
@@ -1285,6 +1294,10 @@ const server = createServer(async (req, res) => {
     if (pathname.startsWith('/api/')) return json(res, 404, { error: 'not found' })
     return await serveStatic(res, url)
   } catch (error) {
+    if (isArchiveRecordTooLarge(error)) {
+      if (!res.headersSent) return json(res, 409, error.toJSON())
+      return res.end()
+    }
     const status = Number(error?.statusCode) || 500
     if (status >= 500) console.error('request error:', error)
     if (!res.headersSent) json(res, status, { error: String(error?.message || error) })
