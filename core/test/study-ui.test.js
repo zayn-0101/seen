@@ -568,3 +568,181 @@ test('W3.3：字幕搜索返回全部命中并生成时间跳转，无字幕不�
   assert.equal(walk(doc.reader, node => node.tag === 'button' && node.textContent.includes('用存档重新整理')).length, 0)
   assert.ok(walk(doc.reader, node => node.tag === 'button' && node.textContent.includes('移出知识库')).length)
 })
+
+const kdLinks = [1, 2, 3, 4, 5].map((i) => ({
+  title: '相关笔记' + i,
+  notePath: '视频笔记/笔记/地理/相关笔记' + i + '.md',
+  subject: '地理',
+  reason: '共享概念',
+  url: 'https://www.youtube.com/watch?v=KdPrev0000' + i,
+}))
+
+function kdAnswer() {
+  return {
+    ok: true, generated: true, reused: false, dropped: 0,
+    reportPath: '视频笔记/资料/对照/knowledge-diff-0123456789abcdef.md',
+    items: [
+      { relation: 'common', current: { noteId: 'cur-1', evidence: '当前侧的原文证据', seconds: 65 }, previous: { noteId: 'prev-1', evidence: '旧笔记的原文证据', seconds: 120 }, explanation: '两边都强调间隔重复的价值。', conditions: '仅在学习方法部分。' },
+      { relation: 'addition', current: { noteId: 'cur-1', evidence: '当前侧补充', seconds: 70 }, previous: { noteId: 'prev-1', evidence: '旧笔记基础', seconds: 130 }, explanation: '当前笔记多出补充。' },
+      { relation: 'disagreement', current: { noteId: 'cur-1', evidence: '当前说法', seconds: 80 }, previous: { noteId: 'prev-1', evidence: '旧说说法', seconds: 140 }, explanation: '两者说法不同。' },
+      { relation: 'example', current: { noteId: 'cur-1', evidence: '当前例子', seconds: 90 }, previous: { noteId: 'prev-1', evidence: '旧例子', seconds: 150 }, explanation: '两边都举了例子。' },
+    ],
+  }
+}
+
+function kdBackend() {
+  const backend = makeBackend()
+  const original = backend.handler
+  backend.kdLinks = kdLinks.map((item) => ({ ...item }))
+  backend.kdResponse = kdAnswer()
+  backend.kdError = ''
+  backend.kdPending = null
+  backend.kdCalls = 0
+  backend.openCalls = 0
+  backend.handler = async (call) => {
+    if (call.path === '/api/explore' && call.method === 'GET') {
+      return {
+        row: { subject: '地理', createdAt: 1700000000000, title: '经度', url: card1.url, star: false, quality: 4, qualityReasons: [], source: 'youtube', contentType: 'science' },
+        readingTitle: '经度', manual: '我之前的想法', evidence: null, text: '这是正文。', transcript: '', links: backend.kdLinks, hash: 'h1',
+      }
+    }
+    if (call.path === '/api/knowledge-diff' && call.method === 'POST') {
+      backend.kdCalls += 1
+      if (backend.kdError) throw new Error(backend.kdError)
+      if (backend.kdPending) return backend.kdPending
+      return backend.kdResponse
+    }
+    if (call.path === '/api/notes/open' && call.method === 'POST') {
+      backend.openCalls += 1
+      return { ok: true }
+    }
+    return original(call)
+  }
+  return backend
+}
+
+async function openReader(doc) {
+  doc.dispatchEvent({ type: 'seen:open', detail: { notePath: card1.notePath, q: '' } })
+  await settle(6)
+}
+
+test('E4.3：知识对照面板只在可写且有相关笔记时显示，候选取前四个并默认第一篇，点击前不请求', async () => {
+  const backend = kdBackend()
+  const { doc, calls } = await harness({ backend })
+  await openReader(doc)
+  const panel = byClass(doc.reader, 'knowledge-diff-panel')[0]
+  assert.ok(panel, '可写且有相关笔记时显示知识对照面板')
+  assert.ok(panel.textContent.includes('知识对照'))
+  assert.equal(byClass(doc.reader, 'knowledge-diff-panel').length, 1)
+
+  const groups = doc.reader.children
+  const relatedAt = groups.findIndex((node) => node.textContent.startsWith('相关笔记'))
+  const panelAt = groups.indexOf(panel)
+  assert.ok(relatedAt >= 0 && panelAt > relatedAt, '面板位于相关笔记之后')
+
+  const picker = byClass(panel, 'knowledge-diff-select')[0]
+  assert.ok(picker)
+  assert.equal(picker.value, kdLinks[0].notePath, '下拉默认第一项相关笔记')
+  assert.equal(picker.children.length, 4, '候选只取 data.links 前四个')
+  assert.match(panel.textContent, /生成知识对照/)
+  assert.equal(backend.kdCalls, 0, '打开阅读页不自动请求知识对照')
+  assert.equal(calls.filter((call) => call.path === '/api/knowledge-diff').length, 0)
+
+  // 只读与无相关笔记都不显示面板。
+  const readOnlyRun = await harness({ backend: kdBackend(), readOnly: true })
+  await openReader(readOnlyRun.doc)
+  assert.equal(byClass(readOnlyRun.doc.reader, 'knowledge-diff-panel').length, 0, '只读不显示知识对照面板')
+
+  const emptyBackend = makeBackend()
+  const emptyRun = await harness({ backend: emptyBackend })
+  await openReader(emptyRun.doc)
+  assert.equal(byClass(emptyRun.doc.reader, 'knowledge-diff-panel').length, 0, '无相关笔记不显示知识对照面板')
+})
+
+test('E4.3：知识对照点击后请求并显示 busy，成功展示四种关系、说明、条件和双侧证据及报告按钮', async () => {
+  const backend = kdBackend()
+  const { doc, calls } = await harness({ backend })
+  await openReader(doc)
+  const panel = byClass(doc.reader, 'knowledge-diff-panel')[0]
+  const picker = byClass(panel, 'knowledge-diff-select')[0]
+  picker.value = kdLinks[1].notePath
+  const generate = button(panel, '生成知识对照')
+
+  let release
+  backend.kdPending = new Promise((resolve) => { release = () => resolve(backend.kdResponse) })
+  const pending = generate.click()
+  await tick()
+  assert.equal(generate.ariaBusy, 'true', '请求期间按钮 ariaBusy 为 true')
+  assert.match(panel.textContent, /正在生成知识对照/)
+  release()
+  await pending
+  await settle()
+
+  const diffCall = findCall(calls, '/api/knowledge-diff', 'POST')
+  assert.ok(diffCall)
+  assert.deepEqual(diffCall.body, { notePath: card1.notePath, previousNotePath: kdLinks[1].notePath })
+  assert.equal(backend.kdCalls, 1)
+  assert.equal(generate.ariaBusy, 'false')
+  assert.equal(calls.filter((call) => call.path === '/api/knowledge-diff').length, 1)
+
+  const items = byClass(panel, 'knowledge-diff-item')
+  assert.equal(items.length, 4)
+  assert.deepEqual(items.map((item) => byClass(item, 'knowledge-diff-relation')[0].textContent), ['共同点', '补充', '分歧', '例证'])
+  assert.equal(byClass(items[0], 'knowledge-diff-explanation')[0].textContent, '两边都强调间隔重复的价值。')
+  assert.match(byClass(items[0], 'knowledge-diff-conditions')[0].textContent, /条件：仅在学习方法部分。/)
+  assert.match(items[0].textContent, /当前侧的原文证据/)
+  assert.match(items[0].textContent, /旧笔记的原文证据/)
+  assert.equal(byClass(items[0], 'knowledge-diff-side').length, 2)
+  const timeLinks = byClass(items[0], 'knowledge-diff-time')
+  assert.equal(timeLinks.length, 2)
+  assert.equal(timeLinks[0].textContent, '1:05')
+  assert.equal(timeLinks[1].textContent, '2:00')
+  assert.match(timeLinks[0].href, /[?&]t=65s/)
+  assert.match(timeLinks[1].href, /[?&]t=120s/)
+
+  assert.equal(backend.openCalls, 0)
+  await button(panel, '打开对照报告').click()
+  await settle()
+  const openCall = findCall(calls, '/api/notes/open', 'POST')
+  assert.ok(openCall)
+  assert.deepEqual(openCall.body, { notePath: backend.kdResponse.reportPath })
+  assert.equal(backend.openCalls, 1)
+})
+
+test('E4.3：知识对照无依据显示固定文案，失败显示服务端 message 并可重试', async () => {
+  const backend = kdBackend()
+  backend.kdResponse = { ok: true, generated: false, reason: 'no-evidence', items: [], reportPath: null, dropped: 2 }
+  const { doc, calls } = await harness({ backend })
+  await openReader(doc)
+  let panel = byClass(doc.reader, 'knowledge-diff-panel')[0]
+  await button(panel, '生成知识对照').click()
+  await settle()
+  assert.equal(byClass(panel, 'knowledge-diff-empty')[0].textContent, '两篇笔记没有找到两边都有原文依据的对照。')
+  assert.equal(walk(panel, (node) => node.tag === 'button' && node.textContent.includes('打开对照报告')).length, 0)
+
+  backend.kdError = '模型暂时无法生成知识对照'
+  await button(panel, '生成知识对照').click()
+  await settle()
+  assert.equal(doc.getElementById('readerNotice').textContent, '模型暂时无法生成知识对照')
+  assert.equal(byClass(panel, 'reading-error')[0].textContent, '模型暂时无法生成知识对照')
+  const countAfterError = calls.filter((call) => call.path === '/api/knowledge-diff').length
+  backend.kdError = ''
+  backend.kdResponse = kdAnswer()
+  await button(panel, '生成知识对照').click()
+  await settle()
+  assert.equal(calls.filter((call) => call.path === '/api/knowledge-diff').length, countAfterError + 1, '失败后可重试')
+  assert.equal(byClass(panel, 'knowledge-diff-item').length, 4)
+})
+
+test('E4.3：知识对照关系中文名与秒数链接辅助函数', async () => {
+  const backend = kdBackend()
+  const { module } = await harness({ backend })
+  assert.deepEqual(module.KNOWLEDGE_DIFF_RELATION_NAMES, { common: '共同点', addition: '补充', disagreement: '分歧', example: '例证' })
+  assert.equal(module.knowledgeDiffRelationName('common'), '共同点')
+  assert.equal(module.knowledgeDiffSecondsLabel(65), '1:05')
+  assert.equal(module.knowledgeDiffSecondsLabel(0), '0:00')
+  assert.equal(module.knowledgeDiffSecondsLabel(null), '')
+  assert.match(module.knowledgeDiffTimeUrl('https://www.youtube.com/watch?v=x', 65), /[?&]t=65s$/)
+  assert.match(module.knowledgeDiffTimeUrl('https://www.bilibili.com/video/BVx', 65), /[?&]t=65$/)
+  assert.equal(module.knowledgeDiffTimeUrl('javascript:alert(1)', 1), '')
+})

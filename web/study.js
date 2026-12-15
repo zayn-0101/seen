@@ -64,6 +64,35 @@ export function transcriptTimeUrl(item, stamp) {
   }
 }
 
+export const KNOWLEDGE_DIFF_RELATION_NAMES = {
+  common: '共同点',
+  addition: '补充',
+  disagreement: '分歧',
+  example: '例证',
+}
+
+export function knowledgeDiffRelationName(relation) {
+  return KNOWLEDGE_DIFF_RELATION_NAMES[relation] || String(relation || '')
+}
+
+export function knowledgeDiffSecondsLabel(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return ''
+  const whole = Math.floor(seconds)
+  return Math.floor(whole / 60) + ':' + String(whole % 60).padStart(2, '0')
+}
+
+export function knowledgeDiffTimeUrl(url, seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0 || typeof url !== 'string' || !/^https?:\/\//i.test(url)) return ''
+  try {
+    const target = new URL(url)
+    const youtube = /(^|\.)youtube\.com$|(^|\.)youtu\.be$/i.test(target.hostname)
+    target.searchParams.set('t', Math.floor(seconds) + (youtube ? 's' : ''))
+    return target.href
+  } catch {
+    return ''
+  }
+}
+
 export function shouldRefreshOnVisible({ visibilityState, dialogOpen, view, editing, hasDraft }) {
   return visibilityState === 'visible' && !dialogOpen && view === 'today' && !editing && !hasDraft
 }
@@ -185,6 +214,68 @@ export function mount({
     d.append(el('summary', '', heading), ...nodes)
     return d
   }
+  function knowledgeDiffPanel(notePath, data) {
+    const candidates = data.links.slice(0, 4)
+    const panel = fold('知识对照')
+    panel.classList.add('knowledge-diff-panel')
+    const picker = select(
+      candidates.map((item) => [item.notePath, item.title || item.notePath]),
+      candidates[0].notePath
+    )
+    picker.value = candidates[0].notePath
+    picker.setAttribute('aria-label', '选择要对照的相关笔记')
+    picker.classList.add('knowledge-diff-select')
+    const result = el('div', 'knowledge-diff-result')
+    const evidence = (heading, side, source) => {
+      const box = el('div', 'knowledge-diff-side')
+      box.append(el('h4', '', heading), el('blockquote', 'knowledge-diff-evidence', side.evidence || ''))
+      const seconds = Number(side.seconds)
+      if (Number.isFinite(seconds) && seconds >= 0) {
+        const text = knowledgeDiffSecondsLabel(seconds)
+        const url = knowledgeDiffTimeUrl(source?.url || '', seconds)
+        box.append(url ? link(text, url, 'knowledge-diff-time') : el('span', 'knowledge-diff-time', text))
+      }
+      return box
+    }
+    const renderResult = (answer, previousNotePath) => {
+      result.replaceChildren()
+      const items = Array.isArray(answer?.items) ? answer.items : []
+      if (!items.length) {
+        result.append(el('p', 'knowledge-diff-empty', '两篇笔记没有找到两边都有原文依据的对照。'))
+        return
+      }
+      const previous = candidates.find((candidate) => candidate.notePath === previousNotePath) || {}
+      for (const item of items) {
+        const box = el('article', 'knowledge-diff-item')
+        box.setAttribute('data-relation', String(item.relation || ''))
+        box.append(
+          el('h3', 'knowledge-diff-relation', knowledgeDiffRelationName(item.relation)),
+          el('p', 'knowledge-diff-explanation', item.explanation || '')
+        )
+        if (item.conditions) box.append(el('p', 'knowledge-diff-conditions', '条件：' + item.conditions))
+        const sides = el('div', 'knowledge-diff-sides')
+        sides.append(evidence('当前笔记', item.current || {}, data.row), evidence('旧笔记', item.previous || {}, previous))
+        box.append(sides)
+        result.append(box)
+      }
+      if (answer.reportPath) {
+        result.append(button('打开对照报告', () => post('notes/open', { notePath: answer.reportPath }), 'quiet'))
+      }
+    }
+    const generate = button('生成知识对照', async () => {
+      const previousNotePath = picker.value || candidates[0].notePath
+      result.replaceChildren(label('正在生成知识对照…'))
+      try {
+        const answer = await post('knowledge-diff', { notePath, previousNotePath })
+        renderResult(answer, previousNotePath)
+      } catch (error) {
+        result.replaceChildren(el('p', 'reading-error', error.message))
+        throw error
+      }
+    }, 'solid')
+    panel.append(label('选择一篇相关笔记，由你主动生成知识对照。'), row(picker, generate), result)
+    return panel
+  }
   let serial = 0,
     seq = 0,
     shortcut = null
@@ -284,8 +375,10 @@ export function mount({
       el, rate, readOnly,
       loadCards: () => get('reviews', { scope: 'card', all: '1', notePath }),
     }))
-    if (data.links.length)
+    if (data.links.length) {
       reader.append(group('相关笔记', ...data.links.slice(0, 4).map(rel => noteButton(rel))))
+      if (!readOnly()) reader.append(knowledgeDiffPanel(notePath, data))
+    }
     const subject = el('input', 'study-field')
     subject.value = item.subject
     subject.setAttribute('aria-label', '学科')

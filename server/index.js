@@ -6,7 +6,7 @@
  * 后端：复用 Seen Core 的轮询与总结模块；LLM 默认连接本机 Magpie 网关。
  */
 import { createServer } from 'node:http'
-import { readFile, stat } from 'node:fs/promises'
+import { lstat, readFile, stat } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { basename, join, dirname, extname, isAbsolute, normalize, relative, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -639,6 +639,13 @@ function queueError(res, status, code, message) {
 
 const GENERATED_NOTE_INDEXES = new Set(['总览.md', '视频索引.md', '概念索引.md', '标签索引.md'])
 const GENERATED_NOTE_DIRS = new Set(['手册', '概念', '主题', '回顾', '字幕'])
+const KNOWLEDGE_DIFF_REPORT_NAME = /^knowledge-diff-[0-9a-f]{16}\.md$/
+const KNOWLEDGE_DIFF_STATUS = new Map([
+  ['invalid-input', 400], ['note-not-found', 409], ['previous-note-not-found', 409], ['same-note', 409],
+  ['not-related', 409], ['input-too-large', 409], ['read-only', 409], ['vault-blocked', 409],
+  ['knowledge-diff-invalid-json', 409], ['knowledge-diff-report-conflict', 409],
+  ['knowledge-diff-model-failed', 502], ['knowledge-diff-write-failed', 500],
+])
 
 function normalizeOpenNoteTarget(raw) {
   if (typeof raw !== 'string') return null
@@ -683,12 +690,54 @@ async function generatedNoteExists({ vaultPath, noteRoot, rel }) {
   }
 }
 
+async function knowledgeDiffReportExists({ vaultPath, noteRoot, rel }) {
+  try {
+    return await runVaultTask(async () => {
+      const info = await lstat(join(vaultPath, rel)).catch(() => null)
+      if (!info || !info.isFile()) return false
+      const realRoot = await resolveSafeVaultPath({ vaultPath, relPath: normalizeNoteRoot(noteRoot) })
+      const realTarget = await resolveSafeVaultPath({ vaultPath, relPath: rel })
+      const inside = relative(realRoot, realTarget)
+      if (!inside || inside === '..' || inside.startsWith('..' + sep) || isAbsolute(inside)) return false
+      const text = await readFile(realTarget, 'utf8')
+      const normalized = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
+      const frontmatter = normalized.match(/^---\n([\s\S]*?)\n---(?:\n|$)/)
+      if (!frontmatter) return false
+      for (const line of frontmatter[1].split('\n')) {
+        const at = line.indexOf(':')
+        if (at >= 0 && line.slice(0, at).trim() === 'type') {
+          return line.slice(at + 1).trim().replace(/^['"]|['"]$/g, '') === 'knowledge-diff'
+        }
+      }
+      return false
+    })
+  } catch {
+    return false
+  }
+}
+
+function knowledgeDiffReportCandidate(target, config = {}) {
+  const root = normalizeNoteRoot(config.noteRoot)
+  const rel = target.withMd
+  if (!rel.startsWith(root + '/')) return ''
+  const parts = rel.slice(root.length + 1).split('/')
+  if (parts.length !== 3 || parts[0] !== '资料' || parts[1] !== '对照') return ''
+  return KNOWLEDGE_DIFF_REPORT_NAME.test(parts[2]) ? rel : ''
+}
+
 async function resolveNoteOpenUri(notePath) {
   const target = normalizeOpenNoteTarget(notePath)
   if (!target) throw new Error('笔记已移出或不存在')
   const row = engine.getHistory().find(item => item.notePath === target.base || item.notePath === target.withMd)
   if (row) return await engine.study.read('obsidian', { notePath: row.notePath })
   const config = engine.getConfig()
+  const report = knowledgeDiffReportCandidate(target, config)
+  if (report) {
+    if (await knowledgeDiffReportExists({ vaultPath: config.vaultPath, noteRoot: config.noteRoot, rel: report })) {
+      return 'obsidian://open?path=' + encodeURIComponent(join(config.vaultPath, report))
+    }
+    throw new Error('笔记已移出或不存在')
+  }
   const generated = generatedNoteCandidate(target, config)
   if (!generated || !(await generatedNoteExists({ vaultPath: config.vaultPath, noteRoot: config.noteRoot, rel: generated }))) {
     throw new Error('笔记已移出或不存在')
@@ -753,6 +802,30 @@ const server = createServer(async (req, res) => {
     if (pathname.startsWith('/api/')) {
       const problem = validateApiRequest(req)
       if (problem) return json(res, problem.status, { ok: false, error: problem.error })
+      if (pathname === '/api/knowledge-diff' && req.method === 'POST') {
+        if (engine.isReadOnly()) {
+          const message = engine.getConfig().readOnlyMessage
+          return json(res, 409, { ok: false, code: 'read-only', message, error: message })
+        }
+        let body
+        try {
+          body = await readBody(req)
+        } catch (error) {
+          if (Number(error?.statusCode) === 413) return json(res, 413, { ok: false, code: 'input-too-large', message: '请求体过大', error: '请求体过大' })
+          return json(res, 400, { ok: false, code: 'invalid-input', message: '请选择要对照的两篇笔记', error: '请选择要对照的两篇笔记' })
+        }
+        try {
+          const result = await engine.knowledgeDiff(body)
+          if (result?.ok === false) {
+            return json(res, KNOWLEDGE_DIFF_STATUS.get(result.code) ?? 500, { ...result, error: result.message })
+          }
+          return json(res, 200, result)
+        } catch (error) {
+          console.error('knowledge-diff request failed:', error)
+          const message = '知识对照报告写入失败'
+          return json(res, 500, { ok: false, code: 'knowledge-diff-write-failed', message, error: message })
+        }
+      }
       if (req.method === 'POST' && engine.isReadOnly() && !READ_ONLY_POSTS.has(pathname)) {
         return json(res, 409, { ok: false, error: engine.getConfig().readOnlyMessage })
       }
