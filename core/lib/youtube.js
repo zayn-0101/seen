@@ -15,9 +15,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ensureYtDlp, findYtDlp } from './ytdlp.js'
-import { buildTimedTranscript, parseSrtSegments } from './transcript.js'
+import { buildTimedTranscript } from './transcript.js'
+import { parseSubtitleSegments } from './subtitle-parse.js'
 import { normalizePublishedAt } from './dates.js'
-import { ensureFfmpeg, ensureWhisperModel, estimateTranscribeMinutes, findFfmpeg, transcribeAudio } from './whisper.js'
+import { ensureFfmpeg, ensureWhisperModel, estimateTranscribeMinutes, findFfmpeg, transcribeAudio, guessWhisperLanguage } from './whisper.js'
 import { extractYoutubeId, sourceLabel } from './source.js'
 import { metadataNoteGate, METADATA_GATE } from './note-gate.js'
 
@@ -112,33 +113,60 @@ export function parseYoutubeJson(raw) {
   }
 }
 
-function pickTrack(tracks, priority) {
-  if (!tracks || typeof tracks !== 'object') return null
+function trackKeys(tracks) {
+  if (!tracks || typeof tracks !== 'object') return []
   // live_chat 是直播聊天回放，不是字幕；选中它只会下载一堆聊天记录再失败。
-  const keys = Object.keys(tracks).filter((key) =>
+  return Object.keys(tracks).filter((key) =>
     Array.isArray(tracks[key]) && tracks[key].length > 0 && !/live_chat/i.test(key)
   )
+}
+
+function lookupTrack(keys, lower, lang) {
+  if (!lang) return null
+  return lower.get(String(lang).toLowerCase()) || null
+}
+
+function pickManualTrack(tracks, original) {
+  const keys = trackKeys(tracks)
   if (keys.length === 0) return null
   const lower = new Map(keys.map((key) => [key.toLowerCase(), key]))
-  for (const lang of priority) {
-    const hit = lower.get(lang.toLowerCase())
+  const priority = original ? [original, original + '-orig'] : []
+  for (const lang of [...priority, ...MANUAL_LANGS]) {
+    const hit = lookupTrack(keys, lower, lang)
     if (hit) return hit
   }
-  // 原声轨道（自动字幕里以 -orig 结尾）
-  const orig = keys.find((key) => /-orig$/i.test(key))
-  if (orig) return orig
-  // 无翻译后缀的轨道（如 ja / de），避免拿到 "xx from yy" 这类机翻字幕
-  const plain = keys.find((key) => !/^[a-z]{2,3}-[a-z]{2,3}(-[a-z]{2,4})?$/i.test(key))
-  return plain || keys[0]
+  // 人工字幕始终优于自动字幕；语言不在常见兜底列表时也优先采用。
+  return keys[0]
+}
+
+function pickAutoTrack(tracks, original) {
+  const keys = trackKeys(tracks)
+  if (keys.length === 0) return null
+  const lower = new Map(keys.map((key) => [key.toLowerCase(), key]))
+  // 自动字幕严格顺序：原声 -orig → 任意 -orig → 原声语言 → 语言兜底列表。
+  if (original) {
+    const originalOrig = lookupTrack(keys, lower, original + '-orig')
+    if (originalOrig) return originalOrig
+  }
+  const anyOrig = keys.find((key) => /-orig$/i.test(key))
+  if (anyOrig) return anyOrig
+  if (original) {
+    const direct = lookupTrack(keys, lower, original)
+    if (direct) return direct
+  }
+  for (const lang of AUTO_LANGS) {
+    const hit = lookupTrack(keys, lower, lang)
+    if (hit) return hit
+  }
+  return null
 }
 
 /** 挑选字幕轨道：人工原声 > 人工中文/英文 > 自动原声 > 自动中文/英文；原声由 yt-dlp 的 language 字段决定。 */
 export function pickYoutubeSubtitle(meta) {
   const original = String(meta?.language || '').trim()
-  const originalPriority = original ? [original, original + '-orig'] : []
-  const manual = pickTrack(meta?.subtitles, [...originalPriority, ...MANUAL_LANGS])
+  const manual = pickManualTrack(meta?.subtitles, original)
   if (manual) return { lang: manual, auto: false }
-  const auto = pickTrack(meta?.automaticCaptions, [...originalPriority, ...AUTO_LANGS])
+  const auto = pickAutoTrack(meta?.automaticCaptions, original)
   if (auto) return { lang: auto, auto: true }
   return null
 }
@@ -204,15 +232,18 @@ async function downloadSubtitle({ url, track, config }) {
       '--no-playlist',
       '--skip-download',
       '--sub-format', 'srt',
+      '--convert-subs', 'srt',
       track.auto ? '--write-auto-subs' : '--write-subs',
       '--sub-langs', track.lang,
       '-o', join(dir, '%(id)s.%(ext)s'),
       url,
     ], { config, timeout: SUB_TIMEOUT_MS })
-    const files = readdirSync(dir).filter((name) => /\.srt$/i.test(name))
+    const files = readdirSync(dir)
+      .filter((name) => /\.(?:srt|vtt)$/i.test(name))
+      .sort((a, b) => Number(b.toLowerCase().endsWith('.srt')) - Number(a.toLowerCase().endsWith('.srt')))
     if (files.length === 0) return null
     const raw = readFileSync(join(dir, files[0]), 'utf8')
-    const segments = parseSrtSegments(raw)
+    const segments = parseSubtitleSegments(raw)
     const text = segments.length
       ? segments.map((segment) => segment.text).join(' ').replace(/\s+/g, ' ').trim()
       : ''
@@ -228,12 +259,6 @@ async function downloadSubtitle({ url, track, config }) {
   } finally {
     try { rmSync(dir, { recursive: true, force: true }) } catch { /* 忽略 */ }
   }
-}
-
-/** 中文视频让 Whisper 按中文识别，其余交给自动语言检测。 */
-function guessLanguage(meta) {
-  const text = String((meta?.title || '') + ' ' + (meta?.desc || '').slice(0, 500))
-  return /[\u4e00-\u9fff]/.test(text) ? 'zh' : 'auto'
 }
 
 async function downloadAudioOnce({ url, config, onProgress, clients }) {
@@ -337,9 +362,7 @@ export async function fetchYoutubeContent({ url = '', title = '', config = {}, f
       const content = hit.content
       // 旧缓存没有 timedTranscript 字段时重建一次，否则无章节视频切不出逻辑段
       const complete = hit.version >= YOUTUBE_CACHE_VERSION && typeof content.timedTranscript === 'string'
-      if (complete && confirmed && !content.transcript) {
-        staleCache = content
-      } else if (complete) {
+      if (complete) {
         const cachedGate = metadataNoteGate({
           source: 'youtube',
           categories: content.categories,
@@ -351,10 +374,17 @@ export async function fetchYoutubeContent({ url = '', title = '', config = {}, f
           if (onProgress) onProgress({ stage: 'cache', message: '命中 YouTube 缓存（元数据判定跳过）', videoId: id })
           return { ...content, knowledgeGate: cachedGate.decision }
         }
-        if (onProgress) onProgress({ stage: 'cache', message: '命中 YouTube 缓存', videoId: id })
-        return content
+        const emptyTranscript = !String(content.transcript || '').trim()
+        const refreshEmpty = emptyTranscript && (confirmed || config.fetchTranscript !== false)
+        if (!refreshEmpty) {
+          if (onProgress) onProgress({ stage: 'cache', message: '命中 YouTube 缓存', videoId: id })
+          return content
+        }
+        // 旧缓存为空字幕（可能由转写瞬时失败写入）时重拉一次；不直接相信空转写。
+        staleCache = content
+      } else {
+        staleCache = content
       }
-      staleCache = content
     }
   }
 
@@ -419,6 +449,7 @@ export async function fetchYoutubeContent({ url = '', title = '', config = {}, f
     if (onProgress) onProgress({ stage: 'cache', message: '字幕刷新失败，沿用旧转写', videoId: id })
   }
 
+  let transcriptionFailed = false
   if (!transcript && config.fetchTranscript !== false && !reviewMode) {
     try {
       const modelReady = await ensureWhisperModel(config)
@@ -445,7 +476,7 @@ export async function fetchYoutubeContent({ url = '', title = '', config = {}, f
           author: meta.author,
           tags: meta.tags,
           config,
-          language: guessLanguage(meta),
+          language: guessWhisperLanguage(meta),
           totalSeconds: meta.duration,
           onProgress: (progress) => onProgress && onProgress({
             stage: 'transcribe-progress',
@@ -459,10 +490,12 @@ export async function fetchYoutubeContent({ url = '', title = '', config = {}, f
         transcript = transcription.text
         timedTranscript = transcription.timed
         transcriptSource = 'whisper'
+        if (!String(transcript || '').trim()) transcriptionFailed = true
       } finally {
         try { rmSync(audio.dir, { recursive: true, force: true }) } catch { /* 忽略 */ }
       }
     } catch (error) {
+      transcriptionFailed = true
       // 转写失败不影响元数据笔记，交给上层标记「内容依据有限」。
       if (onProgress) {
         onProgress({
@@ -475,7 +508,7 @@ export async function fetchYoutubeContent({ url = '', title = '', config = {}, f
   }
 
   const content = buildYoutubeContent({ meta, id, url: watchUrl, transcript, timedTranscript, transcriptSource })
-  // review/no-Whisper 不写完整缓存；skip 分支已在上面直接 return。
-  if (!reviewMode) writeCache(id, content, config)
+  // review/no-Whisper 不写完整缓存；音频或 Whisper 瞬时失败也不写入 30 天空字幕缓存。
+  if (!reviewMode && !transcriptionFailed) writeCache(id, content, config)
   return content
 }

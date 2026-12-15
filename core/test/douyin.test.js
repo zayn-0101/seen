@@ -1,7 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { detectSource, extractDouyinId, isDouyinJingxuanUrl } from '../lib/source.js'
-import { parseRenderData, buildDouyinChromeArgs, classifyDouyinPage } from '../lib/douyin.js'
+import { buildDouyinContent, fetchDouyinContent, parseRenderData, buildDouyinChromeArgs, classifyDouyinPage } from '../lib/douyin.js'
 import { seenKey } from '../lib/state.js'
 import { renderVideoNote } from '../lib/render.js'
 
@@ -90,4 +93,39 @@ test('classifyDouyinPage separates captcha and missing pages from empty ones', (
   const empty = classifyDouyinPage('<html>nothing here</html>')
   assert.equal(empty.ok, false)
   assert.equal(empty.reason, 'empty')
+})
+
+test('buildDouyinContent converts millisecond durations directly to seconds', () => {
+  const detail = { awemeId: '7300000000000000001', itemTitle: '时长测试', desc: '描述', video: { duration: 60000 }, authorInfo: { nickname: '作者' }, stats: { commentCount: 1 }, textExtra: [{ hashtagName: '知识' }] }
+  const content = buildDouyinContent(detail, { url: 'https://www.douyin.com/jingxuan?modal_id=7300000000000000001', id: '7300000000000000001' })
+  assert.equal(content.duration, 60)
+  assert.equal(buildDouyinContent({ ...detail, video: { duration: 2868245 } }).duration, 2868)
+  assert.equal(buildDouyinContent({ ...detail, video: { duration: 1000 } }).duration, 1)
+})
+
+test('fetchDouyinContent corrects a legacy dirty duration cache by refetching metadata', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'seen-douyin-cache-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const cacheDir = join(dir, 'cache')
+  mkdirSync(cacheDir, { recursive: true })
+  const id = '7300000000000000001'
+  const old = { source: 'douyin', platform: 'douyin', videoId: id, title: '旧标题', author: '作者', desc: '旧描述', tags: [], duration: 60000, transcript: '旧转写文本', timedTranscript: '[00:00] 旧转写文本', transcriptSource: 'whisper', contentSource: 'whisper' }
+  writeFileSync(join(cacheDir, id + '.json'), JSON.stringify({ version: 2, content: old }))
+  const detail = { awemeId: id, itemTitle: '新标题', desc: '新描述', video: { duration: 60000 }, authorInfo: { nickname: '作者' }, stats: { commentCount: 1 }, textExtra: [{ hashtagName: '知识' }] }
+  const html = '<script id="RENDER_DATA">' + encodeURIComponent(JSON.stringify({ app: { videoDetail: detail } })) + '</script>'
+  const htmlFile = join(dir, 'page.html')
+  writeFileSync(htmlFile, html)
+  const chrome = join(dir, 'fake-chrome.sh')
+  writeFileSync(chrome, ['#!/bin/sh', 'cat "' + htmlFile + '"'].join('\n') + '\n')
+  chmodSync(chrome, 0o755)
+  const chromeKey = 'chromePath'
+  const result = await fetchDouyinContent({ url: 'https://www.douyin.com/jingxuan?modal_id=' + id, config: { douyinCacheDir: cacheDir, [chromeKey]: chrome } })
+  assert.equal(result.duration, 60)
+  assert.equal(result.title, '新标题')
+  assert.equal(result.transcript, '旧转写文本')
+  assert.equal(result.transcriptSource, 'whisper')
+  const saved = JSON.parse(readFileSync(join(cacheDir, id + '.json'), 'utf8'))
+  assert.equal(saved.version, 3)
+  assert.equal(saved.content.duration, 60)
+  assert.equal(saved.content.transcript, '旧转写文本')
 })

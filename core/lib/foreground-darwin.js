@@ -430,6 +430,23 @@ function matchesCustomBrowser(app, config) {
   return names.some((name) => appKey(name) === key)
 }
 
+/** 把菜单栏 AX 快照转成 ForegroundResult；返回 null 表示需要继续走安全回退。 */
+export function foregroundFromSnapshot(snapshot) {
+  if (!snapshot || snapshot.ok !== true) return null
+  const app = String(snapshot.app || '').trim()
+  const title = String(snapshot.title || '')
+  const url = String(snapshot.url || '')
+  if (title || url) {
+    return { platform: 'darwin', app, title, url, source: 'ax-snapshot', permission: 'ok' }
+  }
+  // app 为空表示前台明确不是受支持的浏览器（AXReader 只写浏览器窗口）；
+  // app 非空但标题/URL 为空表示浏览器窗口读空，需要继续用其他通道确认。
+  if (!app) {
+    return { platform: 'darwin', app: '', title: '', url: '', source: 'ax-snapshot', permission: 'ok' }
+  }
+  return null
+}
+
 /**
  * 观察 macOS 前台窗口。
  * 返回 ForegroundResult；权限不足时 error 带可读原因、permission 标明分类。
@@ -437,16 +454,8 @@ function matchesCustomBrowser(app, config) {
 export async function observeDarwin(config = {}) {
   // 菜单栏应用自己读 AX 并写快照，服务端只读文件；这样 TCC 归属 Seen，而不是内嵌 node。
   const snapshot = await readForegroundSnapshot(config.stateDir)
-  if (snapshot && (snapshot.title || snapshot.url)) {
-    return {
-      platform: 'darwin',
-      app: String(snapshot.app || ''),
-      title: String(snapshot.title || ''),
-      url: String(snapshot.url || ''),
-      source: 'ax-snapshot',
-      permission: 'ok',
-    }
-  }
+  const fromSnapshot = foregroundFromSnapshot(snapshot)
+  if (fromSnapshot) return fromSnapshot
 
   const front = await readFrontApp()
   const app = front.app

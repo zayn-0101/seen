@@ -211,21 +211,62 @@ export function whisperModelUrls(model = DEFAULT_MODEL) {
   return [...new Set(bases)].map((base) => base + '/ggerganov/whisper.cpp/resolve/main/ggml-' + model + '.bin')
 }
 
-async function downloadTo(url, target, { timeout = BINARY_DOWNLOAD_TIMEOUT_MS, minBytes = 1024, onProgress } = {}) {
-  mkdirSync(dirname(target), { recursive: true })
-  const temp = target + '.part'
+/** 独立临时文件名：与目标同目录（保证 rename 原子），失败只清理这个临时文件。 */
+function stagingPath(target) {
+  const suffix = target.toLowerCase().endsWith('.exe') ? '.exe' : ''
+  const base = suffix ? target.slice(0, -suffix.length) : target
+  return base + '.part-' + process.pid + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8) + suffix
+}
+
+/** 把响应写入调用方给出的临时文件；处理背压与写入流错误，不改动最终目标。 */
+async function downloadTo(url, destination, { timeout = BINARY_DOWNLOAD_TIMEOUT_MS, minBytes = 1024, onProgress } = {}) {
+  mkdirSync(dirname(destination), { recursive: true })
   const res = await fetch(url, { signal: AbortSignal.timeout(timeout) })
   if (!res.ok || !res.body) throw new Error('HTTP ' + res.status)
   const total = Number(res.headers.get('content-length')) || 0
   let received = 0
   let lastReport = 0
-  const out = createWriteStream(temp)
+  const out = createWriteStream(destination)
+  let streamError = null
+  out.on('error', (error) => { streamError = error })
   const reader = res.body.getReader()
+  const writeChunk = (buffer) => new Promise((resolve, reject) => {
+    if (streamError) { reject(streamError); return }
+    let settled = false
+    const cleanup = () => {
+      out.off('error', onError)
+      out.off('drain', onDrain)
+    }
+    const onError = (error) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(error)
+    }
+    const onDrain = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve()
+    }
+    let accepted
+    try {
+      accepted = out.write(buffer)
+    } catch (error) {
+      onError(error)
+      return
+    }
+    if (accepted) { cleanup(); resolve(); return }
+    out.once('error', onError)
+    out.once('drain', onDrain)
+  })
   try {
     while (true) {
       const { value, done } = await reader.read()
       if (done) break
-      out.write(Buffer.from(value))
+      if (!value || value.length === 0) continue
+      await writeChunk(Buffer.from(value))
+      if (streamError) throw streamError
       received += value.length
       const now = Date.now()
       if (onProgress && now - lastReport > 800) {
@@ -237,18 +278,34 @@ async function downloadTo(url, target, { timeout = BINARY_DOWNLOAD_TIMEOUT_MS, m
         })
       }
     }
-    await new Promise((resolve, reject) => out.end((error) => (error ? reject(error) : resolve())))
+    if (streamError) throw streamError
+    await new Promise((resolve, reject) => {
+      let settled = false
+      const fail = (error) => {
+        if (settled) return
+        settled = true
+        reject(error)
+      }
+      out.once('error', fail)
+      out.end((error) => {
+        if (settled) return
+        if (error) { fail(error); return }
+        settled = true
+        resolve()
+      })
+    })
+    if (streamError) throw streamError
   } catch (error) {
     try { out.destroy() } catch { /* 忽略 */ }
-    try { rmSync(temp, { force: true }) } catch { /* 忽略 */ }
+    try { await reader.cancel(error) } catch { /* 忽略 */ }
+    try { rmSync(destination, { force: true }) } catch { /* 忽略 */ }
     throw error
   }
-  const size = statSync(temp).size
+  const size = statSync(destination).size
   if (size < minBytes) {
-    try { rmSync(temp, { force: true }) } catch { /* 忽略 */ }
+    try { rmSync(destination, { force: true }) } catch { /* 忽略 */ }
     throw new Error('下载内容过小（' + size + ' 字节）')
   }
-  renameSync(temp, target)
   return size
 }
 
@@ -265,8 +322,8 @@ let ffmpegTask = null
 let ffmpegTried = false
 
 /** 下载 ffmpeg 静态二进制到 ~/.seen/bin 并校验；并发调用共享同一次下载。 */
-export async function installFfmpeg({ force = false, onProgress } = {}) {
-  const target = ffmpegInstallPath()
+export async function installFfmpeg({ force = false, onProgress, target: targetOverride = '' } = {}) {
+  const target = targetOverride ? String(targetOverride) : ffmpegInstallPath()
   if (!force && existsSync(target) && await verifyRuns(target)) {
     return { ok: true, path: target, skipped: true }
   }
@@ -282,25 +339,26 @@ export async function installFfmpeg({ force = false, onProgress } = {}) {
       // 官方 GitHub 失败时按镜像重试（国内直连常常超时）
       let lastError = null
       for (const candidate of downloadCandidates(url)) {
+        const stage = stagingPath(target)
         try {
-          await downloadTo(candidate, target, {
+          await downloadTo(candidate, stage, {
             timeout: BINARY_DOWNLOAD_TIMEOUT_MS,
             minBytes: 1024 * 1024,
             onProgress: (p) => onProgress && onProgress({ ...p, stage: 'download', message: '正在下载 ffmpeg' }),
           })
-          const actualSha = createHash('sha256').update(readFileSync(target)).digest('hex')
+          const actualSha = createHash('sha256').update(readFileSync(stage)).digest('hex')
           if (actualSha !== expectedSha) throw new Error('SHA256 校验失败：下载的 ffmpeg 与官方校验值不符，已中止安装')
-          chmodSync(target, 0o755)
-          if (!await verifyRuns(target)) throw new Error('下载的 ffmpeg 无法运行')
+          chmodSync(stage, 0o755)
+          if (!await verifyRuns(stage)) throw new Error('下载的 ffmpeg 无法运行')
+          renameSync(stage, target)
           return { ok: true, path: target }
         } catch (error) {
           lastError = error
-          try { rmSync(target, { force: true }) } catch { /* 忽略 */ }
+          try { rmSync(stage, { force: true }) } catch { /* 忽略 */ }
         }
       }
       throw lastError || new Error('下载失败')
     } catch (error) {
-      try { rmSync(target, { force: true }) } catch { /* 忽略 */ }
       return { ok: false, error: String(error?.message || error || '下载失败') }
     } finally {
       ffmpegTask = null
@@ -324,8 +382,8 @@ export async function ensureFfmpeg(config = {}, { onProgress } = {}) {
 let modelTask = null
 
 /** 下载 Whisper 模型到 ~/.seen/models；HF_ENDPOINT → huggingface → hf-mirror 依次尝试。 */
-export async function installWhisperModel({ model = DEFAULT_MODEL, force = false, onProgress } = {}) {
-  const target = whisperModelPath(model)
+export async function installWhisperModel({ model = DEFAULT_MODEL, force = false, onProgress, target: targetOverride = '' } = {}) {
+  const target = targetOverride ? String(targetOverride) : whisperModelPath(model)
   const modelInfo = WHISPER_MODELS.find((item) => item.id === model)
   const sizeText = modelInfo ? `（约 ${modelInfo.sizeMb}MB）` : ''
   if (!force && existsSync(target) && statSync(target).size > 100 * 1024 * 1024) {
@@ -336,9 +394,10 @@ export async function installWhisperModel({ model = DEFAULT_MODEL, force = false
     const urls = whisperModelUrls(model)
     let lastError = null
     for (const url of urls) {
+      const stage = stagingPath(target)
       try {
         if (onProgress) onProgress({ stage: 'download', message: `正在下载 Whisper 模型${sizeText}` })
-        await downloadTo(url, target, {
+        await downloadTo(url, stage, {
           timeout: MODEL_DOWNLOAD_TIMEOUT_MS,
           minBytes: 100 * 1024 * 1024,
           onProgress: (p) => onProgress && onProgress({
@@ -347,10 +406,11 @@ export async function installWhisperModel({ model = DEFAULT_MODEL, force = false
             message: '正在下载 Whisper 模型' + (p.percent === null ? '' : ' ' + p.percent + '%'),
           }),
         })
+        renameSync(stage, target)
         return { ok: true, path: target }
       } catch (error) {
         lastError = error
-        try { rmSync(target + '.part', { force: true }) } catch { /* 忽略 */ }
+        try { rmSync(stage, { force: true }) } catch { /* 忽略 */ }
       }
     }
     return { ok: false, error: String(lastError?.message || lastError || '下载失败') }
@@ -459,6 +519,12 @@ export function estimateTranscribeMinutes(seconds) {
 /* ------------------------------------------------------------------ */
 /* 转写                                                                 */
 /* ------------------------------------------------------------------ */
+
+/** 标题/简介含中文用 zh，其余交给 whisper 自动检测；YouTube、B 站与抖音共用。 */
+export function guessWhisperLanguage(meta = {}) {
+  const text = String(meta?.title || '') + ' ' + String(meta?.desc || '').slice(0, 500)
+  return /[\u4e00-\u9fff]/.test(text) ? 'zh' : 'auto'
+}
 
 /**
  * 组装 whisper-cli 参数（argv[0] 为 bin）。

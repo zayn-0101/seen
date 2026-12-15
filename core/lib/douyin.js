@@ -16,11 +16,11 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { extractDouyinId, sourceLabel } from './source.js'
 import { normalizePublishedAt } from './dates.js'
-import { ensureFfmpeg, ensureWhisperModel, estimateTranscribeMinutes, findFfmpeg, findWhisperCli, findWhisperModel, transcribeAudio } from './whisper.js'
+import { ensureFfmpeg, ensureWhisperModel, estimateTranscribeMinutes, findFfmpeg, findWhisperCli, findWhisperModel, transcribeAudio, guessWhisperLanguage } from './whisper.js'
 
 const execFileP = promisify(execFile)
 const CACHE_DIR = join(homedir(), '.seen', 'cache', 'douyin')
-const DOUYIN_CACHE_VERSION = 2
+const DOUYIN_CACHE_VERSION = 3
 const DOUYIN_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
 const CHROME_TIMEOUT_MS = 70000
 const FFMPEG_TIMEOUT_MS = 600000
@@ -176,12 +176,13 @@ function normalizeTags(detail) {
   return [...new Set(tags)].slice(0, 20)
 }
 
-function buildContent(detail, { url, id, transcript, timedTranscript = '', transcriptSource = 'whisper' } = {}) {
+export function buildDouyinContent(detail, { url, id, transcript, timedTranscript = '', transcriptSource = 'whisper' } = {}) {
   const title = String(detail?.itemTitle || detail?.desc || '').split(/\n/)[0].trim() || '未命名抖音视频'
   const desc = String(detail?.desc || '').trim()
   const tags = normalizeTags(detail)
-  const durationUs = Number(detail?.video?.duration) || 0
-  const duration = durationUs > 100000 ? Math.round(durationUs / 1000) : Math.round(durationUs)
+  // 抖音页面里的 video.duration 是毫秒；直接按毫秒换算，避免短视频被误当成秒。
+  const durationMs = Number(detail?.video?.duration) || 0
+  const duration = durationMs > 0 ? Math.round(durationMs / 1000) : 0
   const totalComments = Number(detail?.stats?.commentCount) || 0
   const totalDanmaku = Number(detail?.danmakuControl?.danmakuCnt) || 0
   const text = String(transcript || '').trim()
@@ -219,28 +220,31 @@ function buildContent(detail, { url, id, transcript, timedTranscript = '', trans
   }
 }
 
-function cachePath(id) {
-  return join(CACHE_DIR, String(id) + '.json')
+function cacheRoot(config = {}) {
+  return String(config.douyinCacheDir || CACHE_DIR)
+}
+
+function cachePath(id, config = {}) {
+  return join(cacheRoot(config), String(id) + '.json')
 }
 
 function readCache(id, config = {}) {
   try {
-    const file = cachePath(id)
+    const file = cachePath(id, config)
     if (!existsSync(file)) return null
     const days = Number(config.douyinCacheDays ?? 30)
     const maxAge = (Number.isFinite(days) && days > 0 ? days : 30) * 24 * 60 * 60 * 1000
     if (Date.now() - statSync(file).mtimeMs > maxAge) return null
     const data = JSON.parse(readFileSync(file, 'utf8'))
     if (!data || !data.content || !data.content.videoId) return null
-    if ((Number(data.version) || 1) < DOUYIN_CACHE_VERSION) return null
-    return data.content
+    return { content: data.content, version: Number(data.version) || 1 }
   } catch { return null }
 }
 
-function writeCache(id, content) {
+function writeCache(id, content, config = {}) {
   try {
-    mkdirSync(CACHE_DIR, { recursive: true })
-    writeFileSync(cachePath(id), JSON.stringify({ version: DOUYIN_CACHE_VERSION, content, savedAt: new Date().toISOString() }, null, 2), 'utf8')
+    mkdirSync(cacheRoot(config), { recursive: true })
+    writeFileSync(cachePath(id, config), JSON.stringify({ version: DOUYIN_CACHE_VERSION, content, savedAt: new Date().toISOString() }, null, 2), 'utf8')
   } catch { /* 缓存失败不影响主流程 */ }
 }
 
@@ -301,9 +305,11 @@ async function downloadAudio(playUrl, config, onProgress) {
 export async function fetchDouyinContent({ url, title = '', config = {}, force = false, onProgress } = {}) {
   const id = extractDouyinId(url)
   if (!id) throw new Error('无法从抖音链接中识别视频 ID')
+  let staleCache = null
   if (!force) {
-    const cached = readCache(id, config)
-    if (cached) {
+    const hit = readCache(id, config)
+    if (hit && hit.version >= DOUYIN_CACHE_VERSION) {
+      const cached = hit.content
       if (onProgress) onProgress({ stage: 'cache', message: '命中抖音缓存', videoId: id })
       if (onProgress) {
         onProgress({
@@ -317,16 +323,27 @@ export async function fetchDouyinContent({ url, title = '', config = {}, force =
       }
       return cached
     }
+    if (hit) {
+      staleCache = hit.content
+      if (onProgress) onProgress({ stage: 'cache', message: '旧版抖音缓存，重新读取视频信息以校正时长', videoId: id })
+    }
   }
 
   if (onProgress) onProgress({ stage: 'page', message: '解析抖音精选页面', videoId: id })
-  let detail = await readPage(url, config, onProgress)
+  let detail
+  try {
+    detail = await readPage(url, config, onProgress)
+  } catch (error) {
+    if (staleCache) {
+      if (onProgress) onProgress({ stage: 'cache', message: '抖音页面读取失败，沿用旧缓存', videoId: id })
+      return staleCache
+    }
+    throw error
+  }
   if (String(detail.awemeId || '') !== String(id)) {
     throw new Error('抖音页面返回的视频与链接不一致')
   }
-  const playUrl = mediaUrl(detail)
-  if (!playUrl) throw new Error('抖音页面没有返回可播放地址')
-  const meta = buildContent(detail, { url, id })
+  const meta = buildDouyinContent(detail, { url, id })
   if (onProgress) {
     onProgress({
       stage: 'metadata',
@@ -337,6 +354,20 @@ export async function fetchDouyinContent({ url, title = '', config = {}, force =
       duration: meta.duration,
     })
   }
+  if (staleCache && String(staleCache.transcript || '').trim()) {
+    const content = buildDouyinContent(detail, {
+      url,
+      id,
+      transcript: staleCache.transcript,
+      timedTranscript: staleCache.timedTranscript,
+      transcriptSource: staleCache.transcriptSource || 'whisper',
+    })
+    writeCache(id, content, config)
+    if (onProgress) onProgress({ stage: 'transcribed', message: '已更新抖音缓存元数据', videoId: id, length: content.transcript.length })
+    return content
+  }
+  const playUrl = mediaUrl(detail)
+  if (!playUrl) throw new Error('抖音页面没有返回可播放地址')
   if (onProgress) onProgress({ stage: 'audio', message: '下载并提取音频', videoId: id, duration: meta.duration })
   const audio = await downloadAudio(playUrl, config, onProgress)
   try {
@@ -361,6 +392,7 @@ export async function fetchDouyinContent({ url, title = '', config = {}, force =
       author: meta.author,
       tags: meta.tags,
       config,
+      language: guessWhisperLanguage({ title: meta.title, desc: meta.desc }),
       totalSeconds: meta.duration,
       onProgress: (progress) => onProgress && onProgress({
         stage: 'transcribe-progress',
@@ -372,8 +404,8 @@ export async function fetchDouyinContent({ url, title = '', config = {}, force =
       }),
     })
     const transcript = transcription.text
-    const content = buildContent(detail, { url, id, transcript, timedTranscript: transcription.timed })
-    writeCache(id, content)
+    const content = buildDouyinContent(detail, { url, id, transcript, timedTranscript: transcription.timed })
+    writeCache(id, content, config)
     if (onProgress) onProgress({ stage: 'transcribed', message: '转写完成', videoId: id, length: transcript.length })
     return content
   } finally {
