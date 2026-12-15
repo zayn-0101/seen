@@ -1088,3 +1088,28 @@
 9. **全仓构建与文档：通过。** `npm run check` 覆盖 184 个文件通过；按仓库约定隔离 `HOME`/`TMPDIR`/`SEEN_*` 后 `npm test` 775/775、0 失败 0 跳过（直接使用本机 HOME 时，`douyin.test.js` 的缺模型前置校验会读到真实 `~/.seen/models`，属于本机环境干扰，不是代码回归）。`(cd menubar && ./build.sh)` 通过，产物 `menubar/dist/Seen.app` 版本 0.9.1、arm64、Seen Local Signing 签名。隔离副本 `storage:preview` 为 archive 模式、0 issue（65 笔记/320 卡/65 字幕/180 文件，`rehearsal.v2Compatible:true`）；`self-check` 65 篇、错误 0 警告 0、索引 1,054 条双链与 12 篇手册无问题；`check-learning --terms` 65 篇/65 份字幕（35 份带时间轴）异常 0，抽 20 题全部找回原篇与字幕片段，概念术语 514/541，检索中位 49.3ms。四份文档已同步：架构补三段式队列/证据/用量/档案 v2/新模块，契约补 Wave4 最终接口，README 补用户可见能力与恢复边界，本文记录九道门槛。
 
 - **独立最终签收**：由 Lane V 对上述提交后的当前字节只读复核；签收前不得宣布 Track A 完成。未覆盖：真实 vault/TCC 授权、真实断电或写满磁盘、真实平台抓取与在线模型、物理双机实时同步、Intel Mac 和 GUI 人工走查；这些仍按已有隔离测试和本地验证边界记录。
+
+## 2026-12-16 · Track B E4 Knowledge Diff 验收
+
+- 范围：Track B 的第一项 E4（后置独立双源知识对照）。基线为已签收的 Track A `evolution/track-a` @ `d2574af7104dac19e8cb9992eea1d7bd745fb9f3`；在 `evolution/track-b` 上实现，未进入 E5/E3/E1/E6/E2，未 push、未公开发版、未升级已安装应用或对真实库写入/迁移。
+- 协议先行：`docs/knowledge-diff-protocol.md` v1（`8965539`，sha256 `24525a2f93e8fb4cbef69b85dcec90d4e5973e5f36be464413c3d8abed4d7a22`）被 Lane V t41 判 NEEDS_REVISION（3 blocker、3 high、3 medium、1 low，KD-01–KD-10）；v2 `fe1401d`（sha256 `29521a0847752129ecfd22a7d8e915500d755dac4513be7fb2785cce6c3fa59b`）逐项关闭十条并获 t42 第 2 轮独立只读评审 PASS（无阻断项）。随后 `2023663`、`a899702` 只修四条非阻断文字注记并回填评审记录；文件 210 行，最终 sha256 `5e38772e90cd2167ac574528727a6641110afef3fe1a8a50df952917fb135123`。实现前未动生产代码或持久化格式。
+- 实现：新增 `core/lib/knowledge-diff.js`（canonicalizeWithMap、matchEvidence、secondsForEvidence、validateKnowledgeDiff、knowledgeDiffFingerprint、renderKnowledgeDiffReport 等）与 controller `knowledgeDiff()`；`core/lib/study.js` 的 hydrated `knowledgeDiffCandidates(view, hydrated)` 与 `study.read('explore').links` 共用前四候选；`core/lib/paths.js` 加 `knowledgeDiffRelPath`；`core/lib/vault-search.js` 加 `知识对照` kind 并默认排除；`core/lib/storage-preview.js` 加 `counts.knowledgeDiffs`；`server/index.js` 加 `POST /api/knowledge-diff`（通用只读闸前专用四字段拒绝）与 `/api/notes/open` 报告专用白名单；`web/study.js` / `web/study.css` 加阅读页「知识对照」折叠面板（点击才请求、前四候选、四类关系中文名、双侧 evidence/seconds/说明/条件、打开报告按钮及「模型归纳，非事实核验」固定声明）。
+- 集成补漏：核对 t45 后发现阅读页面板漏标协议要求的免责声明，`t46`（`1d1aa0a`）补上并在 `core/test/study-ui.test.js` 加 DOM 断言；`t47`（`31cfd3e`）新增 `core/test/knowledge-diff-acceptance.test.js` 5 项补 §10 的主总结未污染、隐私日志/指纹手写不变、全坏候选 dropped 与手写区证据过滤断言。二者只加测试/UI，无生产行为回退。
+- 测试：E4 新增 `knowledge-diff.test.js` 11、`knowledge-diff-engine.test.js` 8、`knowledge-diff-search-preview.test.js` 2、`knowledge-diff-http.test.js` 4、`knowledge-diff-acceptance.test.js` 5、`study-ui.test.js` 新增 5（合计 35 项）；全套由 Track A 的 775 增至 810，810/810 pass、0 fail 0 skip（隔离 HOME/TMPDIR/SEEN_*，27.4s）。`npm run check` 通过 190 个文件。`(cd menubar && ./build.sh)` exit 0（0.9.1 arm64，隔离 HOME 用 ad-hoc 签名）。
+- 隔离库只读脚本：`storage:preview` 为 archive，0 issue，65 notes / 320 cards / 180 files，`counts.knowledgeDiffs:0`、`rehearsal.ok:true`、`v2Compatible:true`；`self-check` 65 篇 0 错误 0 警告，索引 1054 条双链 12 篇手册；`check-learning --terms` 65 篇 65 份字幕 35 份时间轴异常 0，抽 20 题全部找回，概念术语 514/541。E4 后复跑 `benchmark:storage` 两档 passed。
+
+### E4 协议 §10 验收清单
+
+1. **主总结未污染：通过。** `knowledge-diff-acceptance.test.js` 捕获 processTitle 的 summarize 请求，旧笔记独有 canary/旧笔记文本出现次数 0，主总结前后哈希相等；knowledgeDiff 不改原笔记、不发 saved、不写 state。
+2. **成功路径：通过。** `knowledge-diff-engine.test.js` 四类 relation 均出现，noteId 非空，seconds 来自时间链接否则 null，evidence 是 managedText 的实际 slice，dropped:0，报告含双侧 evidence 与「模型归纳，非事实核验」，原笔记哈希不变、state 深等、无 saved。
+3. **证据反例：通过。** `knowledge-diff.test.js`/`-engine.test.js` 覆盖编造、单侧、改字、手写区/我的补充被丢；非法 relation、空 explanation、HTML 注入/控制字符被丢且其余转义；空白差回填原文 slice，粗体/列表差异丢，重复取最左，跨行看起始行，裸 `[mm:ss]` 不算秒，假数字被丢。
+4. **无依据不生成：通过。** items 空 → generated:false/reason:no-evidence/reportPath:null/dropped:0 且不写文件；全坏 N 条 → dropped:N 且不写报告。
+5. **候选与输入：通过。** 无 note/same/non-related/too-large 对应 409、模型 0 次、文件不变；raw getHistory 无 conceptDetails 时 hydrated 后 `study.read('explore').links.slice(0,4)` 的候选被接受、前四之外被拒；非法 body 400 invalid-input；只读 POST 409 四字段。
+6. **幂等与并发：通过。** 同 notePath/previous 同结果再次请求同 reportPath、reused:true、文件字节未改；`Promise.all` 并发无覆盖；不同结果另写；同 fingerprint 不同内容 409 conflict；createdAt 不参与比较。
+7. **隐私：通过。** 手写区/个人回顾 canary 在 `ctx.llm.stream` 请求 0 次、报告/state/poll.log/usage.json 不含；只改手写区 canary 不改变 fingerprint/reportPath（`knowledge-diff-acceptance.test.js`）。
+8. **浏览/安全/搜索：通过。** `/api/notes/open` 只打开 regex+type 合法报告，任意 `资料/对照/*.md`、错 type、`../`、绝对路径、其他目录被拒；readOnly 不显示按钮且不自动请求；独有 canary 报告 `/api/search` 命中 0；`storage-preview.counts.knowledgeDiffs` 正确 +1、不落 `counts.other`。
+9. **响应闭合：通过。** generated:true 必带 dropped；所有错误 `{ok:false,code,message,error}` 且 error===message；readOnly 非旧裸 error；invalid input 有 code（`knowledge-diff-http.test.js`）。
+10. **回归：通过。** `npm run check && npm test` 810/810、menubar build、隔离 storage:preview/self-check/check-learning 全过（见上）。
+11. **文档：通过。** 协议评审记录、`docs/contracts.md` E4 实现契约、`docs/architecture.md` 知识对照、README 用户说明与本文已同步。
+
+- 未覆盖：真实 vault/TCC、真实断电、真实平台/在线模型、物理双机、Intel Mac 与人工 GUI 走查。独立最终签收由 Lane V 对上述提交后的最终字节只读复核。

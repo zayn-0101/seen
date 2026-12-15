@@ -24,6 +24,14 @@
 - 模型调用统计写入 `<stateDir>/usage.json` v1（0600，原子写），按月份、阶段、供应商和模型汇总业务调用数、实际请求数、耗时与输入/输出 Token。没有 usage 返回时记 `usageAvailable:false`，不为拿 usage 重放请求；`GET /api/usage` 读取本月汇总，写统计失败不影响总结或问答。
 - 阅读器把笔记双链在本地渲染为按钮。点击已登记笔记或白名单内的生成页时调用 `POST /api/notes/open`，服务端先验证登记路径或生成页，再启动 Obsidian；网页不另存渲染副本，不执行笔记 HTML，不自动加载外部资源。菜单栏的「收录剪贴板链接」只在用户点击时读取一次 `NSPasteboard.general`，校验单个支持的链接后提交 `POST /api/queue/accept`，不传 `force` / `userConfirmed`，不自动轮询或监听剪贴板。
 
+### 知识对照（E4）
+
+- 知识对照只在当前笔记保存后由用户从阅读页主动触发（`POST /api/knowledge-diff`，body `{ notePath, previousNotePath }`），不进入自动整理、总结提示词或主总结路径；报告是独立产物，不自动回写旧笔记。
+- 候选只取同一篇当前笔记的相关笔记视图：`study.knowledgeDiffCandidates(view, hydratedRows(getHistory()))` 与阅读页 `data.links` 共用 `related(view, hydrated).slice(0, 4)`。服务端拒绝不在候选内的旧笔记；只读双方 `managedText`，不读手写区、个人回顾、版本或字幕原文；两侧 managedText 合计超过 60,000 字在调用模型前拒绝。
+- 模型只返回候选 `items`。`core/lib/knowledge-diff.js` 做冻结规范化与证据校验：按 Unicode 字形簇映射回 `managedText` 的实际 slice，evidence 只取该原文片段；seconds 只从匹配起点所在原行的 Markdown 时间链接派生（`t` 为数字或数字加 `s`），不使用模型给的 noteId/seconds。relation 四值为 common（共同点）、addition（补充）、disagreement（分歧）、example（例证）。无有效条目时返回 generated:false、reason:"no-evidence" 且不写报告。
+- 指纹只依赖双方 `noteId`、`digest(managedText)` 与通过校验并按模型顺序保留的 items，不含 createdAt 或手写区。独立报告写 `<noteRoot>/资料/对照/knowledge-diff-<16位小写hex>.md`（`expectedText:null` 的 create-only 原子写；已存在则读回，按排除 createdAt 的可比内容判 reused 或 409 conflict，不覆盖）。frontmatter 有 type: knowledge-diff、format: 1、createdAt、currentNote、previousNote、knowledgeDiffVersion: 1；正文带双侧 evidence、seconds、explanation、conditions 和「模型归纳，非事实核验」。不写 state、不发 saved、不重建索引、不改任一原笔记。
+- `vault-search.js` 有独立的 `知识对照` kind 并在默认搜索跳过，`/api/search` 永不返回；`storage-preview` 只把合法文件名且 frontmatter `type: knowledge-diff` 的报告列入 `counts.knowledgeDiffs`。`/api/notes/open` 只额外放行该目录下文件名匹配 `knowledge-diff-[0-9a-f]{16}.md` 且 frontmatter type: knowledge-diff 的普通文件，未把 `对照` 加进通用生成页目录。阅读页仅在非只读且有相关笔记时显示「知识对照」折叠面板，点击后才请求，界面固定显示「模型归纳，非事实核验」。
+
 ## 数据流
 
 ```
@@ -172,7 +180,8 @@
     ├── 概念/<概念名>.md    # 出现 ≥2 篇才建
     ├── 主题/<主题名>.md    # 出现 ≥3 篇才建
     ├── 字幕/<笔记名>.md    # 原始字幕/转写存档，不参与索引
-    └── 回顾/               # 每周回顾、个人回顾、深入回顾及对照阅读，已有文件不覆盖
+    ├── 回顾/               # 每周回顾、个人回顾、深入回顾及对照阅读，已有文件不覆盖
+    └── 对照/               # 知识对照报告（knowledge-diff-*.md），不参与索引与搜索
 ```
 
 重写笔记前的 .bak 与迁移副本放在 vault 外的 `~/.seen/backups/`。
@@ -219,10 +228,11 @@
 | note-versions.js | 身份核对、卡片解析、内容退化检查、版本存储和校验 |
 | note-edits.js | 手写区追加、学科调整与合并、版本恢复、冲突检测和中断恢复 |
 | retrieval.js | 本地选段、字幕证据、问答、对照与深入回顾 |
+| knowledge-diff.js | 保存后主动触发的双源知识对照：冻结规范化、原文证据/秒数回填、指纹、报告渲染 |
 | review-schedule.js | 兼容旧整篇复习的到期队列与统计，提供本地日期函数 |
 | tags.js | 标签归一（学科/主题/概念）、主题词表与包含合并、主题标签合并；类型不写标签，按 contentType 派生索引分区 |
 | concept.js | 概念归一、跨笔记关联打分、概念索引 |
-| paths.js | 两种目录布局、笔记/手册/字幕/概念页/主题页相对路径、状态路径重映射 |
+| paths.js | 两种目录布局、笔记/手册/字幕/概念页/主题页/知识对照报告相对路径、状态路径重映射 |
 | render.js | 三类 Markdown 渲染、结构区块与时间链接、复习卡片、类型字段补丁、Mermaid 转义 |
 | vault-access.js | 笔记库权限探针（子进程）、熔断守卫、串行队列、超时保护、drain |
 | vault-path.js | vault 内路径校验：realpath + lstat、写拒绝符号链接、安全读/写/列目录/重命名 |
@@ -232,7 +242,7 @@
 | transcript-note.js | 字幕存档的渲染与还原（type: transcript，不参与索引） |
 | topic-pages.js | 概念页（≥2 篇）与主题综述（≥3 篇）的聚合与渲染 |
 | rebuild.js | 按 state 全量重建索引、概念页、主题页、手册与总览 |
-| vault-search.js | 笔记库全文搜索（文件名加权 + 正文命中 + 命中来源）、markdown 文件枚举 |
+| vault-search.js | 笔记库全文搜索（文件名加权 + 正文命中 + 命中来源）、markdown 文件枚举；`知识对照` kind 默认排除 |
 | ask.js | 问笔记库：检索结果拼上下文、模型回答与 `[[路径\|标题]]` 引用提取 |
 | note-check.js | 笔记结构 / 标签 / 章节时间轴 / 双链的纯函数断言（离线自检与模型回放回归） |
 | note-clean.js | 旧笔记清理（去掉 format 2 时代的封面字段与封面图） |
@@ -248,5 +258,5 @@
 | storage-guard.js | 启动保护、档案清单和原文登记核对 |
 | storage-io.js | 档案 Markdown 适配、pending 续写、原子写与故障点 |
 | storage-session.js | 学习档案准备/确认、日常提交、模式、设备与写入权 |
-| storage-preview.js | 只读盘点与回退演练；不向界面或命令返回原文 |
+| storage-preview.js | 只读盘点与回退演练；不向界面或命令返回原文；`counts.knowledgeDiffs` |
 | index.js | 引擎入口、轮询、编排、内部工具注册 |
