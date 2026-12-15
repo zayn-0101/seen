@@ -1037,3 +1037,97 @@ Lane B 的 `analyze.js` 用 `parseClock` 语义替代现有 `clockToSeconds` 的
 
 - 数据流向（S1 摘要）：原始字幕 / 转写原文是数字与原话的唯一接地依据；校对后字幕只做专名 / 术语（带 span）证据，不得作为数字证据；用户手写区（MANUAL / 我的补充）与含个人想法的回顾严禁进入任何模型、接地、档案与日志，只能纯本地浏览。
 - 事件签名（S2）：`broadcast({ type, data, at })` 单对象；状态枚举 `accepted / running / committing / committed / unchanged / cancelled / failed / partial / recovery-required`；`recovery-required` 客户端不得当普通失败自动重试。
+
+---
+
+## Track A 演进契约冻结（Wave 2：F01–F05 全部、S1–S2）
+
+> 2026-12-15 Tech Lead 在 Wave 2 启动前冻结。来源：docs/evolution-execution-plan.md §2（80–165 行）。前文 Wave 1 的 F04/F05 向后兼容条款继续有效；本节补齐 F01–F05 全部共享契约与 S1–S2 全表，Wave 2 各 WP 以此为跨 Lane 接口依据。
+
+### F01 · 准备与提交契约（三段式管线）
+将重型采集/转写/模型计算与持久化提交彻底解耦：
+```text
+收录请求 ──► [慢任务准备队列（可并发/可取消，不持存储锁）] ──► 候选产物 + base 指纹
+                                                                      │
+评分 / 反思 / 局部编辑 ──────────────────────────────────────────────┼──► [统一串行提交器（短锁）]
+                                                                      │       ├─ 重读当前原文/身份/手写/评分/类型锁
+                                                                      │       ├─ 校验冲突与修订号
+                                                                      │       ├─ 写原文 + 档案 + 清单最后确认
+                                                                      │       ▼
+                                                              [提交后副作用]：SSE saved 通知 / 派生页 / mnemon / 打开 Obsidian
+```
+- **准备产物结构**：`{ jobId, identity, intent, base: { libraryId, generation, noteId, notePath, sourceHash, transcriptHash, preferenceRevision }, candidate: { summary, concepts, reviewCards, transcript, grounding } }`（禁止在准备阶段生成直接覆盖磁盘的最终 Markdown）。
+- **提交冲突原则**：准备期间发生无关卡片评分允许保留最新评分后继续提交；若目标正文、手写区、视频身份或写入权代次发生冲突，停止覆盖并返回明确冲突状态。
+- **四态提交结果**：`{ outcome: 'committed' | 'partial' | 'unchanged' | 'recovery-required', operationId, notePath, persisted, warnings }`。
+  - **仅 `committed`** 允许发出最终 `saved` 通知、调用 `mnemon` 或打开 Obsidian（彻底消除当前“档案提交失败但用户已收到保存成功”的漏洞）。
+  - `writer` 模式下以**档案清单确认**为最终成功依据；清单已确认但本机缓存写入失败时，走缓存恢复，禁止重跑原操作。
+
+### F02 · 学习档案 v2 分片、幂等与超限契约
+- **保留 v2 格式不升版本**：大变更（>256 KiB）拆分为连续 v2 事件，严禁新增 `partIndex`/`partCount` 等未定义字段。
+  - 事件 ID：`partId = i === 0 ? op.id : digest(op.id + ':part:' + i)`（全为合法 64 位十六进制）。
+  - 命名空间隔离：拒绝新外部请求占用内部派生保留模式，构造前校验全批 ID 无冲突。
+  - 按完整 `put`/`remove` 条目切分，每片连续推进 `seq`/`prev`/`head`，保持相同 `action`/`request`/`at`/`day`/`zone`；首片必须保留幂等重放所需的关键条目（如 `grade` 的目标卡片进度，满足 `storage-session.js:169-173`）。
+  - 所有分片在内存中完整构造并通过校验后，仅调用一次 `io.commit()`；`history` 记录每片 `head`，`operations` 记录每片 `id`。
+- **多卷提交安全与崩溃恢复契约（修正假设）**：
+  - **清单切换前全卷复核**：写完所有数据卷并逐卷读回后，在写入新清单前必须重新核验本次涉及的全部卷、旧清单与设备身份；清单切换后再复核提交结果，异常则保留 `storage-pending.json` 进入保护态。
+  - **清单确认前崩溃语义**：由于 `learning-journal.js:57,65` 执行文件数与完整卷哈希校验，清单确认前崩溃后直接调用 `readJournal()` 会校验失败；正确恢复路径为「存在合法 `storage-pending.json` 时优先续写完成 → 成功后读完整新进度；缺少 pending 或遇外部篡改则进入只读核对，严禁忽略多余卷或截断尾部」。
+- **按操作类型的请求摘要兼容**：
+  - 保留旧 6 元素数组摘要作为历史操作兼容匹配规则（绝不直接往旧数组追加 `undefined` 破坏旧重试）；
+  - 新操作按类型计算规范化摘要：`grade(notePath, cardId, revision, rating)`、`feedback(notePath, action)`、`alias(from, to)`、`subject-merge(from, to, undo, previewHash)`、`reflection(notePath, beforeHash, digest)`、`card-edit(noteId, cardId, revision, digest)`、`capture(videoIdentity, targetNotePath, intent)`；相同 `operationId` 不同摘要明确拒绝。
+- **单条记录超过 256 KiB 错误契约**（同时覆盖 `baseline` 与 `append`）：
+  ```json
+  {
+    "ok": false,
+    "code": "archive-record-too-large",
+    "recordType": "library",
+    "phase": "append",
+    "limitBytes": 262144,
+    "requiredBytes": 284391,
+    "retryable": false,
+    "message": "单条学习记录超过档案容量限制，本次变更未提交。"
+  }
+  ```
+  - `requiredBytes` 按 UTF-8 实际编码 + 最小卷封装计算；HTTP 返回 `409`。
+  - 能预检的必须在写入原文前拒绝并保持可写；若原文已写则保留恢复意图并返回 `recovery-required`。
+
+### F03 · 任务取消、异步受理与终态契约
+- **统一任务状态机**：`queued → preparing → ready-to-commit → committing → committed | cancelled | failed | recovery-required`。
+- **各时机取消行为**：
+  - `queued`：从队列移除并立即完结调用方 Promise；
+  - `preparing`：通过 `AbortSignal` 穿透平台请求、`yt-dlp`/`ffmpeg`/`whisper-cli` 子进程（`SIGTERM` + 临时目录清理）、`proofread`/`summarize`/`callLlm`（取消后禁止触发重试或备用模型）；
+  - `ready-to-commit`：丢弃未提交候选；
+  - `committing`：拒绝中途打断或等待本次短提交完成；`committed`：返回已完成；批量任务取消后停止后续项、保留已完成项。
+- **异步受理与终态事件**：
+  - 保留现有 `POST /api/scan` 同步等待语义以兼容调用方；新增异步受理模式/端点返回 `202 + { ok: true, accepted: true, taskId, state: 'queued' }`，通过 SSE 推送结构化状态与终态；
+  - 依赖安装/下载统一使用结构化 SSE 事件 `{ type: 'install', data: { jobId, kind, model, state: 'running'|'succeeded'|'failed'|'cancelled', percent, message } }`，不再靠匹配中文文案判断状态。
+
+### F04 · LLM 传输、健康分离、错误与统计契约
+- **显式配置来源**：由 `resolveLlmConfig()` 统一完成来源决策与默认值解析；LLM 客户端严格使用解析后的显式配置，未配置时严禁悄悄回退探测 Magpie（同时保留 `CLAUDE.md:108` 的启动探测行为）。`llm.json` 路径遵循 `SEEN_STATE_DIR` 隔离。
+- **参数与校验**：通过供应商能力表 + 模型名识别（覆盖带前缀如 `openai/gpt-5`、`o1`/`o3`/`o4`）统一构造 `testLlmConfig()` 与正式请求的 token 上限参数（`max_completion_tokens` vs `max_tokens`）；`testLlmConfig()` 校验响应 JSON 结构合法且包含有效完成字段（拒绝 HTTP 200 HTML/`{}`/`{"error":...}`）；`streamDeltas()` 与非流式分支捕获并抛出 `data.error`；`AbortSignal.reason` 原样透传，流读取设 60 秒空闲超时并在 `finally` 取消 `reader`。
+- **健康状态四维拆分**（保留 `ok/detail` 向后兼容）：`{ configured, reachable, modelUsable, modelsEndpointAvailable, checkedAt, detail }`。真实 chat 测试通过即 `modelUsable: true`，不受 `/models` 返回 404/403 误伤。
+- **O05 统计回调预留**：区分「一次业务调用」与「实际底层请求次数（含空答重试与备用模型）」，记录 `{ stage, provider, model, startedAt, elapsedMs, attempts, inputTokens, outputTokens, usageAvailable, outcome }`；无 `usage` 标 `usageAvailable: false` 绝不伪造，绝不为了拿 usage 重放收费请求，落盘失败仅丢统计不影响主流程。
+
+### F05 · 卡片身份、内容版本与解析兼容契约
+- **四概念分离**：`noteId`（独立笔记身份）、`cardId`（独立卡片身份，对外保持 64 位十六进制兼容映射）、`contentRevision`（题目/答案内容版本）、`revision`（评分并发控制令牌，不兼任题目版本）。
+- **旧卡与改题规则**（严格遵守 `docs/obsidian-storage-plan.md:95-101` 与 `storage.test.js:560`）：
+  - 调整顺序或排版空白 → 保留旧成绩；
+  - 实质改题/改答案 → 默认视为新题独立排期，保留旧卡历史退出活动牌组（仅用户明确选择承接时关联）；
+  - **解析器升级兼容**：修复 `std::vector`（`indexOf('::')`）与多行 `?` 卡片解析时，必须保留旧解析器对照读取；当同一原文仅因解析器修复产生唯一确定映射时建立旧键关联，不自动改写原件，不让存量成绩失配。
+
+### 附表 S1 · 数据来源与允许流向矩阵
+
+| 数据来源 | 进总结模型 | 进接地核验 | 进本地通用搜索 | 进问答模型材料 | 进学习档案 | 进运行日志 |
+|---|---|---|---|---|---|---|
+| 原始字幕 / 转写原文 | 仅兜底/无校对时 | **是（数字/原话唯一依据）** | 是 | 核对归属后是 | 否（仅文件哈希） | 禁全文 |
+| 校对后字幕副本 | 是 | 仅专名/术语（带 span） | 否 | 否 | 否 | 仅统计数 |
+| 弹幕 / 评论 | 限额进入 | 仅定性讨论，禁当事实数字 | 是（正文附录） | 受限 | 否 | 禁全文 |
+| 笔记自动区（`AUTO` / `managedText`） | 仅对照/重整 | 是 | 是 | 核对身份后是 | 否（仅结构字段） | 禁正文 |
+| **用户手写区（`MANUAL` / 我的补充）** | **严禁** | **严禁** | 仅纯本地浏览 | **严禁** | **严禁** | **严禁** |
+| **含个人想法的回顾报告** | **严禁** | **严禁** | 仅纯本地浏览 | **严禁** | 否（仅文件哈希） | **严禁** |
+| 旧卡与历史 session | 否 | 否 | 否 | 否 | 是（白名单字段） | 仅计数 |
+
+### 附表 S2 · 统一状态、错误码与事件契约
+- **全链路状态枚举**：`accepted`、`running`、`committing`、`committed`、`unchanged`、`cancelled`、`failed`、`partial`（已有可观察部分副作用）、`recovery-required`（恢复完成前限制后续写入，客户端严禁当普通失败自动重试）。
+- **SSE 广播签名**：统一保持 `server/index.js:202-205` 单对象形态 `broadcast({ type, data, at })`；新增 `llm`、`install`、`task` 事件需同时实现服务端广播与 Web/Swift 消费。
+
+
