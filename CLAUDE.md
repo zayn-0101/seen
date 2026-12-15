@@ -134,7 +134,7 @@ node server/index.js            # 独立服务，默认 http://127.0.0.1:4780
 - 处理失败会记入 state.failures（含 title/url/source/bvid/videoId），面板「失败记录」可一键重试；`/api/retry` 先用保存的链接重跑，成功后清空记录。
 - B 站与 YouTube 的原生章节和知识点带 `t=` 时间链接；抖音没有原生章节，只有 AI 切出来的逻辑段。本地转写（whisper `-osrt`）会产出带时间戳的 `timedTranscript`，所以抖音/YouTube 的长视频同样能切段。
 - 菜单栏应用是独立 Swift 客户端，只通过 HTTP 调服务；登录自启优先 SMAppService，不可用时回退 LaunchAgent。
-- 公开仓库 `https://github.com/zayn-0101/seen` 的默认分支为 `main`。普通推送和公开发布须按用户约定先询问，取得本轮授权后执行。
+- 公开仓库 `https://github.com/zayn-0101/seen` 的默认分支为 `main`。用户明确要求「走完整发版流程」或「走完整后续发版流程」时，已授权本轮常规推送、公开发布和本机升级。验证通过后按下述流程执行到验收记录推送完成，无需重复确认。仅要求收尾、打包或本机升级时，不含推送和公开发布。未获本轮授权须先询问，其他须单独确认的操作仍按原约定执行。
 - 应用是独立桌面程序，`core/` 是本机引擎，不做网络服务依赖。
 - 发布使用根 `package.json` 的版本。运行 `./scripts/make-release.sh`，只读挂载 `dist/Seen-v<版本>.dmg` 复核签名、版本、双架构、内嵌代码及测试。推送 `main` 和对应 `v<版本>` 标签，发布 GitHub 正式 Release 并附同名镜像和 SHA-256。核对远端提交、`releases/latest` 和下载包校验值后再记入 `docs/acceptance.md`。升级需重装 DMG。
 - `menubar/build.sh --bundle` 默认编译通用主程序，内置 arm64 和 x64 两份 Node。`--arch=arm64|x64` 可单独出包。开发版回退系统 Node。应用版本和构建号使用根版本号。分发版的最低系统为 macOS 13.5，须覆盖主程序和每个内嵌 Node 的 `minos`。升级内嵌 Node 时重新核对。优先用 `Seen Local Signing` 自签（`SEEN_SIGN_IDENTITY` 可覆盖），缺证书或签名失败回退 ad-hoc。核实最终签名身份，不能把本地签名称为 Apple 公证。
