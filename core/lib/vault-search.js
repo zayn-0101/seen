@@ -11,7 +11,6 @@ import { ARCHIVE_DIR } from './storage-guard.js'
 import { runVaultTask } from './obsidian.js'
 import { safeReadFile, safeReaddir, safeStat } from './vault-path.js'
 
-const MAX_FILE_BYTES = 200 * 1024
 const MAX_FILES = 2000
 const MAX_DEPTH = 6
 
@@ -85,20 +84,133 @@ export async function listMarkdownFiles(args = {}) {
   return (await listMarkdownFilesDetailed(args)).files
 }
 
+const CJK_CHAR = /[\u3400-\u9fff]/
+const STOP_WORDS = new Set([
+  '的', '了', '和', '与', '及', '或', '是', '在', '有', '对', '为', '把', '被', '让', '给',
+  '从', '到', '上', '下', '中', '里', '吗', '呢', '吧', '啊', '呀', '哦', '也', '还', '都',
+  '就', '但', '而', '并', '其', '这', '那', '这些', '那些', '一个', '一种', '什么', '怎么',
+  '如何', '为什么', '哪个', '哪些', '请问', '请', '可以', '能否', '是否', '关于', '对于',
+  '通过', '进行', '以及', '或者', '不是', '是不是', '有没有', '多少', '哪里', '时候',
+  '一下', '一些', '解释', '介绍', '帮我', '告诉', '怎么', '怎样',
+  'a', 'an', 'the', 'of', 'to', 'in', 'on', 'at', 'from', 'by', 'for', 'with', 'and', 'or',
+  'but', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'am', 'do', 'does', 'did', 'what',
+  'how', 'why', 'which', 'who', 'whom', 'when', 'where', 'please', 'tell', 'me', 'about',
+  'can', 'could', 'would', 'should', 'i', 'we', 'you', 'it', 'this', 'that', 'these', 'those',
+  'my', 'our', 'your',
+])
+
+/**
+ * 查询分词：中文用 Intl.Segmenter，不论查询中是否已有空格；过滤标点、单字中文虚词和
+ * 中英文停用词。技术词保留 C++ / C# / Node.js 等原样（小写）。
+ */
+function hasEmbeddedStopWord(word) {
+  for (const stop of STOP_WORDS) if (stop.length > 1 && word.includes(stop)) return true
+  return false
+}
+
+function stripCjkEdges(word) {
+  const chars = [...word]
+  while (chars.length > 2 && CJK_CHAR.test(chars[0]) && STOP_WORDS.has(chars[0])) chars.shift()
+  while (chars.length > 2 && CJK_CHAR.test(chars[chars.length - 1]) && STOP_WORDS.has(chars[chars.length - 1])) chars.pop()
+  return chars.join('')
+}
+
 export function splitTerms(query) {
   const text = String(query ?? '').trim().toLowerCase()
   if (!text) return []
-  const spaced = text.split(/\s+/).map((term) => term.trim()).filter(Boolean)
-  if (spaced.length > 1) return [...new Set(spaced)]
+  const terms = new Set()
   try {
     const segmenter = new Intl.Segmenter('zh', { granularity: 'word' })
-    const words = [...segmenter.segment(text)]
-      .filter((part) => part.isWordLike)
-      .map((part) => part.segment.trim())
-      .filter((term) => term && [...term].length >= 2)
-    if (words.length > 1) return [...new Set(words)]
-  } catch { /* 旧运行时没有 Intl.Segmenter 时退回整串匹配 */ }
-  return spaced
+    const parts = [...segmenter.segment(text)]
+    for (const part of parts) {
+      if (!part.isWordLike) continue
+      const word = stripCjkEdges(part.segment.trim().toLowerCase())
+      if (!word || STOP_WORDS.has(word) || hasEmbeddedStopWord(word)) continue
+      if (CJK_CHAR.test(word) && [...word].length < 2) continue
+      terms.add(word)
+    }
+    // 未登录中文词会被 Segmenter 逐字切开（紫/杉/醇、过/拟/合）。只把「从词边界起的
+    // 连续单字块」回拼成候选，避免把已正确分词的相邻词（责任/前置）误连。
+    let singleRun = ''
+    let singleAllowed = false
+    let lastWord = null
+    const flushSingle = () => {
+      if (singleAllowed && [...singleRun].length >= 2 && !STOP_WORDS.has(singleRun) && !hasEmbeddedStopWord(singleRun)) terms.add(singleRun)
+      singleRun = ''
+      singleAllowed = false
+    }
+    for (const part of parts) {
+      const raw = part.segment.trim().toLowerCase()
+      const isSingle = part.isWordLike && CJK_CHAR.test(raw) && [...raw].length === 1
+      if (isSingle && STOP_WORDS.has(raw)) {
+        flushSingle()
+        lastWord = raw
+        continue
+      }
+      if (isSingle) {
+        if (!singleRun) {
+          const at = part.index
+          singleAllowed = at === 0 || lastWord === null || STOP_WORDS.has(lastWord) || !CJK_CHAR.test(text[at - 1] || '')
+        }
+        singleRun += raw
+        continue
+      }
+      flushSingle()
+      if (part.isWordLike) lastWord = raw
+    }
+    flushSingle()
+  } catch { /* 旧运行时没有 Intl.Segmenter 时继续走技术词与空白兜底 */ }
+  // 带空格时原始短语块（如「学习率」「梯度下降」）也是实词，避免只留下拆散的单字。
+  if (/\s/.test(text)) {
+    for (const raw of text.split(/\s+/)) {
+      const word = stripCjkEdges(raw.replace(/^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu, '').toLowerCase())
+      if (word.length >= 2 && !STOP_WORDS.has(word) && !hasEmbeddedStopWord(word)) terms.add(word)
+    }
+  }
+  // Segmenter 会把 C++ / C# / Node.js 之类的技术符号拆碎，单独把它们保留为一个词。
+  for (const match of text.matchAll(/[a-z][a-z0-9]*(?:(?:\+\+|#)(?![a-z0-9])|\.[a-z0-9]+)*(?:[-_][a-z0-9]+)*/gi)) {
+    const word = match[0].toLowerCase()
+    if (word && word.length >= 2 && !STOP_WORDS.has(word)) terms.add(word)
+  }
+  if (terms.size === 0) {
+    // 没有可用分词时只保留非停用的原词；纯停用词查询返回空，不拿虚词去匹配。
+    for (const word of text.split(/\s+/).filter(Boolean)) {
+      const cleaned = stripCjkEdges(word)
+      if (cleaned && !STOP_WORDS.has(cleaned)) terms.add(cleaned)
+    }
+  }
+  return [...terms]
+}
+
+/**
+ * 长字幕分块：先以换行（优先时间轴完整行）为边界按 maxChars 切块，再带 overlap 回退。
+ * 无时间轴的纯文本也走同一回退路径（按字符窗口），不会整文件跳过。
+ */
+export function splitSearchChunks(text, { maxChars = 4000, overlap = 200 } = {}) {
+  const source = String(text ?? '')
+  const limit = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : 4000
+  const back = Number.isFinite(overlap) && overlap > 0 ? Math.floor(overlap) : 0
+  if (!source) return []
+  if (source.length <= limit) return [source]
+  const chunks = []
+  let pos = 0
+  while (pos < source.length) {
+    let end = Math.min(source.length, pos + limit)
+    if (end < source.length) {
+      const nl = source.lastIndexOf('\n', end - 1)
+      if (nl > pos + Math.floor(limit * 0.5)) end = nl + 1
+    }
+    chunks.push(source.slice(pos, end))
+    if (end >= source.length) break
+    let next = end
+    if (back > 0) {
+      const candidate = Math.max(pos + 1, end - back)
+      const nl = source.indexOf('\n', candidate)
+      next = nl !== -1 && nl < end ? nl + 1 : candidate
+    }
+    pos = next > pos ? next : end
+  }
+  return chunks
 }
 
 function makeSnippet(text, term) {
@@ -152,7 +264,7 @@ async function search(vaultPath, noteRoot, terms, limit, { kinds, exclude, inclu
     let content = ''
     try {
       const info = await safeStat({ vaultPath, relPath: fullRel })
-      if (!info.isFile() || info.size > MAX_FILE_BYTES) {
+      if (!info.isFile()) {
         stats.skipped += 1
         continue
       }
@@ -167,7 +279,8 @@ async function search(vaultPath, noteRoot, terms, limit, { kinds, exclude, inclu
     if (transform) content = transform(content, kind)
     const name = basename(relPath, '.md')
     const lowerName = name.toLowerCase()
-    const lowerContent = content.toLowerCase()
+    const chunks = splitSearchChunks(content)
+    const lowerChunks = chunks.map((chunk) => chunk.toLowerCase())
     let score = 0
     let firstSnippet = ''
     let nameHit = false
@@ -175,9 +288,12 @@ async function search(vaultPath, noteRoot, terms, limit, { kinds, exclude, inclu
       if (lowerName.includes(term)) {
         score += 3
         nameHit = true
-      } else if (lowerContent.includes(term)) {
-        score += 1
-        if (!firstSnippet) firstSnippet = makeSnippet(content, term)
+      } else {
+        const index = lowerChunks.findIndex((chunk) => chunk.includes(term))
+        if (index >= 0) {
+          score += 1
+          if (!firstSnippet) firstSnippet = makeSnippet(chunks[index], term)
+        }
       }
     }
     if (score === 0) continue
