@@ -25,6 +25,20 @@ function check(ok) {
   if (!ok) throw new Error('学习档案内容或归属校验失败')
 }
 
+export function archiveRecordTooLargeError(recordType, phase, requiredBytes) {
+  const payload = { ok: false, code: 'archive-record-too-large', recordType, phase, limitBytes: LIMIT,
+    requiredBytes: Math.ceil(requiredBytes), retryable: false, message: '单条学习记录超过档案容量限制，本次变更未提交。' }
+  const error = new Error(payload.message)
+  error.name = 'ArchiveRecordTooLargeError'
+  Object.assign(error, payload)
+  error.toJSON = () => ({ ...payload })
+  return error
+}
+
+export function isArchiveRecordTooLarge(error) {
+  return Boolean(error) && error.code === 'archive-record-too-large'
+}
+
 function exactKeys(object, keys) {
   check(isDeepStrictEqual(Object.keys(object).sort(), keys.split(' ').sort()))
 }
@@ -301,6 +315,8 @@ export function buildBaseline({ state, documents, noteRoot }) {
     bytes = 0
   }
   for (const record of records(state, documents, noteRoot)) {
+    const required = Buffer.byteLength(encode('初始记录', { version: FORMAT, libraryId: manifest.libraryId, records: [record] }))
+    if (required > LIMIT) throw archiveRecordTooLargeError(record?.type || 'record', 'baseline', required)
     const size = Buffer.byteLength(JSON.stringify(record)) + 1
     if (batch.length && bytes + size > LIMIT - 256) flush()
     batch.push(record)

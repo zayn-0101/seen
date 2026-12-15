@@ -25,7 +25,7 @@ import { TRANSCRIPT_DIR, conceptPageRelPath, manualNoteRelPath, normalizeNoteLay
 import { splitFrontmatter } from './note-check.js'
 import { parseSeenMeta, readSeenMeta, serializeSeenMeta } from './note-meta.js'
 import { transcriptNoteOwner } from './transcript-note.js'
-import { VAULT_IO_TIMEOUT_MS, createVaultQueue, withVaultTimeout } from './vault-access.js'
+import { VAULT_IO_TIMEOUT_MS, createVaultQueue } from './vault-access.js'
 import {
   ensureVaultRoot,
   ensureVaultDir,
@@ -103,9 +103,9 @@ function isPermissionError(error) {
 async function runVault(task) {
   const guard = activeGuard
   if (guard) guard.ensure()
-  // 超时只能包在队列外层：队列的 tail 必须等底层 task 真正 settle，
-  // 否则超时后旧 I/O 仍可能在后台完成并覆盖后续写入。
-  const operation = vaultQueue.run(async () => {
+  // 双 Promise：队列 tail 跟底层 task 真正 settle；调用方的超时预算由队列在任务
+  // 真正开始执行时才开始计时（排队等待有独立的上限，不误触 TCC 熔断）。
+  return vaultQueue.run(async () => {
     // 任务排队期间前一个操作可能已经触发熔断，执行前需再次检查。
     if (guard) guard.ensure()
     try {
@@ -115,7 +115,8 @@ async function runVault(task) {
       if (guard && !guard.isBlocked()) guard.noteOk()
       return result
     } catch (error) {
-      if (guard) {
+      // 已熔断后迟到的失败不能改写原来的 timeout 分类。
+      if (guard && !guard.isBlocked()) {
         if (error && error.vaultBlocked) {
           guard.noteBlocked(String(error.code || 'timeout'), String(error.detail || ''))
         } else if (isPermissionError(error)) {
@@ -124,8 +125,7 @@ async function runVault(task) {
       }
       throw error
     }
-  })
-  return withVaultTimeout(operation, vaultTimeoutMs, guard)
+  }, { timeoutMs: vaultTimeoutMs, guard })
 }
 
 async function vaultPathExists(vaultPath, relPath) {

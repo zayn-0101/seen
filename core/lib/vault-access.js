@@ -37,6 +37,20 @@ export class VaultBlockedError extends Error {
   }
 }
 
+/** 排队等待超过上限（不是 I/O 挂死）：不熔断守卫，调用方可以重试。 */
+export class VaultQueueTimeoutError extends Error {
+  constructor(detail = '') {
+    super('vault 操作排队超时' + (detail ? '：' + detail : ''))
+    this.name = 'VaultQueueTimeoutError'
+    this.code = 'vault-queue-timeout'
+    this.detail = detail
+    this.vaultBlocked = false
+  }
+}
+
+/** 排队等待的独立上限：不能拿 10 秒 I/O 超时的预算把排队误判成权限熔断。 */
+export const VAULT_QUEUE_WAIT_TIMEOUT_MS = 30000
+
 /**
  * 在子进程里探测 vault 是否可读。
  * @param {string} vaultPath
@@ -176,18 +190,30 @@ export function withVaultTimeout(promise, timeoutMs = VAULT_IO_TIMEOUT_MS, guard
   })
 }
 
-/** 串行队列：同一时刻只允许一个 vault 操作，避免挂起请求堆满线程池。 */
+/**
+ * 串行队列：同一时刻只允许一个 vault 操作，避免挂起请求堆满线程池。
+ *
+ * run(task, { timeoutMs, waitTimeoutMs, guard }) 是双 Promise 入口：
+ *  - 队列 tail 跟的是 task 自己的 promise，只有它真正 settle 才释放下一个任务
+ *    （早放行会让已超时的旧写入晚到覆盖新数据）；
+ *  - 调用方 promise 的 timeoutMs 从 task 真正开始执行时才开始计时，不含排队等待；
+ *  - 排队等待有独立的 waitTimeoutMs 上限，超时抛 VaultQueueTimeoutError，不熔断守卫；
+ *  - 底层 I/O 超时抛 VaultBlockedError('timeout') 并 noteBlocked；之后 task 晚到的
+ *    成功不会再 noteOk（守卫已熔断）。
+ * 不传 timeoutMs 时与原实现一致：返回底层 task 的原 promise（调用方可自行 withVaultTimeout）。
+ */
 export function createVaultQueue() {
   let tail = Promise.resolve()
-  return {
-    /**
-     * 排队执行。返回给调用方的 promise 可能先被 withVaultTimeout 熔断，
-     * 但内部 tail 必须等 task 本身真正 settle，避免旧写入晚到覆盖新数据。
-     */
-    run(task) {
-      const previous = tail
-      let settle
-      const settled = new Promise((resolveSettled) => { settle = resolveSettled })
+
+  function schedule(task, options = {}) {
+    const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 0
+    const waitTimeoutMs = Number(options.waitTimeoutMs) > 0 ? Number(options.waitTimeoutMs) : VAULT_QUEUE_WAIT_TIMEOUT_MS
+    const guard = options.guard && typeof options.guard === 'object' ? options.guard : null
+    const previous = tail
+    let settle
+    const settled = new Promise((resolveSettled) => { settle = resolveSettled })
+
+    if (!timeoutMs) {
       const result = previous.then(async () => {
         try {
           return await task()
@@ -203,6 +229,72 @@ export function createVaultQueue() {
       })
       tail = settled
       return result
+    }
+
+    let resolveCaller
+    let rejectCaller
+    const caller = new Promise((resolve, reject) => { resolveCaller = resolve; rejectCaller = reject })
+    let started = false
+    let abandoned = false
+    let timedOut = false
+    let finished = false
+    let ioTimeout = null
+    let waitTimer = null
+    let stopGuardWatch = null
+    const abandon = (error) => {
+      if (started || finished || abandoned) return
+      abandoned = true
+      if (waitTimer) clearTimeout(waitTimer)
+      if (stopGuardWatch) { stopGuardWatch(); stopGuardWatch = null }
+      rejectCaller(error)
+    }
+    waitTimer = setTimeout(() => {
+      abandon(new VaultQueueTimeoutError('前一个 vault 操作等待超过 ' + waitTimeoutMs + 'ms'))
+    }, waitTimeoutMs)
+    if (guard && typeof guard.onChange === 'function') {
+      stopGuardWatch = guard.onChange((status) => {
+        if (status && status.blocked) abandon(new VaultQueueTimeoutError('vault 已熔断，排队中的操作不再执行'))
+      })
+    }
+
+    const start = async () => {
+      if (abandoned) {
+        settle()
+        return
+      }
+      started = true
+      clearTimeout(waitTimer)
+      if (stopGuardWatch) { stopGuardWatch(); stopGuardWatch = null }
+      ioTimeout = setTimeout(() => {
+        if (finished || timedOut) return
+        timedOut = true
+        const error = new VaultBlockedError('timeout', 'vault 操作超时（' + timeoutMs + 'ms）')
+        try { guard?.noteBlocked?.('timeout', error.detail) } catch { /* 守卫失败不影响抛错 */ }
+        rejectCaller(error)
+      }, timeoutMs)
+      try {
+        const value = await task()
+        if (!timedOut) resolveCaller(value)
+        return value
+      } catch (error) {
+        if (!timedOut) rejectCaller(error)
+        return undefined
+      } finally {
+        finished = true
+        if (ioTimeout) clearTimeout(ioTimeout)
+        settle()
+      }
+    }
+    const result = previous.then(start, start)
+    result.catch(() => { /* 结果只经 caller 交付；避免超时后的底层异常成为未处理拒绝 */ })
+    tail = settled
+    return caller
+  }
+
+  return {
+    /** 排队执行（可选 timeoutMs 从实际开始执行时起算；不传则返回底层原 promise）。 */
+    run(task, options = {}) {
+      return schedule(task, options)
     },
     /** 等待队列真正排空；超时返回 timedOut，任务仍占用队列。 */
     drain({ timeoutMs = 2000 } = {}) {

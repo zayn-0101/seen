@@ -210,16 +210,49 @@ export async function safeUnlink({ vaultPath, relPath } = {}) {
   return unlink(file)
 }
 
+/**
+ * 把 link(2) 的失败归为明确的可操作错误：
+ * - EXDEV：临时目录与目标目录跨盘，不能原子独占发布；
+ * - 文件系统不支持硬链接（ENOTSUP/EOPNOTSUPP/ENOSYS，或 link syscall 的 EPERM/EACCES）。
+ * 这两种都不能退化为非原子的 wx 占位再写入；目标存在时的 EEXIST 原样交给调用方。
+ */
+function exclusiveLinkError(error, fromRelPath, toRelPath) {
+  const code = String(error?.code || '')
+  if (code === 'EXDEV') {
+    const wrapped = new VaultPathError('vault-path-exdev', '临时目录与目标目录跨盘（EXDEV），无法原子独占发布：' + toPosix(fromRelPath) + ' → ' + toPosix(toRelPath))
+    wrapped.cause = error
+    return wrapped
+  }
+  if (['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'].includes(code) || (error?.syscall === 'link' && (code === 'EPERM' || code === 'EACCES'))) {
+    const wrapped = new VaultPathError('vault-path-hardlink-unsupported', '当前文件系统不支持硬链接，无法原子独占发布：' + toPosix(toRelPath))
+    wrapped.cause = error
+    return wrapped
+  }
+  return error
+}
+
 /** 安全重命名 vault 内文件（源与目标都必须是普通路径，目标父目录安全创建）。 */
-export async function safeRename({ vaultPath, fromRelPath, toRelPath, exclusive = false } = {}) {
+export async function safeRename({ vaultPath, fromRelPath, toRelPath, exclusive = false, linkImpl = link, unlinkImpl = unlink, statImpl = stat } = {}) {
   const source = await resolveVaultPath({ vaultPath, relPath: fromRelPath, forWrite: true })
   const parts = splitRel(toRelPath)
   if (!parts.length) throw new VaultPathError('vault-path-invalid', '缺少目标路径')
   await ensureVaultDir({ vaultPath, relDir: parts.slice(0, -1).join('/') })
   const target = await resolveVaultPath({ vaultPath, relPath: toRelPath, forWrite: true })
   if (exclusive) {
-    await link(source, target)
-    await unlink(source)
+    // 原子独占发布只有 link()+unlink()：目标已存在时 link 原子失败，绝不用 wx 占位。
+    // 先核对临时目录与目标目录同盘，跨盘时给出明确错误（同目录临时文件才可发布）。
+    const sourceInfo = await statImpl(source)
+    const targetDirInfo = await statImpl(dirname(target))
+    if (sourceInfo.dev !== targetDirInfo.dev) {
+      const error = new VaultPathError('vault-path-exdev', '临时目录与目标目录跨盘（EXDEV），无法原子独占发布：' + toPosix(fromRelPath) + ' → ' + toPosix(toRelPath))
+      throw error
+    }
+    try {
+      await linkImpl(source, target)
+    } catch (error) {
+      throw exclusiveLinkError(error, fromRelPath, toRelPath)
+    }
+    await unlinkImpl(source)
   } else await rename(source, target)
   return target
 }

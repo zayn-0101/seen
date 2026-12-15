@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,11 +8,13 @@ import { drainVaultQueue, runVaultTask, setVaultGuard, setVaultTimeout } from '.
 import {
   VAULT_HINT,
   VaultBlockedError,
+  VaultQueueTimeoutError,
   createVaultGuard,
   createVaultQueue,
   probeVaultAccess,
   withVaultTimeout,
 } from '../lib/vault-access.js'
+import { safeRename } from '../lib/vault-path.js'
 
 test('probeVaultAccess reports ok for an existing directory', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'seen-probe-'))
@@ -154,6 +156,150 @@ test('真实 vault 任务超时后 drain 不会提前放行，旧写入不会覆
     assert.equal(await readFile(join(dir, 'note.txt'), 'utf8'), 'fresh')
   } finally {
     setVaultTimeout(10000)
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('5 个排队任务各自从开始执行时计时，不误触 TCC 熔断', async () => {
+  const guard = createVaultGuard()
+  setVaultGuard(guard)
+  setVaultTimeout(30)
+  const order = []
+  try {
+    const tasks = Array.from({ length: 5 }, (_, index) => runVaultTask(async () => {
+      order.push('start-' + index)
+      await new Promise((resolve) => setTimeout(resolve, 15))
+      order.push('end-' + index)
+      return index
+    }))
+    const results = await Promise.allSettled(tasks)
+    assert.deepEqual(results.map((item) => item.status), ['fulfilled', 'fulfilled', 'fulfilled', 'fulfilled', 'fulfilled'])
+    assert.deepEqual(results.map((item) => item.value), [0, 1, 2, 3, 4])
+    assert.deepEqual(order, ['start-0', 'end-0', 'start-1', 'end-1', 'start-2', 'end-2', 'start-3', 'end-3', 'start-4', 'end-4'])
+    assert.equal(guard.isBlocked(), false)
+    assert.equal(guard.status().code, 'ok')
+  } finally {
+    await drainVaultQueue({ timeoutMs: 500 })
+    setVaultGuard(null)
+    setVaultTimeout(10000)
+  }
+})
+
+test('单任务底层挂死仍触发熔断，迟到成功不解熔断且不覆盖新写入', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'seen-vault-late-'))
+  const guard = createVaultGuard()
+  setVaultGuard(guard)
+  setVaultTimeout(30)
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  try {
+    const first = runVaultTask(async () => {
+      await gate
+      await writeFile(join(dir, 'note.txt'), 'stale')
+    }).catch((error) => error)
+    const firstError = await first
+    assert.equal(firstError instanceof VaultBlockedError, true)
+    assert.equal(firstError.code, 'timeout')
+    assert.equal(guard.isBlocked(), true)
+    assert.equal(guard.status().code, 'timeout')
+
+    // 模拟重新探测后允许新写入：旧任务还挂着，但队列 tail 必须等它真正 settle。
+    setVaultGuard(null)
+    const second = runVaultTask(() => writeFile(join(dir, 'note.txt'), 'fresh'))
+    release()
+    await Promise.allSettled([first, second])
+    await drainVaultQueue({ timeoutMs: 500 })
+    assert.equal(await readFile(join(dir, 'note.txt'), 'utf8'), 'fresh')
+    // 迟到的成功不能 noteOk 解掉刚才的 timeout 熔断。
+    assert.equal(guard.isBlocked(), true)
+  } finally {
+    release()
+    setVaultGuard(null)
+    setVaultTimeout(10000)
+    await drainVaultQueue({ timeoutMs: 500 })
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('drain() 阻塞至底层 settle：调用方已超时也不能提前放行', async () => {
+  const queue = createVaultQueue()
+  const guard = createVaultGuard()
+  let release
+  let finished = false
+  const caller = queue.run(async () => {
+    await new Promise((resolve) => { release = resolve })
+    finished = true
+    return 'done'
+  }, { timeoutMs: 20, waitTimeoutMs: 1000, guard })
+  await assert.rejects(caller, (error) => error instanceof VaultBlockedError && error.code === 'timeout')
+  assert.equal(guard.status().code, 'timeout')
+  const early = await queue.drain({ timeoutMs: 20 })
+  assert.deepEqual(early, { ok: false, timedOut: true })
+  assert.equal(finished, false)
+  release()
+  assert.deepEqual(await queue.drain({ timeoutMs: 500 }), { ok: true, timedOut: false })
+  assert.equal(finished, true)
+})
+
+test('排队等待超时与底层 I/O 挂死超时分开：排队超时不熔断守卫', async () => {
+  const queue = createVaultQueue()
+  const guard = createVaultGuard()
+  const blocker = queue.run(() => new Promise((resolve) => setTimeout(resolve, 120)), { timeoutMs: 30, guard })
+  const waiter = queue.run(() => { throw new Error('等待超时的任务不应开始执行') }, { timeoutMs: 30, waitTimeoutMs: 15, guard })
+  await assert.rejects(waiter, (error) => error instanceof VaultQueueTimeoutError && error.code === 'vault-queue-timeout' && error.vaultBlocked === false)
+  assert.equal(guard.isBlocked(), false)
+  const blockedError = await blocker.then(() => null, (error) => error)
+  assert.equal(blockedError instanceof VaultBlockedError, true)
+  assert.equal(blockedError.code, 'timeout')
+  assert.equal(guard.status().code, 'timeout')
+  assert.deepEqual(await queue.drain({ timeoutMs: 300 }), { ok: true, timedOut: false })
+})
+
+test('safeRename exclusive 用 link()+unlink() 原子独占发布，目标存在时不覆盖', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'seen-exclusive-'))
+  try {
+    writeFileSync(join(dir, 'source.md'), '新')
+    writeFileSync(join(dir, 'target.md'), '旧')
+    await assert.rejects(
+      () => safeRename({ vaultPath: dir, fromRelPath: 'source.md', toRelPath: 'target.md', exclusive: true }),
+      (error) => error.code === 'EEXIST',
+    )
+    assert.equal(readFileSync(join(dir, 'target.md'), 'utf8'), '旧')
+    assert.equal(existsSync(join(dir, 'source.md')), true)
+
+    const target = await safeRename({ vaultPath: dir, fromRelPath: 'source.md', toRelPath: 'published.md', exclusive: true })
+    assert.equal(readFileSync(target, 'utf8'), '新')
+    assert.equal(existsSync(join(dir, 'source.md')), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('safeRename exclusive 对 EXDEV 与不支持硬链接的文件系统给明确错误，绝不回退非原子写', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'seen-exclusive-err-'))
+  try {
+    writeFileSync(join(dir, 'source.md'), '新')
+    const exdev = Object.assign(new Error('cross-device link not permitted'), { code: 'EXDEV' })
+    await assert.rejects(
+      () => safeRename({ vaultPath: dir, fromRelPath: 'source.md', toRelPath: 'out1.md', exclusive: true, linkImpl: async () => { throw exdev } }),
+      (error) => error.code === 'vault-path-exdev' && /跨盘/.test(error.message),
+    )
+    assert.equal(existsSync(join(dir, 'out1.md')), false)
+
+    let statCalls = 0
+    await assert.rejects(
+      () => safeRename({ vaultPath: dir, fromRelPath: 'source.md', toRelPath: 'out2.md', exclusive: true, statImpl: async () => ({ dev: statCalls++ ? 2 : 1 }) }),
+      (error) => error.code === 'vault-path-exdev' && /跨盘/.test(error.message),
+    )
+
+    const unsupported = Object.assign(new Error('operation not supported'), { code: 'EOPNOTSUPP', syscall: 'link' })
+    await assert.rejects(
+      () => safeRename({ vaultPath: dir, fromRelPath: 'source.md', toRelPath: 'out3.md', exclusive: true, linkImpl: async () => { throw unsupported } }),
+      (error) => error.code === 'vault-path-hardlink-unsupported' && /硬链接/.test(error.message),
+    )
+    assert.equal(existsSync(join(dir, 'out3.md')), false)
+    assert.equal(existsSync(join(dir, 'source.md')), true)
+  } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })

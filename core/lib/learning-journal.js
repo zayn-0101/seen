@@ -1,7 +1,7 @@
 // 纯内存的学习档案。初始记录永不重写，变更只保存白名单字段的最终值。
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { buildBaseline, decode, encode, indexRecords, progressChanges, readRecords, records, restoreEntries } from './learning-archive.js'
+import { archiveRecordTooLargeError, buildBaseline, decode, encode, indexRecords, progressChanges, readRecords, records, restoreEntries } from './learning-archive.js'
 import { ARCHIVE_DIR } from './storage-guard.js'
 import { digest } from './note-versions.js'
 import { dateKey } from './review-schedule.js'
@@ -56,7 +56,7 @@ export function readJournal({ parts, documents, noteRoot }, recovering = false) 
   const map = indexRecords(readRecords(initial, noteRoot).entries)
   ensure(parts.size === initial.size + volumes.length + 1)
   const operations = new Map()
-  let head = hash(base), seq = 0
+  let head = hash(base), seq = 0, family = null
   const history = [head]
   for (const [i, { file, hash: sha }] of volumes.entries()) {
     ensure(Object.keys(volumes[i]).sort().join(' ') === 'file hash')
@@ -71,6 +71,11 @@ export function readJournal({ parts, documents, noteRoot }, recovering = false) 
       ensure(typeof event.zone === 'string' && /^[a-f0-9]{64}$/.test(event.request))
       ensure(line === '- ' + JSON.stringify(event) && prev === head && event.seq === ++seq && event.libraryId === libraryId)
       ensure(/^[a-f0-9]{64}$/.test(id) && !operations.has(id) && Array.isArray(put) && Array.isArray(remove))
+      if (family && id === partId(family.id, family.count)) {
+        ensure(event.action === family.action && event.request === family.request && event.at === family.at &&
+          event.day === family.day && event.zone === family.zone)
+        family.count++
+      } else family = { id, count: 1, action: event.action, request: event.request, at: event.at, day: event.day, zone: event.zone }
       for (const key of remove) ensure(!key.startsWith('session:') && map.delete(key))
       for (const [key, value] of put) {
         ensure(!key.startsWith('session:') || !map.has(key))
@@ -87,10 +92,38 @@ export function readJournal({ parts, documents, noteRoot }, recovering = false) 
   return { ...restored, operations, manifest, map, parts, noteRoot, history }
 }
 
+const requestFor = (action, args = {}) => {
+  const at = key => args[key] === undefined ? null : args[key]
+  switch (action) {
+    case 'grade': return hash(['grade', at('notePath'), at('cardId'), at('revision'), at('rating')])
+    case 'feedback': return hash(['feedback', at('notePath'), at('action')])
+    case 'alias': return hash(['alias', at('from'), at('to')])
+    case 'subject-merge': return hash(['subject-merge', at('from'), at('to'), at('undo'), at('previewHash')])
+    case 'reflection': return hash(['reflection', at('notePath'), at('beforeHash'), at('digest')])
+    case 'card-edit': return hash(['card-edit', at('noteId'), at('cardId'), at('revision'), at('digest')])
+    case 'capture': return hash(['capture', at('videoIdentity'), at('targetNotePath'), at('intent')])
+    default: return hash([action, args.notePath, args.cardId, args.revision, args.rating, args.action])
+  }
+}
+
+export function partId(id, index) {
+  ensure(typeof id === 'string' && /^[a-f0-9]{64}$/.test(id) && Number.isSafeInteger(index) && index >= 0)
+  return index === 0 ? id : digest(id + ':part:' + index)
+}
+
 export function operation(action, args = {}) {
-  const id = digest(String(args.operationId || randomUUID()))
-  const request = hash([action, args.notePath, args.cardId, args.revision, args.rating, args.action])
-  return { id, request }
+  const raw = args.operationId === undefined || args.operationId === null ? '' : String(args.operationId)
+  if (/^[a-f0-9]{64}:part:(?:0|[1-9]\d*)$/.test(raw)) throw new Error('操作编号占用了内部保留编号，请更换')
+  const id = digest(raw || randomUUID())
+  const request = requestFor(action, args)
+  const legacyRequest = hash([action, args.notePath, args.cardId, args.revision, args.rating, args.action])
+  const value = { id, request }
+  Object.defineProperty(value, 'legacyRequest', { value: legacyRequest, enumerable: false })
+  return value
+}
+
+export function requestMatches(event, op) {
+  return event.request === op.request || (op.legacyRequest !== undefined && event.request === op.legacyRequest)
 }
 
 export function append(journal, state, documents, action, op) {
@@ -110,28 +143,69 @@ export function advance(journal, before, learning, action, args, op) {
 function changes(journal, action, op, put, remove) {
   if (!put.length && !remove.length) return undefined
   const { noteRoot, parts, manifest } = journal
-  const at = Date.now(), day = dateKey(at)
-  const event = { ...op, action, seq: manifest.lastSeq + 1, libraryId: manifest.libraryId, prev: manifest.head,
-    at, day, zone: Intl.DateTimeFormat().resolvedOptions().timeZone, put, remove }
-  const line = '- ' + JSON.stringify(event) + '\n'
+  const at = Date.now(), day = dateKey(at), zone = Intl.DateTimeFormat().resolvedOptions().timeZone
+  const prefix = folder(noteRoot)
+  const base = prefix + '变更/' + day.slice(0, 7) + '-'
+  // grade 的幂等重放必须能从首片直接取得目标卡片进度。
+  const orderedPut = action === 'grade' ? [...put].sort((a, b) => Number(b[0].startsWith('card:')) - Number(a[0].startsWith('card:'))) : put
+  const entries = [...orderedPut.map(([key, value]) => ['put', key, value]), ...remove.map(key => ['remove', key])]
   const volumes = manifest.volumes.slice()
-  const base = folder(noteRoot) + '变更/' + day.slice(0, 7) + '-'
-  let path = folder(noteRoot) + volumes.at(-1)?.file
-  let content = parts.get(path)
-  if (!path.startsWith(base) || Buffer.byteLength(content + line) > LIMIT) {
-    path = base + String(volumes.length + 1).padStart(3, '0') + '.md'
-    content = header
-    volumes.push(null)
+  let cursor = 0, index = 0, seq = manifest.lastSeq, head = manifest.head
+  let path = '', content = '', hasVolume = false, fresh = false
+  if (volumes.at(-1)) {
+    const candidate = prefix + volumes.at(-1).file
+    const text = parts.get(candidate)
+    if (candidate.startsWith(base) && typeof text === 'string') { path = candidate; content = text; hasVolume = true }
   }
-  content += line
-  ensure(Buffer.byteLength(content) <= LIMIT)
-  volumes[volumes.length-1] = { file: path.slice(folder(noteRoot).length), hash: digest(content) }
-  const updated = { ...manifest, lastSeq: event.seq, updatedAt: at, head: hash(event), volumes }
-  const updatedParts = new Map([...parts, [path, content], [manifestPath(noteRoot), encode('清单', updated)]])
+  const texts = new Map()
+  const events = []
+  while (cursor < entries.length) {
+    if (!hasVolume) { path = base + String(volumes.length + 1).padStart(3, '0') + '.md'; content = header; hasVolume = true; fresh = true }
+    const id = partId(op.id, index)
+    const make = count => {
+      const slice = entries.slice(cursor, cursor + count)
+      const event = { id, request: op.request, action, seq: seq + 1, libraryId: manifest.libraryId, prev: head, at, day, zone,
+        put: slice.filter(entry => entry[0] === 'put').map(entry => [entry[1], entry[2]]),
+        remove: slice.filter(entry => entry[0] === 'remove').map(entry => entry[1]) }
+      return { event, line: '- ' + JSON.stringify(event) + '\n' }
+    }
+    let low = 1, high = entries.length - cursor, best = null
+    while (low <= high) {
+      const mid = (low + high) >> 1
+      const candidate = make(mid)
+      if (Buffer.byteLength(content + candidate.line) <= LIMIT) { best = { ...candidate, count: mid }; low = mid + 1 }
+      else high = mid - 1
+    }
+    if (!best) {
+      if (!fresh) { hasVolume = false; continue }
+      const first = make(1)
+      const recordType = entries[cursor][0] === 'put' && entries[cursor][2]?.type ? entries[cursor][2].type : 'record'
+      throw archiveRecordTooLargeError(recordType, 'append', Buffer.byteLength(content + first.line))
+    }
+    content += best.line
+    const file = path.slice(prefix.length)
+    if (fresh) { volumes.push({ file, hash: digest(content) }); fresh = false }
+    else volumes[volumes.length - 1] = { file, hash: digest(content) }
+    texts.set(path, content)
+    events.push(best.event)
+    cursor += best.count
+    index++
+    seq = best.event.seq
+    head = hash(best.event)
+  }
+  const allIds = new Set()
+  for (const event of events) {
+    ensure(!allIds.has(event.id) && !journal.operations.has(event.id))
+    allIds.add(event.id)
+  }
+  const updated = { ...manifest, lastSeq: seq, updatedAt: at, head, volumes }
+  const updatedParts = new Map(parts)
+  for (const [file, text] of texts) updatedParts.set(file, text)
+  updatedParts.set(manifestPath(noteRoot), encode('清单', updated))
   const map = new Map(journal.map)
   for (const key of remove) map.delete(key)
   for (const [key, value] of put) map.set(key, value)
   const operations = new Map(journal.operations)
-  operations.set(op.id, event)
-  return { ...journal, map, operations, parts: updatedParts, manifest: updated, history: [...journal.history, updated.head] }
+  for (const event of events) operations.set(event.id, event)
+  return { ...journal, map, operations, parts: updatedParts, manifest: updated, history: [...journal.history, ...events.map(event => hash(event))] }
 }
