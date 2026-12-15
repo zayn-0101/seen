@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -223,4 +223,93 @@ test('YouTube cache v3 with Music category still skips automatic mode', async t 
   })
   assert.equal(result.knowledgeGate, 'skip')
   assert.equal(result.transcript, '')
+})
+
+function youtubeTracks(...langs) {
+  return Object.fromEntries(langs.map((lang) => [lang, [{ ext: 'vtt' }]]))
+}
+
+test('pickYoutubeSubtitle keeps manual first and uses the strict automatic priority', () => {
+  const pick = (language, subtitles, automaticCaptions) => pickYoutubeSubtitle({ language, subtitles, automaticCaptions })
+  assert.deepEqual(pick('en', {}, youtubeTracks('en', 'en-orig', 'zh-Hans')), { lang: 'en-orig', auto: true })
+  assert.deepEqual(pick('en', {}, youtubeTracks('en', 'zh-Hans')), { lang: 'en', auto: true })
+  assert.deepEqual(pick('', {}, youtubeTracks('en-orig', 'zh-Hans')), { lang: 'en-orig', auto: true })
+  assert.deepEqual(pick('', {}, youtubeTracks('zh-Hans', 'en')), { lang: 'zh-Hans', auto: true })
+  assert.deepEqual(pick('en', youtubeTracks('zh-Hans', 'en'), youtubeTracks('en-orig')), { lang: 'en', auto: false })
+  assert.equal(pick('', {}, youtubeTracks('ab', 'af')), null)
+  assert.equal(pick('en', {}, youtubeTracks('ab', 'af')), null)
+})
+
+function writeYoutubeFakeTool(dir, id, meta, subtitleText = '') {
+  const metaFile = join(dir, 'meta.json')
+  const vttFile = join(dir, 'fixture.vtt')
+  const log = join(dir, 'args.log')
+  const script = join(dir, 'fake-yt-dlp.sh')
+  writeFileSync(metaFile, JSON.stringify(meta), 'utf8')
+  writeFileSync(vttFile, subtitleText, 'utf8')
+  writeFileSync(script, [
+    '#!/bin/sh',
+    'printf "%s\\n" "$@" > "' + log + '"',
+    'for arg in "$@"; do if [ "$arg" = "-J" ]; then cat "' + metaFile + '"; exit 0; fi; done',
+    'out=""; prev=""',
+    'for arg in "$@"; do if [ "$prev" = "-o" ]; then out="$arg"; fi; prev="$arg"; done',
+    'dir=$(dirname "$out")',
+    'writes=0',
+    'for arg in "$@"; do case "$arg" in --write-subs|--write-auto-subs) writes=1;; esac; done',
+    'if [ "$writes" = "1" ]; then cp "' + vttFile + '" "$dir/' + id + '.en-orig.vtt"; else : > "$dir/audio.webm"; fi',
+  ].join('\n') + '\n', 'utf8')
+  chmodSync(script, 0o755)
+  return { script, log }
+}
+
+test('fetchYoutubeContent refreshes an old empty cache from a direct .vtt subtitle', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'seen-youtube-vtt-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const cacheDir = join(dir, 'cache')
+  mkdirSync(cacheDir, { recursive: true })
+  const id = 'VttCache001'
+  writeFileSync(join(cacheDir, id + '.json'), JSON.stringify({
+    version: 3,
+    content: { source: 'youtube', videoId: id, title: 'VTT 字幕测试', desc: '', tags: [], categories: ['Education'], url: youtubeWatchUrl(id), transcript: '', timedTranscript: '' },
+  }))
+  const meta = { id, title: 'VTT 字幕测试', uploader: '测试频道', duration: 12, upload_date: '20260101', description: 'test', tags: [], categories: ['Education'], language: 'en', subtitles: {}, automatic_captions: { en: [{ ext: 'vtt' }], 'en-orig': [{ ext: 'vtt' }], 'zh-Hans': [{ ext: 'vtt' }] } }
+  const vtt = ['WEBVTT', '', 'NOTE fixture', '', '00:00:00.000 --> 00:00:02.000 align:start position:0%', 'Hello <00:00:01.000>world', '', '00:00:02.000 --> 00:00:04.000', 'Hello world', 'Second line'].join('\n')
+  const tool = writeYoutubeFakeTool(dir, id, meta, vtt)
+  const result = await fetchYoutubeContent({ url: youtubeWatchUrl(id), config: { youtubeCacheDir: cacheDir, ytdlpBin: tool.script } })
+  assert.equal(result.transcript, 'Hello world Second line')
+  assert.equal(result.transcriptSource, 'auto-subtitle')
+  assert.ok(result.timedTranscript.includes('[00:00]'))
+  const args = readFileSync(tool.log, 'utf8').split('\n')
+  assert.equal(args[args.indexOf('--convert-subs') + 1], 'srt')
+  assert.ok(args.includes('--write-auto-subs'))
+  assert.equal(args[args.indexOf('--sub-langs') + 1], 'en-orig')
+  const saved = JSON.parse(readFileSync(join(cacheDir, id + '.json'), 'utf8'))
+  assert.equal(saved.version, 3)
+  assert.equal(saved.content.transcript, 'Hello world Second line')
+})
+
+test('fetchYoutubeContent does not write a 30-day cache when Whisper transcription fails', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'seen-youtube-fail-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const cacheDir = join(dir, 'cache')
+  const id = 'BadWhisp001'
+  const meta = { id, title: 'No subtitles here', uploader: 'Channel', duration: 8, upload_date: '20260101', description: 'English only', tags: [], categories: ['Education'], language: 'en', subtitles: {}, automatic_captions: {} }
+  const tool = writeYoutubeFakeTool(dir, id, meta)
+  const ffmpeg = join(dir, 'fake-ffmpeg.sh')
+  writeFileSync(ffmpeg, ['#!/bin/sh', 'for last in "$@"; do :; done', 'printf "RIFF" > "$last"', 'dd if=/dev/zero bs=1024 count=2 >> "$last" 2>/dev/null'].join('\n') + '\n')
+  chmodSync(ffmpeg, 0o755)
+  const whisperLog = join(dir, 'whisper-args.log')
+  const whisper = join(dir, 'fake-whisper.sh')
+  writeFileSync(whisper, ['#!/bin/sh', 'printf "%s\\n" "$@" > "' + whisperLog + '"', 'exit 1'].join('\n') + '\n')
+  chmodSync(whisper, 0o755)
+  const model = join(dir, 'model.bin')
+  writeFileSync(model, 'model')
+  const progress = []
+  const result = await fetchYoutubeContent({ url: youtubeWatchUrl(id), config: { youtubeCacheDir: cacheDir, ytdlpBin: tool.script, ffmpegBin: ffmpeg, whisperBin: whisper, whisperModel: model }, onProgress: (event) => progress.push(event.stage) })
+  assert.equal(result.transcript, '')
+  assert.equal(result.contentSource, 'metadata')
+  assert.ok(progress.includes('transcribe-failed'))
+  assert.equal(existsSync(join(cacheDir, id + '.json')), false)
+  const wargs = readFileSync(whisperLog, 'utf8').split('\n')
+  assert.equal(wargs[wargs.indexOf('-l') + 1], 'auto')
 })

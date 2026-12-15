@@ -73,3 +73,11 @@ test('ensureYtDlp reuses an installed binary without downloading', async () => {
   assert.equal(result.path, process.execPath)
   assert.equal(result.skipped, true)
 })
+
+test('findYtDlp accepts the primary configured path and keeps ytdlpBin compatible', () => {
+  const primary = 'ytDlpBin'
+  assert.equal(findYtDlp({ [primary]: process.execPath }), process.execPath)
+  assert.equal(findYtDlp({ ytdlpBin: process.execPath }), process.execPath)
+  // 两个别名同时传入时，主配置优先；主配置不可用时继续按正常探测链回退。
+  assert.equal(findYtDlp({ [primary]: process.execPath, ytdlpBin: '/definitely/not/here/yt-dlp' }), process.execPath)
+})

@@ -27,6 +27,7 @@ const DEFAULT_RETRIES = 2
 const DANMAKU_MAX_BYTES = 5 * 1024 * 1024
 const DANMAKU_MAX_ITEMS = 150
 const SEARCH_MIN_SIMILARITY = 0.5
+const BUVID_FAILURE_TTL_MS = 5 * 60 * 1000
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -421,36 +422,67 @@ export function titleSimilarity(a, b) {
 
 let cachedBuvid3 = null
 let cachedBuvidFetch = null
+let cachedBuvidFailure = false
+let cachedBuvid3ExpiresAt = 0
+let cachedBuvidPromise = null
 
-/** 获取并缓存 buvid3（用于 Cookie 风控）。失败返回空字符串。 */
+/** 获取并缓存 buvid3（用于 Cookie 风控）。成功长期缓存；失败只缓存 5 分钟，并发请求共享同一次探测。 */
 export async function getBuvid3() {
+  const fetchRef = globalThis.fetch
   // 若外部替换了全局 fetch（测试常见），缓存失效，避免测试间串值
-  if (cachedBuvid3 !== null && cachedBuvidFetch === globalThis.fetch) return cachedBuvid3
-  cachedBuvidFetch = globalThis.fetch
-  const ac = new AbortController()
-  const timer = setTimeout(() => ac.abort(new Error('timeout')), DEFAULT_TIMEOUT_MS)
-  try {
-    const res = await fetch(BILI_API + '/x/frontend/finger/spi', {
-      headers: {
-        'User-Agent': BILI_UA,
-        Referer: BILI_REFERER,
-        Accept: 'application/json, text/plain, */*',
-      },
-      signal: ac.signal,
-    })
-    const text = await readResponseText(res)
-    if (looksLikeHtml(text)) {
-      cachedBuvid3 = ''
-    } else {
-      const json = JSON.parse(text)
-      cachedBuvid3 = typeof json?.data?.b_3 === 'string' ? json.data.b_3 : ''
-    }
-  } catch {
-    cachedBuvid3 = ''
-  } finally {
-    clearTimeout(timer)
+  if (cachedBuvid3 !== null && cachedBuvidFetch === fetchRef) {
+    if (!cachedBuvidFailure || Date.now() < cachedBuvid3ExpiresAt) return cachedBuvid3
   }
-  return cachedBuvid3
+  if (cachedBuvidPromise && cachedBuvidPromise.fetchRef === fetchRef) return cachedBuvidPromise.promise
+  const entry = { fetchRef, promise: null }
+  entry.promise = (async () => {
+    const ac = new AbortController()
+    const timer = setTimeout(() => ac.abort(new Error('timeout')), DEFAULT_TIMEOUT_MS)
+    let value = ''
+    try {
+      const res = await fetch(BILI_API + '/x/frontend/finger/spi', {
+        headers: {
+          'User-Agent': BILI_UA,
+          Referer: BILI_REFERER,
+          Accept: 'application/json, text/plain, */*',
+        },
+        signal: ac.signal,
+      })
+      const text = await readResponseText(res)
+      if (!looksLikeHtml(text)) {
+        try {
+          const json = JSON.parse(text)
+          value = typeof json?.data?.b_3 === 'string' ? json.data.b_3 : ''
+        } catch {
+          value = ''
+        }
+      }
+    } catch {
+      value = ''
+    } finally {
+      clearTimeout(timer)
+    }
+    cachedBuvid3 = value
+    cachedBuvidFetch = fetchRef
+    cachedBuvidFailure = !value
+    cachedBuvid3ExpiresAt = value ? Infinity : Date.now() + BUVID_FAILURE_TTL_MS
+    return value
+  })()
+  cachedBuvidPromise = entry
+  try {
+    return await entry.promise
+  } finally {
+    if (cachedBuvidPromise === entry) cachedBuvidPromise = null
+  }
+}
+
+/** 仅测试用：清空 buvid3 缓存状态。 */
+export function resetBuvidCache() {
+  cachedBuvid3 = null
+  cachedBuvidFetch = null
+  cachedBuvidFailure = false
+  cachedBuvid3ExpiresAt = 0
+  cachedBuvidPromise = null
 }
 
 async function readResponseText(res) {
@@ -864,6 +896,8 @@ function emptyContent(overrides = {}) {
     genre: '',
     category: '',
     categoryId: null,
+    gateCategoryMissing: false,
+    bangumi: null,
     knowledgeGate: '',
     stat: {},
     transcript: '',
@@ -929,6 +963,7 @@ export async function fetchContent(input = {}) {
     )
 
     if (!bvid) {
+      const missingCategory = !(bangumi?.category || search?.category || '') && (bangumi?.categoryId ?? search?.categoryId ?? null) === null
       return emptyContent({
         url: resolvedUrl,
         page: p,
@@ -938,10 +973,13 @@ export async function fetchContent(input = {}) {
         genre: bangumi?.genre || '',
         category: bangumi?.category || search?.category || '',
         categoryId: bangumi?.categoryId ?? search?.categoryId ?? null,
+        gateCategoryMissing: missingCategory,
+        bangumi,
       })
     }
 
     if (!withContent) {
+      const missingCategory = !(bangumi?.category || search?.category || '') && (bangumi?.categoryId ?? search?.categoryId ?? null) === null
       return emptyContent({
         matched: true,
         bvid,
@@ -955,6 +993,8 @@ export async function fetchContent(input = {}) {
         genre: bangumi?.genre || '',
         category: bangumi?.category || search?.category || '',
         categoryId: bangumi?.categoryId ?? search?.categoryId ?? null,
+        gateCategoryMissing: missingCategory,
+        bangumi,
         duration: bangumi?.duration || 0,
         publishedAt: bangumi?.publishedAt || '',
         stat: bangumi?.stat && typeof bangumi.stat === 'object' ? bangumi.stat : {},
@@ -981,9 +1021,7 @@ export async function fetchContent(input = {}) {
     const tags = fetchedTags.length ? fetchedTags : []
     const category = view?.category || bangumi?.category || search?.category || ''
     const categoryId = view?.categoryId ?? bangumi?.categoryId ?? search?.categoryId ?? null
-    if (!category && categoryId === null) {
-      logger.log('gate.category.missing bvid=' + JSON.stringify(bvid) + ' title=' + JSON.stringify(displayTitle))
-    }
+    const gateCategoryMissing = !category && categoryId === null
     const finalTitle = buildBiliDisplayTitle({ seriesTitle: view?.title || bangumi?.showTitle || displayTitle, part, page: p })
     const metadataGate = metadataNoteGate({
       source: 'bilibili',
@@ -1011,6 +1049,8 @@ export async function fetchContent(input = {}) {
         genre: bangumi?.genre || '',
         category,
         categoryId,
+        gateCategoryMissing,
+        bangumi,
         stat,
         knowledgeGate: metadataGate.decision,
         fetchStats: { desc: desc.length, tags: tags.length, transcript: 0, danmaku: 0, comments: 0, totalDanmaku: Number(stat?.danmaku) || 0, totalComments: Number(stat?.reply) || 0 },
@@ -1063,6 +1103,8 @@ export async function fetchContent(input = {}) {
       genre: bangumi?.genre || '',
       category,
       categoryId,
+      gateCategoryMissing,
+      bangumi,
       knowledgeGate: metadataGate.decision,
       stat,
       transcript,

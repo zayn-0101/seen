@@ -53,9 +53,11 @@ const CANDIDATES = [
   join(homedir(), 'bin', 'yt-dlp'),
 ]
 
-/** 查找 yt-dlp（只看已安装的）；配置 ytdlpBin 优先。返回绝对路径或 null。 */
+/** 查找 yt-dlp（只看已安装的）；配置 ytDlpBin / ytdlpBin 优先。返回绝对路径或 null。 */
 export function findYtDlp(config = {}) {
-  const configured = config && typeof config === 'object' ? config.ytdlpBin : null
+  const configured = config && typeof config === 'object'
+    ? (config.ytDlpBin || config.ytdlpBin)
+    : null
   if (typeof configured === 'string' && configured.trim()) {
     const text = configured.trim()
     const expanded = text.startsWith('~/') ? join(homedir(), text.slice(2)) : text

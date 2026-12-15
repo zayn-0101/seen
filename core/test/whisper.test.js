@@ -15,6 +15,8 @@ import {
   ffmpegInstallPath,
   ffmpegReleaseUrl,
   findFfmpeg,
+  guessWhisperLanguage,
+  installFfmpeg,
   whisperModelPath,
   whisperModelUrls,
 } from '../lib/whisper.js'
@@ -30,6 +32,13 @@ test('buildWhisperArgs produces whisper-cli argv with language', () => {
   assert.ok(!argv.includes('-np'), '不能再传 -np：需要保留分段输出用于计算转写进度')
   assert.ok(argv.includes('-osrt'), '同时要出 srt，无章节视频要靠它还原时间戳')
   assert.ok(!argv.includes('--prompt'))
+})
+
+test('guessWhisperLanguage matches the YouTube guessLanguage convention', () => {
+  assert.equal(guessWhisperLanguage({ title: '中文标题' }), 'zh')
+  assert.equal(guessWhisperLanguage({ title: 'English title', desc: '中文简介' }), 'zh')
+  assert.equal(guessWhisperLanguage({ title: 'English only' }), 'auto')
+  assert.equal(guessWhisperLanguage({}), 'auto')
 })
 
 test('parseSrtTimed turns srt cues into [mm:ss] lines', async () => {
@@ -185,5 +194,30 @@ test('installWhisperCli 发现已有可执行文件时跳过安装', async () =>
   } finally {
     if (original === undefined) delete process.env.SEEN_WHISPER_BIN
     else process.env.SEEN_WHISPER_BIN = original
+  }
+})
+
+test('installFfmpeg validates in a staging file and keeps the existing target on checksum failure', async () => {
+  const { mkdtempSync, writeFileSync, readFileSync, readdirSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = mkdtempSync(join(tmpdir(), 'seen-ffmpeg-verify-'))
+  const target = join(dir, 'ffmpeg')
+  writeFileSync(target, 'OLD-GOOD-BINARY')
+  const originalFetch = globalThis.fetch
+  const bytes = 1024 * 1024 + 128
+  globalThis.fetch = async () => new Response(Buffer.alloc(bytes, 7), {
+    status: 200,
+    headers: { 'content-length': String(bytes) },
+  })
+  try {
+    const result = await installFfmpeg({ force: true, target })
+    assert.equal(result.ok, false)
+    assert.match(String(result.error || ''), /SHA256/)
+    assert.equal(readFileSync(target, 'utf8'), 'OLD-GOOD-BINARY')
+    assert.deepEqual(readdirSync(dir), ['ffmpeg'])
+  } finally {
+    globalThis.fetch = originalFetch
+    rmSync(dir, { recursive: true, force: true })
   }
 })

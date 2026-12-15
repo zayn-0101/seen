@@ -15,7 +15,8 @@ import { homedir, tmpdir } from 'node:os'
 import { join, basename } from 'node:path'
 import { BILI_UA, BILI_REFERER, parsePlayerSubtitles, pickSubtitleEntry, subtitleSourceFromEntry } from './bilibili.js'
 import { ensureYtDlp } from './ytdlp.js'
-import { ensureFfmpeg, ensureWhisperModel, estimateTranscribeMinutes, transcribeAudio } from './whisper.js'
+import { ensureFfmpeg, ensureWhisperModel, estimateTranscribeMinutes, transcribeAudio, guessWhisperLanguage } from './whisper.js'
+import { parseSubtitleSegments, parseSubtitleText } from './subtitle-parse.js'
 
 const execFileP = promisify(execFile)
 const SUBTITLE_TIMEOUT_MS = 30000
@@ -68,8 +69,7 @@ function writeCache(bvid, cid, result) {
 }
 
 
-/** 清理单行 SRT 文本。 */
-function cleanSrtLine(line) {
+function cleanLegacySrtLine(line) {
   return String(line ?? '')
     .replace(/<[^>]+>/g, '')
     .replace(/\{[^}]+\}/g, '')
@@ -80,34 +80,24 @@ function cleanSrtLine(line) {
     .trim()
 }
 
-const SRT_TIME = /(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})/
-
-/** 解析 SRT 为带时间轴的片段：[{ start, end, text }]。 */
-export function parseSrtSegments(text) {
+/** 旧版对没有时间行的 SRT 文本按 0 秒片段保留文本；仅在新解析器无产出时兜底。 */
+function parseLegacySrtSegments(text) {
   const blocks = String(text ?? '').replace(/\r\n/g, '\n').split(/\n{2,}/)
   const segments = []
   for (const block of blocks) {
     const rawLines = block.split('\n').map((line) => line.trim()).filter(Boolean)
     if (rawLines.length === 0) continue
-    let index = 0
-    if (/^\d+$/.test(rawLines[0])) index = 1
-    let start = 0
-    let end = 0
-    const match = rawLines[index] ? rawLines[index].match(SRT_TIME) : null
-    if (match) {
-      start = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3])
-      end = Number(match[5]) * 3600 + Number(match[6]) * 60 + Number(match[7])
-      index += 1
-    }
-    const textLines = []
-    for (let i = index; i < rawLines.length; i++) {
-      const cleaned = cleanSrtLine(rawLines[i])
-      if (cleaned) textLines.push(cleaned)
-    }
-    const content = textLines.join(' ').trim()
-    if (content) segments.push({ start, end: end || start, text: content })
+    const index = /^\d+$/.test(rawLines[0]) ? 1 : 0
+    const content = rawLines.slice(index).map(cleanLegacySrtLine).filter(Boolean).join(' ').trim()
+    if (content) segments.push({ start: 0, end: 0, text: content })
   }
   return segments
+}
+
+/** 解析 SRT / VTT 为带时间轴的片段：[{ start, end, text }]。共用 subtitle-parse.js 实现。 */
+export function parseSrtSegments(text) {
+  const parsed = parseSubtitleSegments(text)
+  return parsed.length > 0 ? parsed : parseLegacySrtSegments(text)
 }
 
 /** 把片段合并成带时间标记的文本，每块约 maxSeconds 秒。 */
@@ -138,29 +128,11 @@ export function buildTimedTranscript(segments, options = {}) {
   return lines.join('\n')
 }
 
-/** 解析 SRT 字幕为纯文本。 */
+/** 解析 SRT / VTT 字幕为纯文本。共用 subtitle-parse.js 实现。 */
 export function parseSrt(text) {
-  const blocks = String(text ?? '').replace(/\r\n/g, '\n').split(/\n{2,}/)
-  const lines = []
-  for (const block of blocks) {
-    const rawLines = block.split('\n').map((line) => line.trim()).filter(Boolean)
-    if (rawLines.length === 0) continue
-    let start = 0
-    if (/^\d+$/.test(rawLines[0])) start = 1
-    if (rawLines[start] && /-->/.test(rawLines[start])) start += 1
-    for (let i = start; i < rawLines.length; i++) {
-      const cleaned = rawLines[i]
-        .replace(/<[^>]+>/g, '')
-        .replace(/\{\\[^}]+\}/g, '')
-        .replace(/&nbsp;/gi, ' ')
-        .replace(/&amp;/gi, '&')
-        .replace(/&lt;/gi, '<')
-        .replace(/&gt;/gi, '>')
-        .trim()
-      if (cleaned) lines.push(cleaned)
-    }
-  }
-  return lines.join(' ').replace(/\s+/g, ' ').trim()
+  const parsed = parseSubtitleText(text)
+  if (parsed) return parsed
+  return parseLegacySrtSegments(text).map((segment) => segment.text).join(' ').replace(/\s+/g, ' ').trim()
 }
 
 /** 选择字幕：优先 AI 中文，其次中文，最后任意字幕。 */
@@ -193,7 +165,7 @@ async function fetchSubtitleText(entry, cookieHeader = '') {
     Accept: 'application/json, text/plain, */*',
     ...(cookieHeader ? { Cookie: cookieHeader } : {}),
   }
-  const res = await fetch(url, { headers })
+  const res = await fetch(url, { headers, signal: AbortSignal.timeout(SUBTITLE_TIMEOUT_MS) })
   if (!res.ok) return ''
   const data = await res.json()
   const body = Array.isArray(data?.body) ? data.body : []
@@ -219,6 +191,7 @@ async function downloadViaYtDlp({ url, config = {} } = {}) {
         '--write-auto-subs',
         '--sub-langs', langs,
         '--sub-format', 'srt',
+        '--convert-subs', 'srt',
         '--no-playlist',
         '-o', join(tmpDir, '%(id)s.%(ext)s'),
       ]
@@ -228,29 +201,30 @@ async function downloadViaYtDlp({ url, config = {} } = {}) {
       const files = []
       for (const entry of readdirSync(tmpDir)) {
         const file = join(tmpDir, entry)
-        try { if (statSync(file).isFile() && /\.srt$/i.test(entry)) files.push(file) } catch { /* 忽略 */ }
+        try { if (statSync(file).isFile() && /\.(?:srt|vtt)$/i.test(entry)) files.push(file) } catch { /* 忽略 */ }
       }
       if (files.length === 0) throw new Error('没有下载到字幕文件')
       files.sort((a, b) => {
         const score = (file) => {
           const name = basename(file).toLowerCase()
-          if (name.includes('ai-zh')) return 0
-          if (name.includes('zh-hans') || name.includes('zh-cn')) return 1
-          return 2
+          const langScore = name.includes('ai-zh') ? 0 : (name.includes('zh-hans') || name.includes('zh-cn') ? 1 : 2)
+          const formatScore = name.endsWith('.srt') ? 0 : 1
+          return langScore * 2 + formatScore
         }
         return score(a) - score(b)
       })
       const file = files[0]
       const raw = readFileSync(file, 'utf8')
-      const segments = parseSrtSegments(raw)
+      const segments = parseSubtitleSegments(raw)
       const text = segments.length
         ? segments.map((segment) => segment.text).join(' ').replace(/\s+/g, ' ').trim()
-        : parseSrt(raw)
+        : parseSubtitleText(raw)
       if (!text) throw new Error('字幕文件没有可用文本')
+      const langSegment = basename(file).split('.').slice(-2, -1)[0] || ''
       return {
         text,
         timed: segments.length ? buildTimedTranscript(segments) : '',
-        source: /ai-zh|zh-hans|zh-cn/i.test(basename(file)) ? 'ai-subtitle' : 'up-subtitle',
+        source: /^ai-/i.test(langSegment) ? 'ai-subtitle' : 'up-subtitle',
         detail: cookieBrowser ? 'yt-dlp' : 'no-cookie',
       }
     } finally {
@@ -299,8 +273,8 @@ async function downloadBilibiliAudio({ url, config = {}, onProgress } = {}) {
       const files = readdirSync(tmpDir).filter((name) => /^audio\./i.test(name))
       if (files.length === 0) throw new Error('没有下载到音频文件')
       const audioFile = join(tmpDir, files[0])
-      const wav = join(tmpDir, 'audio.wav')
-      await execFileP(ffmpegReady.path, ['-y', '-i', audioFile, '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', wav], { timeout: MEDIA_TIMEOUT_MS, maxBuffer: 2 * 1024 * 1024 })
+      const wav = join(tmpDir, 'audio-16k.wav')
+      await execFileP(ffmpegReady.path, ['-y', '-i', audioFile, '-vn', '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', wav], { timeout: MEDIA_TIMEOUT_MS, maxBuffer: 2 * 1024 * 1024 })
       if (!existsSync(wav) || statSync(wav).size < 1000) throw new Error('音频转 wav 失败')
       return { dir: tmpDir, wav }
     } catch (error) {
@@ -394,7 +368,7 @@ export async function fetchTranscript({ bvid, cid, page = 1, url, title = '', au
         author,
         tags: [],
         config,
-        language: 'zh',
+        language: guessWhisperLanguage({ title }),
         totalSeconds: seconds,
         onProgress: (progress) => onProgress && onProgress({
           stage: 'transcribe-progress',

@@ -4,6 +4,7 @@ import {
   parseLsappinfoFront, parseLsappinfoName, parseLsappinfoPid, parseAppleScriptTab, parseAppleScriptTabs,
   pickAppleScriptTab, classifyForegroundError, parseAppleScriptHelperOutput, appBinaryFromExecPath,
   resolveAppleScriptHelper, parseAXHelperOutput, foregroundSnapshotPath, readForegroundSnapshot, observeDarwin,
+  foregroundFromSnapshot,
 } from '../lib/foreground-darwin.js'
 import { isBrowserName } from '../lib/foreground.js'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -18,6 +19,33 @@ test('lsappinfo parsers', () => {
   assert.equal(parseLsappinfoPid('pid = 99601 token=[sess=100020]'), 99601)
   assert.equal(parseLsappinfoPid('pid = 0'), null)
   assert.equal(parseLsappinfoPid('no pid here'), null)
+})
+
+test('foreground snapshot distinguishes explicit non-browser from empty browser window', () => {
+  const base = { ok: true, trusted: true, updatedAt: Date.now() }
+  assert.deepEqual(foregroundFromSnapshot({ ...base, app: '', title: '', url: '' }), {
+    platform: 'darwin', app: '', title: '', url: '', source: 'ax-snapshot', permission: 'ok',
+  })
+  assert.equal(foregroundFromSnapshot({ ...base, app: 'Google Chrome', title: '', url: '' }), null)
+  assert.equal(foregroundFromSnapshot({ ok: false, app: '', title: '', url: '' }), null)
+  assert.equal(foregroundFromSnapshot({ ...base, app: 'Google Chrome', title: '视频', url: '' }).source, 'ax-snapshot')
+  assert.equal(foregroundFromSnapshot({ ...base, app: 'Safari', title: '', url: 'https://example.com/' }).source, 'ax-snapshot')
+})
+
+test('observeDarwin returns an explicit non-browser snapshot directly', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'seen-fg-empty-'))
+  try {
+    await writeFile(foregroundSnapshotPath(dir), JSON.stringify({
+      ok: true, trusted: true, app: '', title: '', url: '', updatedAt: Date.now(),
+    }))
+    const result = await observeDarwin({ stateDir: dir })
+    assert.equal(result.source, 'ax-snapshot')
+    assert.equal(result.app, '')
+    assert.equal(result.title, '')
+    assert.equal(result.url, '')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 test('AppleScript tab output parser', () => {
