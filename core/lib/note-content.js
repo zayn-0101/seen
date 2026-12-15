@@ -390,10 +390,45 @@ export function templateSections(contentType, traits) {
   }).filter(Boolean);
 }
 
+// 诊断视图：和 quality 分数分开表达，避免把“材料完整但总结还需核对”直接判成 1 分。
+export function assessNoteDiagnostics({ summary, contentQuality, proofread, dropped, timeCoverage, transcriptLength, transcriptSeconds } = {}) {
+  const warnings = []
+  const materialStatus = contentQuality === 'full' ? 'complete' : contentQuality === 'metadata-only' ? 'metadata-only' : 'missing'
+  const summaryStatus = summary?.fallback
+    ? 'fallback'
+    : summary?.summary?.trim() ? 'complete' : 'missing'
+  const reviewReady = Boolean(
+    (summary?.reviewCards || []).some(c => c?.question?.trim() && c?.answer?.trim()) ||
+    (summary?.question?.trim() && summary?.answer?.trim())
+  )
+  const reviewReadiness = reviewReady ? 'ready' : 'not-ready'
+  if (proofread?.errors?.length) warnings.push('字幕校对未完成')
+  if (dropped?.claims?.length) warnings.push('有数字未能通过原文核对')
+  const coverage = Number(timeCoverage ?? transcriptSeconds)
+  if (Number.isFinite(coverage) && transcriptLength && coverage >= 0 && coverage <= 1) {
+    warnings.push('字幕时间覆盖 ' + Math.round(coverage * 100) + '%')
+  }
+  return { materialStatus, summaryStatus, reviewReadiness, warnings }
+}
+
+function withQualityDiagnostics(result, input) {
+  if (!result || typeof result !== 'object') return result
+  const diagnostics = assessNoteDiagnostics({ ...input, summary: input?.summary })
+  Object.defineProperties(result, {
+    quality: { value: result.score, enumerable: false, configurable: true },
+    diagnostics: { value: diagnostics, enumerable: false, configurable: true },
+    materialStatus: { value: diagnostics.materialStatus, enumerable: false, configurable: true },
+    summaryStatus: { value: diagnostics.summaryStatus, enumerable: false, configurable: true },
+    reviewReadiness: { value: diagnostics.reviewReadiness, enumerable: false, configurable: true },
+  })
+  return result
+}
+
 // 新笔记仅使用经过原文核对的输出。分数衡量可复习程度，不能证明观点真实。
-export function assessNoteQuality({ summary, contentQuality, proofread, dropped } = {}) {
-  if (contentQuality !== 'full') return { score: 1, reasons: ['缺少字幕'] }
-  if (!summary?.summary?.trim() || summary.fallback) return { score: 1, reasons: ['总结未完成'] }
+export function assessNoteQuality(input = {}) {
+  const { summary, contentQuality, proofread, dropped } = input
+  if (contentQuality !== 'full') return withQualityDiagnostics({ score: 1, reasons: ['缺少字幕'] }, input)
+  if (!summary?.summary?.trim() || summary.fallback) return withQualityDiagnostics({ score: 1, reasons: ['总结未完成'] }, input)
   const reasons = []
   const points = new Set((summary.keyPoints || []).flatMap(group =>
     (group.points || []).map(p => String(p?.text || p || '').trim()).filter(Boolean)))
@@ -416,7 +451,7 @@ export function assessNoteQuality({ summary, contentQuality, proofread, dropped 
     score--
   }
   if (!points.size || dropped?.claims?.includes('summary')) score = Math.min(2, score)
-  return { score: Math.max(2, score), reasons }
+  return withQualityDiagnostics({ score: Math.max(2, score), reasons }, input)
 }
 
 // 兼容旧版渲染输入，存量笔记保留已有分数。

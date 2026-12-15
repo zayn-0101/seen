@@ -23,6 +23,8 @@ const DEFAULT_MAX_TOKENS = 4096
 const LLM_TIMEOUT_MS = 300000
 // 带时间轴字幕完整送入的上限。超过后必须走分块摘要，不能直接截断丢尾部。
 const MAX_MATERIAL_TRANSCRIPT_CHARS = 28000
+// 整个素材块的软预算：字幕优先占用，弹幕和评论只能用剩余额度，不得挤掉字幕。
+const MAX_MATERIAL_TOTAL_CHARS = 36000
 const JSON_FAIL = Symbol('json-fail')
 
 /* ------------------------------------------------------------------ */
@@ -465,12 +467,33 @@ function chunkText(chunk) {
   return ''
 }
 
+function abortReasonOf(signal) {
+  if (signal && signal.reason !== undefined) return signal.reason
+  const error = new Error('任务已取消')
+  error.name = 'AbortError'
+  error.code = 'ABORT_ERR'
+  return error
+}
+
+function reportLlmStats(onStats, record) {
+  if (!onStats) return
+  const callbacks = Array.isArray(onStats) ? onStats : [onStats]
+  for (const callback of callbacks) {
+    if (typeof callback === 'function') {
+      try { callback(record) } catch { /* 统计写入失败不得影响主流程 */ }
+    }
+  }
+}
+
 /** 调用 ctx.llm.stream，收集文本增量；返回完整文本。 */
-export async function callLlm(ctx, config, { system, messages, maxTokens, disableThinking = false } = {}) {
+export async function callLlm(ctx, config, { system, messages, maxTokens, disableThinking = false, signal = null, onStats = null, stage = 'llm' } = {}) {
   if (!ctx?.llm?.stream) throw new Error('当前环境不支持 ctx.llm.stream')
   const resolved = resolveModel(ctx, config)
   const normalizedMessages = normalizeMessages(messages)
-  async function collect(tokens, signal) {
+  const startedAt = Date.now()
+  let attempts = 0
+  let outcome = 'failure'
+  async function collect(tokens, callSignal) {
     let stream = ctx.llm.stream({
       provider: resolved.provider,
       model: resolved.model,
@@ -478,7 +501,7 @@ export async function callLlm(ctx, config, { system, messages, maxTokens, disabl
       messages: normalizedMessages,
       maxTokens: tokens,
       ...(disableThinking ? { disableThinking } : {}),
-      signal,
+      signal: callSignal,
     })
     if (stream && typeof stream.then === 'function') stream = await stream
 
@@ -500,21 +523,59 @@ export async function callLlm(ctx, config, { system, messages, maxTokens, disabl
     if (stream && typeof stream.output === 'string') return stream.output
     return text
   }
-  // 每次请求单独计时。空答和已知截断才加大预算，网络错误交给上层处理。
-  const budget = maxTokens ?? config?.maxTokens ?? DEFAULT_MAX_TOKENS
-  const attempt = async tokens => {
-    const ac = new AbortController()
-    const timer = setTimeout(() => ac.abort(new Error('LLM 调用超时')), LLM_TIMEOUT_MS)
-    try { return await collect(tokens, ac.signal) }
-    finally { clearTimeout(timer) }
-  }
   try {
-    const first = await attempt(budget)
-    if (String(first ?? '').trim()) return first
+    if (signal?.aborted) {
+      outcome = 'cancelled'
+      throw abortReasonOf(signal)
+    }
+    // 每次请求单独计时。空答和已知截断才加大预算，网络错误交给上层处理。
+    const budget = maxTokens ?? config?.maxTokens ?? DEFAULT_MAX_TOKENS
+    const attempt = async tokens => {
+      const ac = new AbortController()
+      const onAbort = () => { if (!ac.signal.aborted) ac.abort(signal?.reason) }
+      if (signal) {
+        if (signal.aborted) ac.abort(signal.reason)
+        else signal.addEventListener('abort', onAbort, { once: true })
+      }
+      const timer = setTimeout(() => ac.abort(new Error('LLM 调用超时')), LLM_TIMEOUT_MS)
+      attempts += 1
+      try { return await collect(tokens, ac.signal) }
+      finally {
+        clearTimeout(timer)
+        signal?.removeEventListener?.('abort', onAbort)
+      }
+    }
+    let first
+    try {
+      first = await attempt(budget)
+      if (signal?.aborted) throw abortReasonOf(signal)
+      if (String(first ?? '').trim()) { outcome = 'success'; return first }
+    } catch (error) {
+      if (signal?.aborted) throw abortReasonOf(signal)
+      if (error?.code !== 'OUTPUT_LIMIT') throw error
+    }
+    if (signal?.aborted) throw abortReasonOf(signal)
+    const second = await attempt(Math.max(budget, Math.min(budget * 2, 32768)))
+    if (signal?.aborted) throw abortReasonOf(signal)
+    outcome = String(second ?? '').trim() ? 'success' : 'empty'
+    return second
   } catch (error) {
-    if (error?.code !== 'OUTPUT_LIMIT') throw error
+    if (signal?.aborted) outcome = 'cancelled'
+    throw error
+  } finally {
+    reportLlmStats(onStats, {
+      stage,
+      provider: resolved?.provider ?? '',
+      model: resolved?.model ?? '',
+      startedAt,
+      elapsedMs: Math.max(0, Date.now() - startedAt),
+      attempts,
+      inputTokens: null,
+      outputTokens: null,
+      usageAvailable: false,
+      outcome,
+    })
   }
-  return attempt(Math.max(budget, Math.min(budget * 2, 32768)))
 }
 
 function userMessage(text) {
@@ -710,22 +771,27 @@ const CLASSIFY_SYSTEM =
  * 调用 LLM 做课程分类。解析失败重试一次；仍失败返回 null。
  */
 export async function classify(ctx, config, input = {}) {
-  const { title = '', desc = '', tags = [], categories = [], transcriptSample = '', existingSubjects = [] } = input || {}
+  const { title = '', desc = '', tags = [], categories = [], transcriptSample = '', existingSubjects = [], signal = null, onStats = null } = input || {}
+  if (signal?.aborted) throw abortReasonOf(signal)
   const fallbackTitle = cleanText(title)
   const existing = Array.isArray(existingSubjects)
     ? existingSubjects.map(String).map((subject) => subject.trim()).filter(Boolean).slice(0, 100)
     : []
 
   const prompt = buildClassifyPrompt({ title, desc, tags, categories, transcriptSample, existingSubjects: existing })
-  const request = async (extra) => {
+  const request = async (extra, stage = 'classify') => {
     let text
     try {
       text = await callLlm(ctx, config, {
         system: CLASSIFY_SYSTEM,
         messages: [userMessage(extra ? prompt + '\n\n' + extra : prompt)],
         maxTokens: 800,
+        signal,
+        onStats,
+        stage,
       })
-    } catch {
+    } catch (error) {
+      if (signal?.aborted) throw abortReasonOf(signal)
       return null
     }
     const parsed = parseJson(text)
@@ -734,9 +800,11 @@ export async function classify(ctx, config, input = {}) {
   }
 
   let result = await request('')
+  if (signal?.aborted) throw abortReasonOf(signal)
   if (!result) {
     result = await request(
-      '（注意：上一次你的回复无法解析为合法 JSON。请严格只输出一个合法 JSON 对象本身，前后不要任何解释文字、不要 markdown 代码块、不要尾逗号。）'
+      '（注意：上一次你的回复无法解析为合法 JSON。请严格只输出一个合法 JSON 对象本身，前后不要任何解释文字、不要 markdown 代码块、不要尾逗号。）',
+      'classify-retry',
     )
   }
   return result
@@ -970,60 +1038,163 @@ export function splitTranscript(text, maxChars = 6000, overlap = 300) {
   return chunks
 }
 
+/**
+ * 长字幕摘要专用：有时间轴行时只在行边界切块，绝不从 [mm:ss] 行中间截断。
+ * 没有足够时间轴行（旧纯文本调用）时沿用 splitTranscript 的字符窗口。
+ */
+export function splitTranscriptByTimeline(text, maxChars = 7000, overlap = 300) {
+  const source = String(text ?? '').trim()
+  if (!source) return []
+  const lines = source.split(/\r?\n/).map((line) => line.trimEnd()).filter((line) => line.trim())
+  const timedCount = lines.filter((line) => {
+    const match = line.match(/^\s*\[([^\]]+)\]/)
+    return Boolean(match && parseClock(match[1]) !== null)
+  }).length
+  if (timedCount < 2) return splitTranscript(source, maxChars, overlap)
+  const size = Math.max(500, Math.floor(maxChars))
+  const overlapSize = Math.max(0, Math.floor(overlap))
+  const chunks = []
+  let current = []
+  let currentChars = 0
+  const lengthOf = (line) => [...line].length + 1
+  for (const line of lines) {
+    const lineChars = lengthOf(line)
+    if (current.length && currentChars + lineChars > size) {
+      chunks.push(current.join('\n'))
+      const tail = []
+      let tailChars = 0
+      for (let i = current.length - 1; i >= 0; i -= 1) {
+        const tailLineChars = lengthOf(current[i])
+        if (tailChars + tailLineChars > overlapSize) break
+        tail.unshift(current[i])
+        tailChars += tailLineChars
+      }
+      if (tail.length >= current.length) tail.shift()
+      current = tail
+      currentChars = tailChars
+    }
+    current.push(line)
+    currentChars += lineChars
+  }
+  if (current.length) chunks.push(current.join('\n'))
+  return chunks
+}
+
 function alternate(config) {
   const model = config?.fallbackModel?.trim()
   return model && model !== config.model ? { ...config, model, fallbackModel: null } : null
 }
 
-async function digestStep(ctx, config, system, prompt, maxTokens) {
+const DIGEST_CONCURRENCY = 2
+const DIGEST_RETRY_BUDGET = 2
+const DIGEST_MERGE_GROUP_CHARS = 12000
+
+function createDigestRetryBudget(limit = DIGEST_RETRY_BUDGET) {
+  const value = Number(limit)
+  return { remaining: Number.isFinite(value) ? Math.max(0, Math.floor(value)) : DIGEST_RETRY_BUDGET }
+}
+
+function takeDigestRetry(budget) {
+  if (!budget) return true
+  if (budget.remaining <= 0) return false
+  budget.remaining -= 1
+  return true
+}
+
+async function digestStep(ctx, config, system, prompt, maxTokens, { signal = null, onStats = null, stage = 'digest', retryBudget = null } = {}) {
+  if (signal?.aborted) throw abortReasonOf(signal)
   const identity = [ctx?.llm?.baseURL, resolveModel(ctx, config), config?.fallbackModel, system, prompt, maxTokens]
-  return cachedDigest(config?.stateDir, identity, async () => {
-    for (const profile of [config ?? {}, alternate(config)]) {
-      if (!profile) continue
+  const result = await cachedDigest(config?.stateDir, identity, async () => {
+    const profiles = [config ?? {}, alternate(config)].filter(Boolean)
+    for (let i = 0; i < profiles.length; i += 1) {
+      if (i > 0 && !takeDigestRetry(retryBudget)) continue
       try {
-        const text = cleanTimedText(await callLlm(ctx, profile, { system, messages: [userMessage(prompt)], maxTokens, disableThinking: true }))
+        const text = cleanTimedText(await callLlm(ctx, profiles[i], {
+          system,
+          messages: [userMessage(prompt)],
+          maxTokens,
+          disableThinking: true,
+          signal,
+          onStats,
+          stage: i === 0 ? stage : stage + '-fallback',
+        }))
         if (text && text.length <= MAX_MATERIAL_TRANSCRIPT_CHARS) return text
-      } catch { /* 允许用户指定的同服务备用模型接手 */ }
+      } catch (error) {
+        if (signal?.aborted) throw abortReasonOf(signal)
+        /* 非取消除外：允许用户指定的同服务备用模型接手 */
+      }
     }
     return ''
   })
+  if (signal?.aborted) throw abortReasonOf(signal)
+  return result
 }
 
 /** 长字幕分块压缩，保证最终总结能看到全部内容。 */
-async function digestTranscript(ctx, config, { title, transcript }) {
+async function digestTranscript(ctx, config, { title, transcript, signal = null, onStats = null, retryBudget = null } = {}) {
   // 不再限制 12 块：超过 12 块的长字幕如果被截掉，尾部内容会静默丢失。
-  const chunks = splitTranscript(transcript, 7000, 300)
+  // 有时间轴行时只在行边界切块；没有时间轴行才退回 splitTranscript 的字符窗口。
+  const chunks = splitTranscriptByTimeline(transcript, 7000, 300)
   if (chunks.length <= 1) return transcript
-  const parts = []
-  for (let i = 0; i < chunks.length; i += 1) {
-    const prompt = [
-      '请把下面这段视频课程字幕压缩成高密度的知识要点，供后续汇总使用。',
-      '视频标题：' + cleanText(title),
-      '这是第 ' + (i + 1) + ' / ' + chunks.length + ' 段字幕。',
-      '',
-      '【字素材开始】',
-      chunks[i],
-      '【字素材结束】',
-      '',
-      '要求：',
-      '- 只提取讲解中真实出现的事实、步骤、概念、数字、结论、案例和转折；不要编造。',
-      '- 用 8~16 条短句列出，保留关键术语、数字、操作顺序和论证分支；每条尽量带上字幕中的 [mm:ss] 时间标记。',
-      '- 不要输出 JSON，不要输出标题，只输出要点文本。',
-    ].join('\n')
-    const text = await digestStep(ctx, config, '你是课程字幕压缩助手，只做忠实的信息压缩，不补充字幕之外的内容。', prompt, 4000)
-    if (text) parts.push('【第 ' + (i + 1) + ' 段】' + text)
+  const budget = retryBudget || createDigestRetryBudget()
+  const results = new Array(chunks.length).fill('')
+  for (let base = 0; base < chunks.length; base += DIGEST_CONCURRENCY) {
+    const batch = []
+    for (let j = 0; j < DIGEST_CONCURRENCY && base + j < chunks.length; j += 1) {
+      const index = base + j
+      batch.push((async () => {
+        const prompt = [
+          '请把下面这段视频课程字幕压缩成高密度的知识要点，供后续汇总使用。',
+          '视频标题：' + cleanText(title),
+          '这是第 ' + (index + 1) + ' / ' + chunks.length + ' 段字幕。',
+          '',
+          '【字素材开始】',
+          chunks[index],
+          '【字素材结束】',
+          '',
+          '要求：',
+          '- 只提取讲解中真实出现的事实、步骤、概念、数字、结论、案例和转折；不要编造。',
+          '- 用 8~16 条短句列出，保留关键术语、数字、操作顺序和论证分支；每条尽量带上字幕中的 [mm:ss] 时间标记。',
+          '- 不要输出 JSON，不要输出标题，只输出要点文本。',
+        ].join('\n')
+        const text = await digestStep(ctx, config, '你是课程字幕压缩助手，只做忠实的信息压缩，不补充字幕之外的内容。', prompt, 4000, {
+          signal, onStats, stage: 'digest', retryBudget: budget,
+        })
+        return text ? '【第 ' + (index + 1) + ' 段】' + text : ''
+      })())
+    }
+    const settled = await Promise.allSettled(batch)
+    for (let j = 0; j < settled.length; j += 1) {
+      if (settled[j].status === 'rejected') throw settled[j].reason
+      results[base + j] = settled[j].value
+    }
   }
-  if (parts.length !== chunks.length) return null
+  // 完整性红线：任何一块缺失都不能用抽样或残稿冒充完整摘要。
+  if (results.length !== chunks.length || results.some((item) => !item)) return null
   // 分块压缩只解决了长度问题，块之间仍会重复、断裂；再合并一次才能理出主线
-  return await mergeDigests(ctx, config, { title, parts })
+  return await mergeDigests(ctx, config, { title, parts: results, signal, onStats, retryBudget: budget })
 }
 
-/** 把各块压缩结果合并成一份去重、有主线的纪要。失败时退回直接拼接。 */
-async function mergeDigests(ctx, config, { title, parts = [] }) {
-  const list = Array.isArray(parts) ? parts.filter(Boolean) : []
-  if (list.length === 0) return ''
-  if (list.length === 1) return list[0]
-  const prompt = [
+function groupDigestParts(list, maxChars = DIGEST_MERGE_GROUP_CHARS) {
+  const groups = []
+  let group = []
+  let size = 0
+  for (const item of list) {
+    const itemSize = [...item].length + 2
+    if (group.length && size + itemSize > maxChars) {
+      groups.push(group)
+      group = []
+      size = 0
+    }
+    group.push(item)
+    size += itemSize
+  }
+  if (group.length) groups.push(group)
+  return groups
+}
+
+function buildMergePrompt(title, list) {
+  return [
     '下面是同一期视频按时间顺序分块压缩出的多段要点。',
     '视频标题：' + cleanText(title),
     '',
@@ -1038,12 +1209,43 @@ async function mergeDigests(ctx, config, { title, parts = [] }) {
     '- 用 20~40 条短句输出，保留关键术语、数字、结论、案例和 [mm:ss] 时间标记；不要只留结论。',
     '- 不要输出 JSON、标题或额外说明。',
   ].join('\n')
-  const merged = await digestStep(ctx, config, '你是课程纪要编辑，只做去重与主线整理，不补充原文之外的内容。', prompt, 5000)
-  const combined = merged || list.join('\n\n')
+}
+
+/** 把各块压缩结果多级归并成一份去重、有主线的纪要。失败时退回直接拼接（绝不留半份）。 */
+async function mergeDigests(ctx, config, { title, parts = [], signal = null, onStats = null, retryBudget = null } = {}) {
+  let list = Array.isArray(parts) ? parts.filter(Boolean) : []
+  if (list.length === 0) return ''
+  if (list.length === 1) return list[0]
+  let level = 0
+  while (list.length > 1 && level < 8) {
+    level += 1
+    const joined = list.join('\n\n')
+    if ([...joined].length <= DIGEST_MERGE_GROUP_CHARS) {
+      const merged = await digestStep(ctx, config, '你是课程纪要编辑，只做去重与主线整理，不补充原文之外的内容。', buildMergePrompt(title, list), 5000, {
+        signal, onStats, stage: 'digest-merge', retryBudget,
+      })
+      const combined = merged || joined
+      return combined.length > MAX_MATERIAL_TRANSCRIPT_CHARS ? null : combined
+    }
+    const groups = groupDigestParts(list)
+    const next = []
+    for (const group of groups) {
+      if (group.length === 1) { next.push(group[0]); continue }
+      const merged = await digestStep(ctx, config, '你是课程纪要编辑，只做去重与主线整理，不补充原文之外的内容。', buildMergePrompt(title, group), 5000, {
+        signal, onStats, stage: 'digest-merge', retryBudget,
+      })
+      const combined = merged || group.join('\n\n')
+      if (combined.length > MAX_MATERIAL_TRANSCRIPT_CHARS) return null
+      next.push(combined)
+    }
+    if (next.length >= list.length) break
+    list = next
+  }
+  const combined = list.join('\n\n')
   return combined.length > MAX_MATERIAL_TRANSCRIPT_CHARS ? null : combined
 }
 
-function buildMaterialBlock(content, { transcriptText = null, transcriptIsDigest = false, transcriptCleaned = false } = {}) {
+export function buildMaterialBlock(content, { transcriptText = null, transcriptIsDigest = false, transcriptCleaned = false } = {}) {
   if (!content) {
     return '（未抓取到简介、字幕、弹幕或评论，请仅基于标题、学科与关键词做合理总结，不要编造具体事实。）'
   }
@@ -1090,24 +1292,39 @@ function buildMaterialBlock(content, { transcriptText = null, transcriptIsDigest
     parts.push('【视频字幕/讲解文本' + sourceLabel + '】\n' + truncateText(transcriptBody, MAX_MATERIAL_TRANSCRIPT_CHARS, { timed: true, source: cleaningSource }))
   }
 
+  // 字幕先占位（最多 28000 字），弹幕/评论只能用总预算剩下的额度；它们永不可能挤掉字幕。
+  let extraBudget = Math.max(0, MAX_MATERIAL_TOTAL_CHARS - parts.join('\n\n').length)
+  const addLimited = (header, items, perItem) => {
+    if (!items.length || extraBudget <= header.length + 2) return
+    const lines = []
+    let used = header.length + 1
+    for (const item of items) {
+      const line = truncateText(item, perItem)
+      if (used + line.length + 1 > extraBudget) break
+      lines.push(line)
+      used += line.length + 1
+    }
+    if (!lines.length) return
+    parts.push(header + '\n' + lines.join('\n'))
+    extraBudget -= used + 1
+  }
+
   const danmaku = Array.isArray(content.danmaku)
     ? content.danmaku.map((item) => cleanText(item)).filter(Boolean)
     : []
   if (danmaku.length) {
-    parts.push(
-      '【观众弹幕（仅用于讨论焦点，不是视频讲解内容；' + danmaku.length + ' 条）】\n' +
-        danmaku.slice(0, 120).map((item) => truncateText(item, 100)).join('\n')
-    )
+    const danmakuBudget = Math.floor(extraBudget * 0.4)
+    const before = extraBudget
+    extraBudget = danmakuBudget
+    addLimited('【观众弹幕（仅用于讨论焦点，不是视频讲解内容；' + danmaku.length + ' 条）】', danmaku.slice(0, 120), 100)
+    extraBudget = before - (danmakuBudget - Math.max(0, extraBudget))
   }
 
   const comments = Array.isArray(content.comments)
     ? content.comments.map((item) => cleanText(item)).filter(Boolean)
     : []
   if (comments.length) {
-    parts.push(
-      '【观众评论（仅用于讨论焦点，不是视频讲解内容；' + comments.length + ' 条）】\n' +
-        comments.slice(0, 100).map((item) => truncateText(item, 300)).join('\n')
-    )
+    addLimited('【观众评论（仅用于讨论焦点，不是视频讲解内容；' + comments.length + ' 条）】', comments.slice(0, 100), 300)
   }
 
   if (!parts.length) {
@@ -1234,6 +1451,9 @@ function buildDigestFallback(title, digest) {
  * 返回 null 表示失败或模型没给出可用内容，调用方保留原文。
  */
 export async function editSummary(ctx, config, input = {}) {
+  const signal = input?.signal ?? null
+  const onStats = input?.onStats ?? null
+  if (signal?.aborted) throw abortReasonOf(signal)
   const title = cleanText(input.title)
   const summary = cleanText(input.summary)
   const question = cleanText(input.question)
@@ -1258,6 +1478,9 @@ export async function editSummary(ctx, config, input = {}) {
       system: '你是文字编辑，只做表达润色，不补充任何新事实。只输出 JSON。',
       messages: [userMessage(prompt)],
       maxTokens: 1200,
+      signal,
+      onStats,
+      stage: 'editorPass',
     })
     const parsed = parseJson(text)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
@@ -1268,7 +1491,8 @@ export async function editSummary(ctx, config, input = {}) {
       question: truncateText(cleanText(parsed.question ?? question), 120),
       answer: truncateText(cleanText(parsed.answer ?? answer), 200),
     }
-  } catch {
+  } catch (error) {
+    if (signal?.aborted) throw abortReasonOf(signal)
     return null
   }
 }
@@ -1277,7 +1501,8 @@ export async function editSummary(ctx, config, input = {}) {
  * 调用 LLM 生成知识总结。解析失败重试一次；仍失败返回 fallback。
  */
 export async function summarize(ctx, config, input = {}) {
-  const { title = '', subject = '', keywords = [], content = null, transcript = '', transcriptSource = '', vocabulary = [], lockedContentType = '' } = input || {}
+  const { title = '', subject = '', keywords = [], content = null, transcript = '', transcriptSource = '', vocabulary = [], lockedContentType = '', signal = null, onStats = null } = input || {}
+  if (signal?.aborted) throw abortReasonOf(signal)
   const typeClassifier = config?.typeClassifier === 'evidence' ? 'evidence' : 'model'
   const fallbackTitle = cleanText(title)
   const nestedSubtitle = isPlainObject(content?.subtitle)
@@ -1302,7 +1527,8 @@ export async function summarize(ctx, config, input = {}) {
   let transcriptDigest = materialTranscript
   let transcriptChunked = false
   if (materialTranscript.length > MAX_MATERIAL_TRANSCRIPT_CHARS) {
-    transcriptDigest = await digestTranscript(ctx, config, { title, transcript: materialTranscript })
+    transcriptDigest = await digestTranscript(ctx, config, { title, transcript: materialTranscript, signal, onStats, retryBudget: input?.digestRetryBudget ?? null })
+    if (signal?.aborted) throw abortReasonOf(signal)
     if (!transcriptDigest) return { ...buildDigestFallback(fallbackTitle, ''), fallback: true, failure: 'digest' }
     transcriptChunked = transcriptDigest !== materialTranscript
   }
@@ -1318,7 +1544,7 @@ export async function summarize(ctx, config, input = {}) {
     : { transcript: transcriptDigest, transcriptSource }
   const prompt = buildSummarizePrompt({ title, subject, keywords, content: promptContent, transcriptChunked, transcriptCleaned: true, longTranscript, vocabulary, typeClassifier })
 
-  const request = async (extra, profile = config) => {
+  const request = async (extra, profile = config, stage = 'summarize') => {
     let text
     try {
       text = await callLlm(ctx, profile, {
@@ -1326,8 +1552,12 @@ export async function summarize(ctx, config, input = {}) {
         disableThinking: true,
         messages: [userMessage(extra ? prompt + '\n\n' + extra : prompt)],
         maxTokens: Math.max(Number(config?.maxTokens) || DEFAULT_MAX_TOKENS, extra && longTranscript ? 16384 : 8192),
+        signal,
+        onStats,
+        stage,
       })
-    } catch {
+    } catch (error) {
+      if (signal?.aborted) throw abortReasonOf(signal)
       return null
     }
     const parsed = parseJson(text)
@@ -1336,14 +1566,18 @@ export async function summarize(ctx, config, input = {}) {
   }
 
   let result = await request('')
+  if (signal?.aborted) throw abortReasonOf(signal)
   if (!result) {
     result = await request(
-      '（注意：上一次你的回复无法解析为合法 JSON，或者缺少 summary 和至少一个非空 keyPoints。请严格只输出一个合法 JSON 对象本身，必须包含 summary 与非空 keyPoints 数组；前后不要任何解释文字、不要 markdown 代码块、不要尾逗号。）'
+      '（注意：上一次你的回复无法解析为合法 JSON，或者缺少 summary 和至少一个非空 keyPoints。请严格只输出一个合法 JSON 对象本身，必须包含 summary 与非空 keyPoints 数组；前后不要任何解释文字、不要 markdown 代码块、不要尾逗号。）',
+      config,
+      'summarize-retry',
     )
   }
+  if (signal?.aborted) throw abortReasonOf(signal)
   const backup = alternate(config)
   if (!result && backup) {
-    result = await request('请只返回完整 JSON，包含 summary 和非空 keyPoints。', backup)
+    result = await request('请只返回完整 JSON，包含 summary 和非空 keyPoints。', backup, 'summarize-fallback')
     if (result) result.usedFallbackModel = true
   }
   const finalResult = result || buildDigestFallback(fallbackTitle, transcriptDigest || materialTranscript)
@@ -1368,11 +1602,14 @@ export async function summarize(ctx, config, input = {}) {
     finalResult.typeReason = finalResult.typeReason || '类型置信度低，归入其他'
   }
   if (result && config?.editorPass) {
+    if (signal?.aborted) throw abortReasonOf(signal)
     const edited = await editSummary(ctx, config, {
       title: fallbackTitle,
       summary: finalResult.summary,
       question: finalResult.question,
       answer: finalResult.answer,
+      signal,
+      onStats,
     })
     if (edited) Object.assign(finalResult, edited)
   }
@@ -1620,30 +1857,36 @@ function buildSegmentPrompt(title, points) {
 }
 
 /** 让模型按时间轴切段落；失败返回空数组，交给调用方降级。 */
-export async function segmentTranscript(ctx, config, { title, timedTranscript, duration } = {}) {
+export async function segmentTranscript(ctx, config, { title, timedTranscript, duration, signal = null, onStats = null } = {}) {
+  if (signal?.aborted) throw abortReasonOf(signal)
   const seconds = Number(duration) || 0
   if (seconds > 0 && seconds < 240) return []
   const points = sampleTimedPoints(parseTimedLines(timedTranscript), { duration: seconds })
   if (points.length < 3) return []
-  const ask = async () => {
+  const ask = async (stage = 'segment') => {
     const text = await callLlm(ctx, config, {
       system: '你是视频编辑，只输出严格 JSON。',
       messages: [{ role: 'user', content: buildSegmentPrompt(String(title ?? ''), points) }],
       // 推理型模型会先花掉一批 token 思考，给太少会返回空串
       maxTokens: 2000,
+      signal,
+      onStats,
+      stage,
     })
     return { text: String(text ?? ''), segments: normalizeSegments(parseJson(text), points) }
   }
   try {
     const first = await ask()
     if (first.segments.length > 0) return first.segments
+    if (signal?.aborted) throw abortReasonOf(signal)
     // 模型偶尔会把「我分不了」这类话当答案返回，再要一次 JSON 才判定失败
-    const second = await ask()
+    const second = await ask('segment-retry')
     if (second.segments.length === 0) {
       console.log('[segment] 未能切段：候选 ' + points.length + ' 个时间点，模型返回长度 ' + first.text.length + '/' + second.text.length)
     }
     return second.segments
   } catch (error) {
+    if (signal?.aborted) throw abortReasonOf(signal)
     console.log('[segment] 分段失败：' + (error?.message || error))
     return []
   }

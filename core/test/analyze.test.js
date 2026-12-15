@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { parseJson, normalizeClassify, normalizeSummary, summarize, buildSummarizePrompt } from '../lib/analyze.js'
+import { parseJson, normalizeClassify, normalizeSummary, summarize, buildSummarizePrompt, callLlm, splitTranscriptByTimeline, buildMaterialBlock } from '../lib/analyze.js'
 
 test('parseJson handles fences, trailing commas and prose', () => {
   assert.deepEqual(parseJson('\u0060\u0060\u0060json\n{"a":1,}\n\u0060\u0060\u0060'), { a: 1 })
@@ -309,4 +309,118 @@ test('summarize 两轮都失败时用字幕要点兜底而不是标题', async (
   assert.notEqual(result.summary, '标题')
   assert.ok(result.keyPoints.length > 0)
   assert.equal(result.keyPoints[0].title, '内容要点')
+})
+
+test('callLlm reports F04 stats with usage unavailable and never retries after abort', async () => {
+  const records = []
+  let calls = 0
+  const okCtx = { llm: { stream: (args) => { calls += 1; assert.equal(args.signal instanceof AbortSignal, true); return '好的' } } }
+  const text = await callLlm(okCtx, { provider: 'p', model: 'm1' }, {
+    system: 's', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], maxTokens: 16,
+    onStats: (record) => records.push(record), stage: 'summarize',
+  })
+  assert.equal(text, '好的')
+  assert.equal(calls, 1)
+  const rec = records[0]
+  assert.deepEqual(Object.keys(rec).sort(), ['attempts', 'elapsedMs', 'inputTokens', 'model', 'outcome', 'outputTokens', 'provider', 'stage', 'startedAt', 'usageAvailable'].sort())
+  assert.equal(rec.stage, 'summarize')
+  assert.equal(rec.provider, 'p')
+  assert.equal(rec.model, 'm1')
+  assert.equal(typeof rec.startedAt, 'number')
+  assert.equal(rec.attempts, 1)
+  assert.equal(rec.inputTokens, null)
+  assert.equal(rec.outputTokens, null)
+  assert.equal(rec.usageAvailable, false)
+  assert.equal(rec.outcome, 'success')
+  assert.ok(rec.elapsedMs >= 0)
+
+  const ac = new AbortController()
+  const reason = new Error('user-cancel')
+  const models = []
+  const abortCtx = { llm: { stream: (args) => { models.push(args.model); ac.abort(reason); return '' } } }
+  await assert.rejects(() => callLlm(abortCtx, { model: 'm1' }, {
+    system: 's', messages: [{ role: 'user', content: 'x' }], maxTokens: 16, signal: ac.signal,
+    onStats: (record) => records.push(record), stage: 'summarize',
+  }), (error) => error === reason)
+  assert.deepEqual(models, ['m1'])
+  assert.equal(records.at(-1).outcome, 'cancelled')
+  assert.equal(records.at(-1).attempts, 1)
+})
+
+test('AbortSignal cancellation skips summarize retry and fallback model', async () => {
+  const ac = new AbortController()
+  const reason = new Error('cancelled-by-user')
+  const models = []
+  let calls = 0
+  const records = []
+  const ctx = { llm: { stream: (args) => { calls += 1; models.push(args.model); ac.abort(reason); return '' } } }
+  await assert.rejects(() => summarize(ctx, { model: 'main', fallbackModel: 'backup' }, {
+    title: '取消', transcript: '这是一段字幕。', content: { transcript: '这是一段字幕。' }, signal: ac.signal,
+    onStats: (record) => records.push(record),
+  }), (error) => error === reason)
+  assert.equal(calls, 1)
+  assert.deepEqual(models, ['main'])
+  assert.ok(records.some((record) => record.outcome === 'cancelled'))
+  const pre = new AbortController()
+  pre.abort('pre-aborted')
+  let preCalls = 0
+  await assert.rejects(() => summarize({ llm: { stream: () => { preCalls += 1; return '{}' } } }, {}, {
+    title: '取消', transcript: '这是一段字幕。', content: { transcript: '这是一段字幕。' }, signal: pre.signal,
+  }), (error) => error === 'pre-aborted')
+  assert.equal(preCalls, 0)
+})
+
+test('splitTranscriptByTimeline keeps timestamped lines intact and covers the tail', () => {
+  const lines = Array.from({ length: 120 }, (_, i) => {
+    const seconds = i * 5
+    const mm = String(Math.floor(seconds / 60)).padStart(2, '0')
+    const ss = String(seconds % 60).padStart(2, '0')
+    return '[' + mm + ':' + ss + '] ' + '要点内容'.repeat(20) + ' 第' + i + '行'
+  })
+  const chunks = splitTranscriptByTimeline(lines.join('\n'), 500, 50)
+  assert.ok(chunks.length > 1)
+  const known = new Set(lines)
+  for (const chunk of chunks) for (const line of chunk.split('\n')) assert.ok(known.has(line))
+  assert.ok(chunks[0].includes('第0行'))
+  assert.ok(chunks[chunks.length - 1].includes('第119行'))
+})
+
+test('digestTranscript runs at most two chunk requests in flight and still completes', async () => {
+  let active = 0
+  let maxActive = 0
+  let digestCalls = 0
+  const ctx = { llm: { stream: async (args) => {
+    const prompt = args.messages.map((message) => (message.content || []).map((part) => part.text || '').join('')).join('\n')
+    if (prompt.includes('压缩成高密度的知识要点')) {
+      active += 1
+      maxActive = Math.max(maxActive, active)
+      digestCalls += 1
+      await new Promise((resolve) => setTimeout(resolve, 3))
+      active -= 1
+      return '段要点 [00:00] 摘要'
+    }
+    if (prompt.includes('合并成一份不重复')) return '合并摘要 [00:00] 总览'
+    return JSON.stringify({ summary: '一句真正的摘要', keyPoints: [{ title: '主题', points: ['要点'] }] })
+  } } }
+  const lines = Array.from({ length: 40 }, (_, i) => {
+    const mm = String(i).padStart(2, '0')
+    return '[' + mm + ':00] ' + '内容'.repeat(1200) + ' 标号' + i
+  })
+  const longTimed = lines.join('\n')
+  assert.ok(splitTranscriptByTimeline(longTimed, 7000, 300).length > 2)
+  const result = await summarize(ctx, {}, { title: '并发长视频', transcript: '纯文本开头。', content: { transcript: '纯文本开头。', timedTranscript: longTimed } })
+  assert.equal(result.summary, '一句真正的摘要')
+  assert.equal(maxActive, 2)
+  assert.ok(digestCalls >= 2)
+})
+
+test('buildMaterialBlock keeps subtitle tail under the total budget despite large danmaku and comments', () => {
+  const transcript = '[00:00] ' + '字'.repeat(27000) + ' 尾部标记'
+  const block = buildMaterialBlock({
+    transcript, transcriptSource: 'whisper',
+    danmaku: Array.from({ length: 120 }, () => '弹'.repeat(100)),
+    comments: Array.from({ length: 100 }, () => '评'.repeat(300)),
+  })
+  assert.ok(block.includes('尾部标记'))
+  assert.ok(block.length <= 36000)
 })
