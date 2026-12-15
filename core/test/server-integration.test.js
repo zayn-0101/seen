@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { fork, spawnSync } from 'node:child_process'
-import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { createServer, get as httpGet } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -1667,4 +1667,135 @@ test('W3.3：本轮临时复测支持加入、作答与清空，不修改正式�
   assert.equal(empty.retest.count, 0)
   assert.deepEqual(empty.retest.items, [])
   assert.deepEqual(empty.cards, before.cards)
+})
+
+test('W3.3：已登记笔记与生成页的阅读器 wiki 链接可经 notes/open 打开', async t => {
+  const f = await startFixture({ videoCount: 2 })
+  t.after(() => f.stop())
+  const firstRel = '视频笔记/笔记/示例/示例视频.md'
+  const secondRel = '视频笔记/笔记/示例/示例视频1.md'
+  const handwritten = [
+    '手写区链接：',
+    '- [[视频笔记/资料/概念/经度|经度]]',
+    '- [[视频笔记/资料/主题/航海|航海]]',
+    '- [[视频笔记/总览|总览]]',
+    '- [[视频笔记/视频索引|视频索引]]',
+    '- [[视频笔记/概念索引|概念索引]]',
+    '- [[视频笔记/标签索引|标签索引]]',
+    '- [[视频笔记/资料/回顾/2026-W50|本周回顾]]',
+    '- [[视频笔记/资料/字幕/示例视频|字幕存档]]',
+  ].join('\n')
+  const first = renderVideoNoteV5({
+    title: '示例视频', subject: '示例', summary: '第一版', contentQuality: 'full',
+    relatedNotes: [{ title: '示例视频1', notePath: secondRel, reason: '同概念' }],
+  }).replace('<!-- MANUAL:START -->', '<!-- MANUAL:START -->\n' + handwritten)
+  assert.match(first, /\[\[视频笔记\/资料\/手册\/示例\|示例 学习手册\]\]/)
+  assert.match(first, /\[\[视频笔记\/笔记\/示例\/示例视频1\|示例视频 ?1\]\]/)
+  assert.match(first, /手写区链接/)
+  await mkdir(dirname(join(f.vault, firstRel)), { recursive: true })
+  await writeFile(join(f.vault, firstRel), first)
+  await writeFile(join(f.vault, secondRel), renderVideoNoteV5({ title: '示例视频1', subject: '示例', summary: '第二版', contentQuality: 'full' }))
+  const generated = [
+    '视频笔记/总览.md', '视频笔记/视频索引.md', '视频笔记/概念索引.md', '视频笔记/标签索引.md',
+    '视频笔记/资料/手册/示例.md', '视频笔记/资料/概念/经度.md', '视频笔记/资料/主题/航海.md',
+    '视频笔记/资料/回顾/2026-W50.md', '视频笔记/资料/字幕/示例视频.md',
+  ]
+  for (const rel of generated) {
+    await mkdir(dirname(join(f.vault, rel)), { recursive: true })
+    await writeFile(join(f.vault, rel), '# ' + rel + '\n')
+  }
+  const targets = [
+    ['无 .md 的相关笔记', '视频笔记/笔记/示例/示例视频1', secondRel],
+    ['带片段的相关笔记', '视频笔记/笔记/示例/示例视频1#核心知识点', secondRel],
+    ['无 .md 的学科手册', '视频笔记/资料/手册/示例', '视频笔记/资料/手册/示例.md'],
+    ['带片段的学科手册', '视频笔记/资料/手册/示例#核心概念', '视频笔记/资料/手册/示例.md'],
+    ['带 .md 和片段的学科手册', '视频笔记/资料/手册/示例.md#核心概念', '视频笔记/资料/手册/示例.md'],
+    ['手写区概念链接', '视频笔记/资料/概念/经度', '视频笔记/资料/概念/经度.md'],
+    ['手写区主题链接', '视频笔记/资料/主题/航海', '视频笔记/资料/主题/航海.md'],
+    ['手写区总览链接', '视频笔记/总览', '视频笔记/总览.md'],
+    ['手写区视频索引链接', '视频笔记/视频索引', '视频笔记/视频索引.md'],
+    ['手写区概念索引链接', '视频笔记/概念索引', '视频笔记/概念索引.md'],
+    ['手写区标签索引链接', '视频笔记/标签索引', '视频笔记/标签索引.md'],
+    ['手写区回顾链接', '视频笔记/资料/回顾/2026-W50', '视频笔记/资料/回顾/2026-W50.md'],
+    ['手写字幕存档链接', '视频笔记/资料/字幕/示例视频', '视频笔记/资料/字幕/示例视频.md'],
+    ['标题片段指向当前笔记', '视频笔记/笔记/示例/示例视频#手写区', firstRel],
+  ]
+  for (const [label, target] of targets) {
+    const response = await post(f.base, '/api/notes/open', { notePath: target })
+    const text = await response.text()
+    assert.equal(response.status, 200, label + ': ' + text)
+    assert.deepEqual(JSON.parse(text), { ok: true })
+  }
+  const calls = (await readFile(join(f.root, 'open.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+  assert.equal(calls.length, targets.length)
+  targets.forEach(([, , expected], index) => {
+    assert.deepEqual(calls[index], ['-b', 'md.obsidian', 'obsidian://open?path=' + encodeURIComponent(join(f.vault, expected))])
+  })
+})
+
+test('W3.3：flat 布局的学科手册链接也可经 notes/open 打开', async t => {
+  const f = await startFixture({ ui: { noteLayout: 'flat' } })
+  t.after(() => f.stop())
+  const note = renderVideoNoteV5({ title: '示例视频', subject: '示例', layout: 'flat', summary: '第一版', contentQuality: 'full' })
+  assert.match(note, /\[\[视频笔记\/示例\/示例 学习手册\|示例 学习手册\]\]/)
+  const manualRel = '视频笔记/示例/示例 学习手册.md'
+  await mkdir(dirname(join(f.vault, manualRel)), { recursive: true })
+  await writeFile(join(f.vault, manualRel), '# 示例 学习手册\n')
+  const response = await post(f.base, '/api/notes/open', { notePath: '视频笔记/示例/示例 学习手册#核心概念' })
+  const text = await response.text()
+  assert.equal(response.status, 200, text)
+  assert.deepEqual(JSON.parse(text), { ok: true })
+  const calls = (await readFile(join(f.root, 'open.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(calls, [['-b', 'md.obsidian', 'obsidian://open?path=' + encodeURIComponent(join(f.vault, manualRel))]])
+})
+
+test('W3.3：notes/open 拒绝未登记、已移出、身份不符、穿越与符号链接逃逸', async t => {
+  const f = await startFixture()
+  t.after(() => f.stop())
+  const registeredRel = '视频笔记/笔记/示例/示例视频.md'
+  const registeredFile = join(f.vault, registeredRel)
+  const valid = renderVideoNoteV5({ title: '示例视频', subject: '示例', summary: '第一版', contentQuality: 'full' })
+  await mkdir(dirname(registeredFile), { recursive: true })
+  await writeFile(registeredFile, valid)
+  const conceptDir = join(f.vault, '视频笔记/资料/概念')
+  await mkdir(conceptDir, { recursive: true })
+  await writeFile(join(conceptDir, '经度.md'), '# 经度\n')
+  await writeFile(join(f.vault, '外部.md'), '# 外部\n')
+  await writeFile(join(f.vault, '视频笔记/私密.md'), '# 私密\n')
+  await writeFile(join(f.vault, '视频笔记/笔记/示例/未登记.md'), '# 未登记\n')
+  await writeFile(join(f.root, 'outside.md'), '# outside\n')
+  await symlink('../../../外部.md', join(conceptDir, '逃逸.md'))
+  await symlink('../../../../outside.md', join(conceptDir, '越界.md'))
+  const rejected = [
+    '另一篇.md',
+    '视频笔记/笔记/示例/未登记.md',
+    '视频笔记/笔记/示例/未登记',
+    '视频笔记/私密.md',
+    '视频笔记/资料/概念/逃逸.md',
+    '视频笔记/资料/概念/逃逸',
+    '视频笔记/资料/概念/越界.md',
+    '视频笔记/资料/概念/../../../外部.md',
+    join(f.vault, '视频笔记/资料/概念/经度.md'),
+    'https://example.org/note.md',
+    'obsidian://open?path=x',
+  ]
+  for (const notePath of rejected) {
+    const response = await post(f.base, '/api/notes/open', { notePath })
+    assert.equal(response.status, 409, notePath + ': ' + await response.text())
+  }
+  await writeFile(registeredFile, '普通私人笔记')
+  const mismatch = await post(f.base, '/api/notes/open', { notePath: '视频笔记/笔记/示例/示例视频' })
+  assert.equal(mismatch.status, 409)
+  assert.match((await mismatch.json()).error, /身份不一致/)
+  await writeFile(registeredFile, valid)
+  const removed = await post(f.base, '/api/notes/remove', { notePath: registeredRel })
+  const removedText = await removed.text()
+  assert.equal(removed.status, 200, removedText.slice(0, 500))
+  for (const notePath of ['视频笔记/笔记/示例/示例视频', registeredRel, '视频笔记/笔记/示例/示例视频#核心知识点']) {
+    const response = await post(f.base, '/api/notes/open', { notePath })
+    assert.equal(response.status, 409, notePath + ': ' + await response.text())
+  }
+  let calls = []
+  try { calls = (await readFile(join(f.root, 'open.jsonl'), 'utf8')).trim().split('\n').filter(Boolean) } catch {}
+  assert.deepEqual(calls, [])
 })

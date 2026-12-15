@@ -8,7 +8,7 @@
 import { createServer } from 'node:http'
 import { readFile, stat } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
-import { basename, join, dirname, extname, normalize, relative } from 'node:path'
+import { basename, join, dirname, extname, isAbsolute, normalize, relative, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
@@ -30,7 +30,9 @@ import {
 } from './notification.js'
 import { buildWeeklyReview } from '../core/lib/review.js'
 import { readRegistered } from '../core/lib/note-versions.js'
-import { normalizeNoteLayout } from '../core/lib/paths.js'
+import { normalizeNoteLayout, normalizeNoteRoot } from '../core/lib/paths.js'
+import { runVaultTask } from '../core/lib/obsidian.js'
+import { resolveVaultPath as resolveSafeVaultPath } from '../core/lib/vault-path.js'
 import { VAULT_HINT, probeVaultAccess } from '../core/lib/vault-access.js'
 import { buildConceptIndex } from '../core/lib/concept.js'
 import { buildTagIndex } from '../core/lib/tags.js'
@@ -635,6 +637,65 @@ function queueError(res, status, code, message) {
   return json(res, status, { ok: false, code, message, error: message })
 }
 
+const GENERATED_NOTE_INDEXES = new Set(['总览.md', '视频索引.md', '概念索引.md', '标签索引.md'])
+const GENERATED_NOTE_DIRS = new Set(['手册', '概念', '主题', '回顾', '字幕'])
+
+function normalizeOpenNoteTarget(raw) {
+  if (typeof raw !== 'string') return null
+  const text = raw.trim()
+  if (!text || text.length > 2048) return null
+  const hash = text.indexOf('#')
+  const base = (hash >= 0 ? text.slice(0, hash) : text).trim()
+  if (!base || /[\u0000-\u001f\u007f\\]/.test(base)) return null
+  if (base.startsWith('/') || /^[A-Za-z]:/.test(base) || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(base)) return null
+  const parts = base.split('/')
+  if (parts.some(part => !part || part === '.' || part === '..')) return null
+  return { base, withMd: /\.md$/i.test(base) ? base : base + '.md' }
+}
+
+function generatedNoteCandidate(target, config = {}) {
+  const root = normalizeNoteRoot(config.noteRoot)
+  const rel = target.withMd
+  if (!rel.startsWith(root + '/')) return ''
+  const rest = rel.slice(root.length + 1)
+  if (GENERATED_NOTE_INDEXES.has(rest)) return rel
+  const parts = rest.split('/')
+  const generatedName = value => typeof value === 'string' && value.endsWith('.md') && value.length > 3 && !value.startsWith('.')
+  if (parts.length === 3 && parts[0] === '资料' && GENERATED_NOTE_DIRS.has(parts[1]) && generatedName(parts[2])) return rel
+  if (normalizeNoteLayout(config.noteLayout) === 'flat' && parts.length === 2) {
+    const [subject, filename] = parts
+    if (subject && !subject.startsWith('.') && filename === subject + ' 学习手册.md' && generatedName(filename)) return rel
+  }
+  return ''
+}
+
+async function generatedNoteExists({ vaultPath, noteRoot, rel }) {
+  try {
+    return await runVaultTask(async () => {
+      const realRoot = await resolveSafeVaultPath({ vaultPath, relPath: normalizeNoteRoot(noteRoot) })
+      const realTarget = await resolveSafeVaultPath({ vaultPath, relPath: rel })
+      const inside = relative(realRoot, realTarget)
+      if (!inside || inside === '..' || inside.startsWith('..' + sep) || isAbsolute(inside)) return false
+      return (await stat(realTarget)).isFile()
+    })
+  } catch {
+    return false
+  }
+}
+
+async function resolveNoteOpenUri(notePath) {
+  const target = normalizeOpenNoteTarget(notePath)
+  if (!target) throw new Error('笔记已移出或不存在')
+  const row = engine.getHistory().find(item => item.notePath === target.base || item.notePath === target.withMd)
+  if (row) return await engine.study.read('obsidian', { notePath: row.notePath })
+  const config = engine.getConfig()
+  const generated = generatedNoteCandidate(target, config)
+  if (!generated || !(await generatedNoteExists({ vaultPath: config.vaultPath, noteRoot: config.noteRoot, rel: generated }))) {
+    throw new Error('笔记已移出或不存在')
+  }
+  return 'obsidian://open?path=' + encodeURIComponent(join(config.vaultPath, generated))
+}
+
 const studyReads = new Map([
   ['/api/today','today'], ['/api/explore','explore'], ['/api/recaps','recaps'],
   ['/api/notes/versions','versions'], ['/api/maintenance/issues','issues'], ['/api/preferences','preferences'],
@@ -702,7 +763,7 @@ const server = createServer(async (req, res) => {
       const { notePath } = await readBody(req)
       let uri
       try {
-        uri = await engine.study.read('obsidian', { notePath })
+        uri = await resolveNoteOpenUri(notePath)
       } catch (error) {
         if (isArchiveRecordTooLarge(error)) return json(res, 409, error.toJSON())
         return json(res, 409, { error: error.message })
