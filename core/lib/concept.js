@@ -112,3 +112,76 @@ export function buildConceptIndex(videos = []) {
   }
   return [...map.values()].sort((a, b) => b.videos.length - a.videos.length || a.name.localeCompare(b.name))
 }
+
+function splitTableCells(line) {
+  let text = line.trim()
+  if (text.startsWith('|')) text = text.slice(1)
+  if (text.endsWith('|')) text = text.slice(0, -1)
+  const cells = []
+  let cell = ''
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '\\' && text[i + 1] === '|') {
+      cell += '|'
+      i += 1
+    } else if (text[i] === '|') {
+      cells.push(cell.trim())
+      cell = ''
+    } else cell += text[i]
+  }
+  cells.push(cell.trim())
+  return cells
+}
+
+/**
+ * 从 format 5 的「核心概念与术语」表重建 conceptDetails。
+ * 换机恢复只带 concepts 名字，aliases / brief 在这里回到原文派生出来，不改任何文件。
+ */
+export function parseConceptDetails(markdown, concepts = null) {
+  const lines = String(markdown ?? '').replace(/\r\n?/g, '\n').split('\n')
+  const head = lines.findIndex((line) => /^##\s+(?:\d+\s+)?核心概念与术语\s*$/.test(line))
+  if (head < 0) return []
+  const parsed = []
+  for (let i = head + 1; i < lines.length; i++) {
+    if (/^##\s/.test(lines[i])) break
+    if (!lines[i].trim().startsWith('|')) continue
+    const cells = splitTableCells(lines[i])
+    if (cells.length < 2 || !cells[0] || /^[-: ]+$/.test(cells[0].replaceAll('|', ''))) continue
+    if (cells[0].includes('概念') && cells[1].includes('解释')) continue
+    let name = cells[0].trim()
+    const aliases = []
+    const open = name.lastIndexOf('（')
+    if (open > 0 && name.endsWith('）')) {
+      const inner = name.slice(open + 1, -1).trim()
+      if (inner) for (const alias of inner.split('、').map((x) => x.trim()).filter(Boolean)) aliases.push(alias)
+      name = name.slice(0, open).trim()
+    }
+    if (!name) continue
+    const brief = cells[1].trim() === '—' ? '' : cells[1].trim()
+    parsed.push({ name, brief, aliases })
+  }
+  if (concepts == null) return parsed
+  const byKey = new Map()
+  for (const item of parsed) {
+    for (const name of [item.name, ...item.aliases]) {
+      const key = conceptKey(name)
+      if (key && !byKey.has(key)) byKey.set(key, item)
+    }
+  }
+  const result = []
+  const seen = new Set()
+  for (const name of toNames(concepts)) {
+    const key = conceptKey(name)
+    const item = byKey.get(key)
+    if (!item || seen.has(key)) continue
+    seen.add(key)
+    result.push(item)
+  }
+  return result
+}
+
+/** 给换机恢复的 history 行补回派生概念细节；已有细节时原样返回。 */
+export function hydrateConceptDetails(row, markdown) {
+  if (Array.isArray(row?.conceptDetails) && row.conceptDetails.length) return row
+  const details = parseConceptDetails(markdown, row?.concepts)
+  return details.length ? { ...row, conceptDetails: details } : row
+}

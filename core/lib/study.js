@@ -4,7 +4,8 @@ import { noteLink } from './review.js'
 import { dateKey } from './review-schedule.js'
 import { today, feedback, eligible, related, deck, grade, recap } from './learning.js'
 import { readRegistered, managedText, manualStart, noteKey, readCards, digest } from './note-versions.js'
-import { archiveFor, locate } from './retrieval.js'
+import * as retrieval from './retrieval.js'
+import { conceptKey, hydrateConceptDetails } from './concept.js'
 import { reflection, restoreContent, changeSubject, editing, tagLine, mergeSubjects } from './note-edits.js'
 import { extractManualSection, renderVideoNoteV5, autoBlock } from './render.js'
 import { parseNoteMarkdown } from './note-check.js'
@@ -12,6 +13,8 @@ import { writeWeeklyReview } from './obsidian.js'
 import { summarize, classify } from './analyze.js'
 import { groundSummary } from './grounding.js'
 import { sharedHanziRun } from './subject.js'
+
+const { archiveFor, locate } = retrieval
 
 export function createStudy({
   state,
@@ -26,9 +29,14 @@ export function createStudy({
   readOnly,
   submit,
   repair,
+  retrieveEvidence,
 }) {
   const edits = editing({ state, config, vaultPath, versions, persistState, rebuild, getHistory })
   const prefs = () => state.preferences || { mode: 'smart', authors: [], muted: [] }
+  // 本轮临时复测只在当前进程内存里，不触碰 learning / 档案 / 日志。
+  const retestQueue = new Map()
+  let retestDay = dateKey()
+  const retestKey = (notePath, cardId) => String(notePath) + '\u0000' + String(cardId)
   // 菜单栏每五秒查询状态。只在清单变化或用户打开复习时更新题库。
   let cachedDeck, preparing
   const signature = (rows) =>
@@ -143,21 +151,223 @@ export function createStudy({
     }
   }
 
+  // 换机空状态恢复后的行没有 conceptDetails：按原文的核心概念表补回派生细节。
+  async function hydratedRows(rows) {
+    const result = []
+    for (const row of rows) {
+      if ((row.conceptDetails || []).length || !(row.concepts || []).length) {
+        result.push(row)
+        continue
+      }
+      try {
+        const text = await readRegistered(vaultPath, row)
+        result.push(hydrateConceptDetails(row, text))
+      } catch (error) {
+        if (error.vaultBlocked) throw error
+        result.push(row)
+      }
+    }
+    return result
+  }
+
+  function retestPublic(item) {
+    return { ...item }
+  }
+
+  function retestState() {
+    const day = dateKey()
+    if (retestDay !== day) {
+      retestQueue.clear()
+      retestDay = day
+    }
+    const items = [...retestQueue.values()].map(retestPublic)
+    return { ok: true, count: items.length, total: items.length, items }
+  }
+
+  async function retestAdd(args) {
+    retestState()
+    const card = (await pool([find(args.notePath)])).find((item) => item.cardId === args.cardId)
+    if (!card) throw new Error('卡片不存在或操作无效')
+    const key = retestKey(args.notePath, args.cardId)
+    if (retestQueue.has(key)) return { ...retestState(), ok: true, added: false, item: retestPublic(retestQueue.get(key)) }
+    const item = {
+      notePath: args.notePath,
+      cardId: card.cardId,
+      question: card.question,
+      answer: card.answer,
+      contentRevision: card.contentRevision,
+      addedAt: Date.now(),
+      rating: null,
+      answeredAt: null,
+    }
+    retestQueue.set(key, item)
+    return { ...retestState(), ok: true, added: true, item: retestPublic(item) }
+  }
+
+  function retestAnswer(args) {
+    retestState()
+    if (!['again', 'hard', 'easy'].includes(args.rating)) throw new Error('评分无效')
+    const key = retestKey(args.notePath, args.cardId)
+    const item = retestQueue.get(key)
+    if (!item) throw new Error('该题不在本轮临时复测队列中')
+    item.rating = args.rating
+    item.answeredAt = Date.now()
+    return { ...retestState(), ok: true, item: retestPublic(item) }
+  }
+
+  function retestClear(args = {}) {
+    if (args.notePath && args.cardId) retestQueue.delete(retestKey(args.notePath, args.cardId))
+    else retestQueue.clear()
+    return retestState()
+  }
+
+  async function cardEvidence(args) {
+    const notePath = String(args.notePath ?? '')
+    const cardId = String(args.cardId ?? '')
+    const row = getHistory().find((item) => item.notePath === notePath)
+    if (!row) throw new Error('卡片不存在或操作无效')
+    let text
+    try {
+      text = await readRegistered(vaultPath, row)
+    } catch (error) {
+      if (error.vaultBlocked) throw error
+      throw new Error('卡片不存在或操作无效')
+    }
+    const card = readCards(text, row).find((item) => item.cardId === cardId)
+    if (!card) throw new Error('卡片不存在或操作无效')
+    const provider =
+      (typeof retrieveEvidence === 'function' && retrieveEvidence) ||
+      (typeof retrieval.retrieveEvidence === 'function' ? retrieval.retrieveEvidence : null)
+    if (!provider) throw new Error('错题原片证据接口不可用')
+    const result = await provider({
+      query: [card.question, card.answer].filter(Boolean).join('\n'),
+      row,
+      vaultPath,
+      limit: 3,
+    })
+    const list = Array.isArray(result?.items) ? result.items.slice(0, 3) : []
+    const evidence = list.map((item) => ({
+      text: String(item?.text ?? '').slice(0, 500),
+      seconds: Number.isFinite(item?.seconds) ? item.seconds : null,
+      url: String(item?.url ?? ''),
+      term: String(item?.term ?? ''),
+    }))
+    const reason = evidence.length
+      ? null
+      : result?.reason === 'no-transcript'
+        ? 'no-transcript'
+        : 'no-match'
+    return { ok: true, notePath, cardId, question: card.question, evidence, reason }
+  }
+
+  function manualThoughtLines(source) {
+    const text = extractManualSection(source).replace(/\r\n?/g, '\n').replace(/\n[ \t]+/g, ' ')
+    const result = []
+    for (const line of text.split('\n')) {
+      const entry = line.trim().replace(/^[-*]\s+/, '')
+      if (!entry) continue
+      const match = entry.match(/^(\d{4}-\d{2}-\d{2})\s+(.+)/)
+      const at = match && new Date(match[1] + 'T12:00:00').getTime()
+      if (!match || !Number.isFinite(at) || dateKey(at) !== match[1]) result.push({ text: entry, date: null, at: null })
+      else result.push({ text: match[2], date: match[1], at })
+    }
+    return result
+  }
+
+  async function localReflections(item, rows, learning) {
+    const baseKeys = new Set()
+    for (const concept of item.conceptDetails || []) {
+      for (const name of [concept.name, ...(concept.aliases || [])]) {
+        const key = conceptKey(name)
+        if (key) baseKeys.add(key)
+      }
+    }
+    for (const name of item.concepts || []) {
+      const key = conceptKey(name)
+      if (key) baseKeys.add(key)
+    }
+    const ranked = rows
+      .filter((row) => row.notePath !== item.notePath && eligible(row))
+      .map((row) => {
+        const shared = []
+        const seen = new Set()
+        for (const concept of row.conceptDetails || []) {
+          for (const name of [concept.name, ...(concept.aliases || [])]) {
+            const key = conceptKey(name)
+            if (baseKeys.has(key) && !seen.has(key)) {
+              seen.add(key)
+              shared.push(concept.name)
+            }
+          }
+        }
+        for (const name of row.concepts || []) {
+          const key = conceptKey(name)
+          if (baseKeys.has(key) && !seen.has(key)) {
+            seen.add(key)
+            shared.push(name)
+          }
+        }
+        return { row, shared, sameSubject: row.subject === item.subject }
+      })
+      .filter((entry) => entry.shared.length || entry.sameSubject)
+      .sort((a, b) => b.shared.length - a.shared.length || Number(b.sameSubject) - Number(a.sameSubject) || (b.row.createdAt || 0) - (a.row.createdAt || 0))
+    const result = []
+    const day = dateKey()
+    for (const entry of ranked) {
+      let source
+      try {
+        source = await readRegistered(vaultPath, entry.row, { strict: true })
+        if (source.includes('<!-- MANUAL:') && manualStart(source) < 0) continue
+      } catch (error) {
+        if (error.vaultBlocked) throw error
+        continue
+      }
+      const thoughtDays = Array.isArray(learning.notes?.[noteKey(entry.row)]?.thoughtDays)
+        ? learning.notes[noteKey(entry.row)].thoughtDays
+        : []
+      for (const line of manualThoughtLines(source)) {
+        result.push({
+          notePath: entry.row.notePath,
+          title: entry.row.title,
+          subject: entry.row.subject,
+          text: line.text,
+          date: line.date,
+          concepts: entry.shared.slice(0, 3),
+          sameSubject: entry.sameSubject,
+          sameConcept: entry.shared.length > 0,
+          thoughtDays,
+          thoughtDay: line.date ? thoughtDays.includes(line.date) : thoughtDays.includes(day),
+        })
+      }
+    }
+    return result.slice(0, 30)
+  }
+
   async function read(action, args = {}) {
     if (blocked()) throw new Error('请先恢复笔记目录权限')
+    if (action === 'card-evidence') return cardEvidence(args)
+    if (action === 'retest' || action === 'retest-queue') return retestState()
     const learning = state.learning || {}
     const rows = getHistory()
-    if (action === 'today') return today(rows, learning)
+    if (action === 'today') {
+      const hydrated = await hydratedRows(rows)
+      const result = today(hydrated, learning)
+      if (!result.item) return { ...result, reflections: [], reflectionHint: 0 }
+      const reflections = await localReflections(result.item, hydrated, learning)
+      return { ...result, reflections, reflectionHint: reflections.filter((item) => item.thoughtDay).length }
+    }
     if (action === 'preferences') return prefs()
     if (action === 'issues') return report(args.notePath ? [find(args.notePath)] : rows)
     if (action === 'cards') {
       const cards = await pool(args.notePath ? [find(args.notePath)] : rows)
       if (!args.notePath) cachedDeck = { key: signature(rows), cards }
-      return deck(cards, learning, Date.now(), { more: args.more === '1', all: args.all === '1' })
+      return { ...deck(cards, learning, Date.now(), { more: args.more === '1', all: args.all === '1' }), retest: retestState() }
     }
-    if (action === 'explore' && !args.notePath)
-      return { rows: rows.filter(eligible).map((r) => ({ ...r, preference: learning.notes?.[noteKey(r)] })) }
-    if (action === 'recaps') return periodReview(rows, learning, args)
+    if (action === 'explore' && !args.notePath) {
+      const hydrated = await hydratedRows(rows)
+      return { rows: hydrated.filter(eligible).map((r) => ({ ...r, preference: learning.notes?.[noteKey(r)] })) }
+    }
+    if (action === 'recaps') return periodReview(await hydratedRows(rows), learning, args)
     const row = find(args.notePath)
     const text = await readRegistered(vaultPath, row, { strict: action === 'obsidian' })
     if (action === 'obsidian') {
@@ -170,13 +380,15 @@ export function createStudy({
       return { previous: managedText(item.text), current: managedText(text), hash: digest(text) }
     }
     if (action === 'explore') {
+      const hydrated = await hydratedRows(rows)
+      const view = hydrated.find((item) => item.notePath === row.notePath) || row
       const archive = await archiveFor(vaultPath, row)
       const query = args.q || row.concepts[0] || row.keywords[0]
       return {
         // 展示标题可能为了文件名截断，阅读时优先使用笔记保留的原题。
         readingTitle: spaceCjk(parseNoteMarkdown(text).title) || row.title,
-        row: { ...row, star: !!learning.notes?.[noteKey(row)]?.star },
-        links: related(row, rows),
+        row: { ...view, star: !!learning.notes?.[noteKey(row)]?.star },
+        links: related(view, hydrated),
         manual: extractManualSection(text),
         text: managedText(text),
         evidence: locate(archive, row, query),
@@ -195,26 +407,22 @@ export function createStudy({
     report.thoughts = []
     report.undated = []
     for (const row of rows) {
-      let text
+      let lines
       try {
         const source = await readRegistered(vaultPath, row, { strict: true })
         if (source.includes('<!-- MANUAL:') && manualStart(source) < 0) throw new Error('手写区标记异常')
-        text = extractManualSection(source)
+        lines = manualThoughtLines(source)
       } catch (error) {
         if (error.vaultBlocked) throw error
         ;(report.unavailable ||= []).push(row.title)
         continue
       }
-      for (const line of text.replace(/\r\n?/g, '\n').replace(/\n[ \t]+/g, ' ').split('\n')) {
-        const entry = line.trim().replace(/^[-*]\s+/, '')
-        if (!entry) continue
-        const match = entry.match(/^(\d{4}-\d{2}-\d{2})\s+(.+)/)
-        const at = match && new Date(match[1] + 'T12:00:00').getTime()
+      for (const line of lines) {
         const source = { title: row.title, notePath: row.notePath }
-        if (!match || !Number.isFinite(at) || dateKey(at) !== match[1]) {
-          report.undated.push({ ...source, text: entry })
-        } else if (recap([], {}, period, at).label === report.label) {
-          report.thoughts.push({ ...source, text: match[2], date: match[1] })
+        if (!line.date) {
+          report.undated.push({ ...source, text: line.text })
+        } else if (recap([], {}, period, line.at).label === report.label) {
+          report.thoughts.push({ ...source, text: line.text, date: line.date })
         }
       }
     }
@@ -349,6 +557,9 @@ export function createStudy({
       saveField('preferences', { mode: args.mode, authors, muted: (args.muted || []).map(String) })
       return prefs()
     }
+    if (action === 'retest-add') return retestAdd(args)
+    if (action === 'retest-answer') return retestAnswer(args)
+    if (action === 'retest-clear') return retestClear(args)
     if (action === 'alias') {
       const aliases = { ...state.subjectAliases }
       const from = String(args.from || '').replace(/\s+/g, '')
