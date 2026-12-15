@@ -2,12 +2,12 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
-import { mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  buildTokenLimitParam, createLlmClient, getLlmConfigPath, loadLlmConfig,
-  readSavedConfig, resolveLlmConfig, saveLlmConfig, testLlmConfig,
+  buildTokenLimitParam, createLlmClient, createUsageStore, getLlmConfigPath, loadLlmConfig,
+  normalizeUsage, readSavedConfig, resolveLlmConfig, saveLlmConfig, testLlmConfig,
 } from '../../server/llm.js'
 
 async function consume(stream) {
@@ -320,4 +320,118 @@ test('未配置时客户端不自动探测或回退 Magpie', async t => {
   const resolved = await resolveLlmConfig({ detect: async () => { detected = true; return { ok: false } } })
   assert.equal(detected, true)
   assert.equal(resolved.source, 'none')
+})
+
+test('normalizeUsage 只保留实际返回的 token 数字，不把缺失字段伪造成 0', () => {
+  assert.deepEqual(normalizeUsage({ prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 }), { inputTokens: 12, outputTokens: 4, totalTokens: 16 })
+  assert.deepEqual(normalizeUsage({ input_tokens: '7', output_tokens: '3' }), { inputTokens: 7, outputTokens: 3, totalTokens: 10 })
+  assert.deepEqual(normalizeUsage({ prompt_tokens: 5 }), { inputTokens: 5, outputTokens: null, totalTokens: null })
+  assert.equal(normalizeUsage({}), null)
+  assert.equal(normalizeUsage(null), null)
+  assert.equal(normalizeUsage({ prompt_tokens: 'unknown', completion_tokens: -1 }), null)
+})
+
+test('createUsageStore 并发记录串行落盘、按月汇总并区分业务调用和实际请求', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'seen-usage-store-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const file = join(root, 'state', 'usage.json')
+  const store = createUsageStore(file)
+  const jan = new Date(2026, 0, 15, 12).getTime()
+  const feb = new Date(2026, 1, 10, 12).getTime()
+  await Promise.all([
+    store.record({ stage: 'summarize', provider: 'fixture', model: 'm', startedAt: jan, at: jan, elapsedMs: 120, attempts: 2, inputTokens: 10, outputTokens: 5, totalTokens: 15, usageAvailable: true, outcome: 'success' }),
+    store.record({ stage: 'classify', provider: 'fixture', model: 'm', startedAt: jan + 1000, at: jan + 1000, elapsedMs: 20, attempts: 1, inputTokens: 2, outputTokens: 1, totalTokens: 3, usageAvailable: true, outcome: 'success' }),
+    store.record({ stage: 'summarize', provider: 'fixture', model: 'm', startedAt: feb, at: feb, elapsedMs: 50, attempts: 1, inputTokens: null, outputTokens: null, usageAvailable: false, outcome: 'failure' }),
+  ])
+  const got = await store.summary('2026-01')
+  assert.equal(got.month, '2026-01')
+  assert.equal(got.summary.businessCalls, 2)
+  assert.equal(got.summary.requests, 3)
+  assert.equal(got.summary.actualRequests, 3)
+  assert.equal(got.summary.elapsedMs, 140)
+  assert.equal(got.summary.inputTokens, 12)
+  assert.equal(got.summary.outputTokens, 6)
+  assert.equal(got.summary.totalTokens, 18)
+  assert.equal(got.summary.usageAvailableCalls, 2)
+  assert.equal(got.summary.usageUnknownCalls, 0)
+  assert.equal(got.summary.byStage.find(item => item.stage === 'summarize').businessCalls, 1)
+  assert.equal(got.summary.byModel[0].name, 'fixture / m')
+  assert.deepEqual(got.months.map(item => item.month), ['2026-02', '2026-01'])
+  const febView = await store.summary('2026-02')
+  assert.equal(febView.summary.businessCalls, 1)
+  assert.equal(febView.summary.usageAvailableCalls, 0)
+  assert.equal(febView.summary.inputTokens, null)
+  const disk = JSON.parse(await readFile(file, 'utf8'))
+  assert.equal(disk.version, 1)
+  assert.equal(disk.months['2026-01'].businessCalls, 2)
+  const again = createUsageStore(file)
+  assert.equal((await again.summary('2026-01')).summary.businessCalls, 2)
+})
+
+test('createUsageStore 遇到损坏文件可恢复，写盘失败只记录 lastError 不抛出', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'seen-usage-bad-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const corrupt = join(root, 'corrupt.json')
+  await writeFile(corrupt, '{bad json')
+  const store = createUsageStore(corrupt)
+  const first = await store.summary('2026-01')
+  assert.equal(first.summary.businessCalls, 0)
+  assert.match(store.lastError, /读取 usage.json 失败/)
+  const at = new Date(2026, 0, 15, 12).getTime()
+  await store.record({ stage: 's', provider: 'p', model: 'm', at, elapsedMs: 1, attempts: 1, usageAvailable: false, outcome: 'success' })
+  assert.equal((await store.summary('2026-01')).summary.businessCalls, 1)
+  await writeFile(join(root, 'blocked'), 'not a directory')
+  const broken = createUsageStore(join(root, 'blocked', 'usage.json'))
+  await broken.record({ stage: 's', provider: 'p', model: 'm', at, elapsedMs: 1, attempts: 1, usageAvailable: false, outcome: 'success' })
+  assert.match(broken.lastError, /写入 usage.json 失败/)
+  assert.equal((await broken.summary('2026-01')).summary.businessCalls, 1)
+})
+
+test('流式与普通响应的真实 usage 都会上报 onUsage，流式请求带 include_usage', async () => {
+  const bodies = []
+  const server = createServer(async (req, res) => {
+    let raw = ''
+    for await (const chunk of req) raw += chunk
+    bodies.push(JSON.parse(raw))
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    res.write('data: {"choices":[{"delta":{"content":"内容"}}]}\n\n')
+    res.write('data: {"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":4,"total_tokens":15}}\n\n')
+    res.end('data: [DONE]\n\n')
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const notes = []
+  try {
+    const client = createLlmClient({ baseURL: 'http://127.0.0.1:' + server.address().port + '/v1', provider: 'fixture', model: 'gpt-4o' })
+    const off = client.onUsage(item => notes.push(item))
+    let text = ''
+    for await (const chunk of client.stream({ messages: [{ role: 'user', content: 'x' }] })) text += chunk.text
+    assert.equal(text, '内容')
+    assert.deepEqual(bodies[0].stream_options, { include_usage: true })
+    assert.equal(notes.length, 1)
+    assert.deepEqual(notes[0].usage, { inputTokens: 11, outputTokens: 4, totalTokens: 15 })
+    assert.equal(notes[0].provider, 'fixture')
+    assert.equal(notes[0].model, 'gpt-4o')
+    assert.equal(typeof notes[0].startedAt, 'number')
+    assert.equal(typeof notes[0].at, 'number')
+    off()
+  } finally {
+    server.closeAllConnections?.()
+    await new Promise(resolve => server.close(resolve))
+  }
+  await withJson(JSON.stringify({ choices: [{ message: { content: 'ok' } }], usage: { prompt_tokens: 7, completion_tokens: 2, total_tokens: 9 } }), async ({ baseURL }) => {
+    const client = createLlmClient({ baseURL, provider: 'fixture', model: 'gpt-4o' })
+    const seen = []
+    client.onUsage(item => seen.push(item))
+    await consume(client.stream({ messages: [{ role: 'user', content: 'x' }] }))
+    assert.equal(seen.length, 1)
+    assert.deepEqual(seen[0].usage, { inputTokens: 7, outputTokens: 2, totalTokens: 9 })
+  })
+  await withJson(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), async ({ baseURL }) => {
+    const client = createLlmClient({ baseURL, provider: 'fixture', model: 'gpt-4o' })
+    const seen = []
+    client.onUsage(item => seen.push(item))
+    await consume(client.stream({ messages: [{ role: 'user', content: 'x' }] }))
+    assert.equal(seen.length, 0)
+  })
 })

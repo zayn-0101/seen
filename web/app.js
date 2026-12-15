@@ -2176,6 +2176,45 @@ const checkStorage = setupStorage({ $, api, el, closeSettingsDialog })
 const settingsTabs = document.querySelectorAll('.settings-switch button')
 let modelRequest = 0
 let modelLoaded = false
+let usageRequest = 0
+
+function formatUsageNumber(value) {
+  const number = Number(value)
+  return Number.isFinite(number) ? number.toLocaleString('zh-CN') : '—'
+}
+
+function formatUsageDuration(value) {
+  const number = Number(value)
+  if (!Number.isFinite(number)) return '—'
+  return number < 1000 ? Math.round(number) + ' ms' : (number / 1000).toFixed(1) + ' s'
+}
+
+async function loadUsageSummary() {
+  const request = ++usageRequest
+  const text = $('usageSummaryText')
+  const detail = $('usageSummaryDetail')
+  if (!text || !detail) return
+  text.textContent = '正在读取本月用量…'
+  detail.textContent = ''
+  try {
+    const data = await api('/api/usage')
+    if (request !== usageRequest) return
+    const summary = data.summary || {}
+    const hasUsage = Number(summary.usageAvailableCalls) > 0
+    const tokens = hasUsage
+      ? '输入 ' + formatUsageNumber(summary.inputTokens) + ' · 输出 ' + formatUsageNumber(summary.outputTokens) + ' · 总计 ' + formatUsageNumber(summary.totalTokens)
+      : 'Token 未知（没有可用的 usage 返回）'
+    text.textContent = (summary.month || data.month || '本月') + '：业务调用 ' + formatUsageNumber(summary.businessCalls) +
+      ' 次 · 实际请求 ' + formatUsageNumber(summary.actualRequests ?? summary.requests) + ' 次（含重试/备用模型）· 耗时 ' +
+      formatUsageDuration(summary.elapsedMs) + ' · ' + tokens
+    const stages = Array.isArray(summary.byStage) ? summary.byStage.slice(0, 4) : []
+    detail.textContent = '有 usage 返回 ' + formatUsageNumber(summary.usageAvailableCalls) + ' 次，未知 ' +
+      formatUsageNumber(summary.usageUnknownCalls) + ' 次' +
+      (stages.length ? ' · 阶段：' + stages.map(item => item.stage + ' ' + formatUsageNumber(item.businessCalls) + ' 次/' + formatUsageNumber(item.actualRequests ?? item.requests) + ' 请求').join('、') : '')
+  } catch (error) {
+    if (request === usageRequest) text.textContent = '本月用量读取失败：' + error.message
+  }
+}
 
 function showSettingsSection(tab) {
   for (const button of settingsTabs) {
@@ -2185,7 +2224,10 @@ function showSettingsSection(tab) {
     if (!panel.hidden) panel.querySelector('.settings-fields').scrollTop = 0
   }
   if (tab === $('showStorage')) checkStorage()
-  if (tab === $('showModel') && !modelLoaded) loadModelSettings()
+  if (tab === $('showModel')) {
+    if (!modelLoaded) loadModelSettings()
+    void loadUsageSummary()
+  }
 }
 
 function openSettings(event) {
@@ -2326,6 +2368,7 @@ $('closeSettings').addEventListener('click', closeSettingsDialog)
 $('settingsDialog').addEventListener('close', () => {
   modelRequest++
   modelLoaded = false
+  usageRequest++
   $('apiKeyInput').value = ''
   if (location.hash === '#settings') {
     history.replaceState(null, '', location.pathname + location.search)
