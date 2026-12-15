@@ -1148,5 +1148,3 @@ Lane B 的 `analyze.js` 用 `parseClock` 语义替代现有 `clockToSeconds` 的
 - 控制器对外接口：`enqueueTask(input) -> { ok:true, accepted:true, taskId, state:'queued' } | { ok:false, code:'queue-full', ... }`；`cancelTask(taskId)`、`getTask(taskId)`、`listTasks()`、`getStatsEvents()`。SSE 事件 `type:'task'` 的 data 为任务快照；`type:'stats'` 的 data 为带 `taskId`、`at` 的 O05 统计记录。
 - `scan()` 的同步 Promise 返回保留旧字段并追加 F01：`outcome`（`committed|unchanged|partial|recovery-required|failed|cancelled`）、`operationId`（即 taskId）、`persisted`、`warnings` 与 `taskId`。仅 `outcome==='committed'` 才执行 `openInObsidian`、`mnemon`、`emit('saved')`；`recovery-required` 时绝不当普通失败自动重试。
 - 提交阶段的 storage 业务参数：`{ operationId: taskId, videoIdentity, targetNotePath, intent }`（对应 learning-journal 的 capture 请求摘要）。准备阶段不持 `storage.run` 锁；study 局部编辑用独立串行 `studyEditQueue` 提交，不排在慢准备之后。
-
-
