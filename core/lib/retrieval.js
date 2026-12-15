@@ -57,9 +57,25 @@ function timedParts(line) {
 }
 
 function focusTermsOf(query) {
-  const raw = String(query ?? '')
+  const raw = String(query ?? '').trim()
   const at = raw.lastIndexOf('的')
-  return new Set(at >= 0 ? splitTerms(raw.slice(at + 1)) : [])
+  if (at < 0) return new Set()
+  const tail = raw.slice(at + 1).trim()
+  if (!tail) return new Set()
+  const lowerTail = tail.toLowerCase()
+  // 先按整条查询取词再确认它确实出现在“的”后，避免只留下短语中的子词（核函数→函数）。
+  const focus = new Set(splitTerms(raw).filter((term) => lowerTail.includes(term)))
+  // 无空格查询里 splitTerms 会把未登录词切碎；去掉常见问句尾后显式保留完整实词短语。
+  const phrase = tail
+    .replace(/[？?。.!！\s]+$/u, '')
+    .replace(/\s*(?:是什么意思|是什么|有哪些|怎么样|怎么|如何|为什么|吗|呢)$/u, '')
+    .trim()
+    .replace(/^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu, '')
+  if (phrase) {
+    const lowerPhrase = phrase.toLowerCase()
+    for (const term of splitTerms('的 ' + phrase)) if (lowerPhrase.includes(term)) focus.add(term)
+  }
+  return focus
 }
 
 /** 只按「不被更长命中词包含」的最大词计分，避免长词拆出的子词重复加分抬高标题行。 */

@@ -328,7 +328,7 @@
       "id": "l10",
       "docId": "svm",
       "query": "支持向量机 的 核函数",
-      "expectedSeconds": 44
+      "expectedSeconds": 61
     },
     {
       "id": "l11",
@@ -343,6 +343,29 @@
       "expectedSeconds": 35
     }
   ],
+  "labelAudit": [
+    {
+      "id": "l08",
+      "originalExpectedSeconds": 19,
+      "expectedSeconds": 44,
+      "reason": "query 问「贝叶斯定理 的 应用」；00:19 是定理定义，00:44 才直接列举垃圾邮件过滤和医学诊断等应用。",
+      "matchedText": "常见应用包括垃圾邮件过滤和医学诊断。"
+    },
+    {
+      "id": "l10",
+      "originalExpectedSeconds": 44,
+      "expectedSeconds": 61,
+      "reason": "query 问「支持向量机 的 核函数」；00:44 只讲支持向量机间隔超平面，完全未提核函数。00:12 与 01:01 都直接谈核函数，均为有效证据；取 01:01 的核函数选择影响模型作为单值标签。",
+      "matchedText": "核函数的选择影响模型。"
+    },
+    {
+      "id": "l11",
+      "originalExpectedSeconds": 37,
+      "expectedSeconds": 16,
+      "reason": "query 问「数据清洗 的 缺失值 处理」；00:37 只讲缺失值处理方式，00:16 同一句同时包含数据清洗与缺失值处理。",
+      "matchedText": "数据清洗包括缺失值处理。"
+    }
+  ],
   "measurements": {
     "oldImplementation": {
       "commit": "0a65e3a4a7b32a6fb0bcb57db9f5e7e260f2b046",
@@ -351,7 +374,7 @@
       "mrr": 0.9216666666666666,
       "locateWithin15": 0.08333333333333333,
       "leakage": 0,
-      "notes": "20 queries: 19/20 in top5; reciprocal ranks summed over all 20 queries; after sentence-label adjudication (l08→44, l11→16) old locate is 1/12 within ±15s (l11→16); no removed/ungrounded/MANUAL leakage in existing checks."
+      "notes": "20 queries: 19/20 in top5; reciprocal ranks summed over all 20 queries. Re-measured baseline 0a65e3a against the audited labels (l08→44, l10→61, l11→16): old locate is 1/12 within ±15s; its only hit is l11 at 00:02 against expected 00:16 (14s), while l10 returns 00:03 not 00:61. No removed/ungrounded/MANUAL leakage in existing checks."
     },
     "newImplementation": {
       "measuredAt": "2026-12-15",

@@ -104,7 +104,26 @@ test('searchVault 搜索超过 250KB 的有时间轴与无时间轴字幕，不�
   assert.equal(found.truncated, false)
 })
 
-// 旧版（commit 0a65e3a4）改动前实测：Recall@5 0.95（19/20）、MRR 0.9216666666666666、字幕定位 ±15s 1/12（0.0833）、leakage 0。
+test('locate 的聚焦词保留“的”后完整实词，不被前导空格拆丢', () => {
+  const archive = {
+    text: '',
+    timed: ['[00:12] 核函数把低维特征映射到高维。', '[00:44] 支持向量机寻找最大间隔超平面。', '[01:01] 核函数的选择影响模型。'].join('\n'),
+  }
+  const row = { url: 'https://www.youtube.com/watch?v=w3focus', source: 'youtube' }
+  for (const query of ['支持向量机 的 核函数', '支持向量机的核函数', '支持向量机 的 核函数是什么？']) {
+    const hit = locate(archive, row, query)
+    assert.ok(hit, query + ' 应有定位')
+    assert.match(hit.text, /核函数/)
+    assert.ok(Math.abs(hit.seconds - 12) <= 15 || Math.abs(hit.seconds - 61) <= 15, query + ' 应定位到 00:12 或 01:01 附近')
+  }
+})
+
+// 旧版（commit 0a65e3a4）改动前实测：Recall@5 0.95（19/20）、MRR 0.9216666666666666、leakage 0。
+// 标签审计（原冻结值 → 修正值；原值保留在 fixture.labelAudit，不静默改数）：
+// - l08 19→44：query 问“贝叶斯定理 的 应用”，19s 是定义，44s 才直接列举应用。
+// - l10 44→61：query 问“支持向量机 的 核函数”，44s 完全未提核函数；61s 明说核函数的选择影响模型（12s 定义核函数也有效，选 61 作为单值证据）。
+// - l11 37→16：query 问“数据清洗 的 缺失值 处理”，37s 只讲处理方式，16s 同一句同时含数据清洗与缺失值处理。
+// 按修正标签重测旧版 0a65e3a：字幕定位 ±15s 1/12（0.0833），唯一命中 l11 的 00:02 对期望 00:16（差14s）；l10 旧版输出 00:03。
 // 本测试断言新实现：Recall@5 ≥95% 且 ≥旧版，MRR ≥旧版，定位 ≥90%，LEAKAGE 目标 0。
 test('W3.1 冻结离线检索基准：原篇 Recall@5/MRR 与字幕定位不低旧版', async () => {
   const fixture = JSON.parse(readFileSync(new URL('./fixtures/w3-retrieval-benchmark.json', import.meta.url), 'utf8'))
