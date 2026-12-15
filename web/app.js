@@ -19,6 +19,8 @@ const state = {
   pendingHasMore: false,
 }
 
+const busyState = { scan: 0, refresh: false }
+
 const CONTENT_TYPE_OPTIONS = [
   { id: 'tutorial', label: '教程' },
   { id: 'opinion', label: '观点' },
@@ -185,6 +187,36 @@ function readOnlyDetail(status = {}) {
     return { label: '只读（旧实例锁无法清理）', title: '旧实例锁无法清理：请检查 ~/.seen 目录权限' }
   }
   return { label: '另一个实例占用中', title: '另一个 Seen 实例正在运行并持有状态锁' }
+}
+
+// 只读与忙碌态的唯一刷新入口：任何异步任务结束时都重新计算，避免 finally 误解禁只读按钮。
+function refreshControlStates() {
+  const readonly = Boolean(state.snapshot?.status?.readOnly)
+  const scanning = busyState.scan > 0
+  for (const id of ['manualUrl', 'interval', 'saveInterval', 'noteLayout', 'settingsEditorPass']) {
+    const node = $(id)
+    if (node) node.disabled = readonly
+  }
+  for (const id of ['scan', 'scanForce']) {
+    const node = $(id)
+    if (node) node.disabled = readonly || scanning
+  }
+  const submit = $('settingsForm')?.querySelector('[type=submit]')
+  if (submit) submit.disabled = readonly
+  const reprocess = $('reprocess')
+  if (reprocess) {
+    reprocess.disabled = readonly || busyState.refresh
+    reprocess.textContent = busyState.refresh ? '重刷中…' : '重刷历史'
+  }
+  const hint = $('urlHint')
+  if (hint) hint.textContent = readonly
+    ? '当前只能浏览，收录和修改设置已暂停。'
+    : '支持 B 站、YouTube 和抖音精选页，每行一个链接。'
+  renderToggle()
+  if (modelLoaded) {
+    const mnemon = $('mnemonToggle')
+    if (mnemon && settingsState.mnemonAvailable) mnemon.disabled = Boolean(settingsState.mnemonDisabled || readonly)
+  }
 }
 
 function renderToggle() {
@@ -1213,26 +1245,13 @@ function renderSnapshot(snap) {
   conceptCache = null
   tagCache = null
   const readonly = Boolean(snap.status?.readOnly)
-  if (readonly !== Boolean(state.snapshot?.status?.readOnly)) {
-    for (const id of ['scan', 'scanForce', 'manualUrl', 'interval', 'saveInterval', 'noteLayout', 'settingsEditorPass']) {
-      $(id).disabled = readonly
-    }
-    $('settingsForm').querySelector('[type=submit]').disabled = readonly
-    $('urlHint').textContent = readonly
-      ? '当前只能浏览，收录和修改设置已暂停。'
-      : '支持 B 站、YouTube 和抖音精选页，每行一个链接。'
-  }
   state.snapshot = snap
   appearance.setReadOnly(readonly)
   $('aboutVersion').textContent = snap.appVersion ? '当前版本 v' + snap.appVersion : ''
   stopStageClock()
   state.events = Array.isArray(snap.events) ? snap.events.slice() : state.events
-  renderToggle()
-  const llm = snap.llm || {}
-  const llmConfigured = llm.configured !== false
-  const llmModel = String(llm.model || '').slice(0, 28)
-  const llmLabel = !llmConfigured ? '未配置模型' : (llm.ok ? llmModel || 'LLM 就绪' : 'LLM 不可用')
-  setPill($('llmPill'), llmLabel, llm.ok ? 'ok' : 'bad', (llm.detail || '') + (llm.source ? ' · 来源：' + llm.source : ''))
+  refreshControlStates()
+  renderLlmPill(snap.llm || {})
   const vaultPath = snap.status?.vaultPath ? String(snap.status.vaultPath) : ''
   $('footerPath').textContent = vaultPath.replace(/^\/(Users|home)\/[^/]+/, '~')
   renderUpdate(snap.update || null)
@@ -1265,6 +1284,13 @@ function renderSnapshot(snap) {
   if (snap.status?.readOnly) {
     showToast(readOnlyDetail(snap.status).title, true)
   }
+}
+
+function renderLlmPill(llm = {}) {
+  const configured = llm.configured !== false
+  const model = String(llm.model || '').slice(0, 28)
+  const label = !configured ? '未配置模型' : (llm.ok ? model || 'LLM 就绪' : 'LLM 不可用')
+  setPill($('llmPill'), label, llm.ok ? 'ok' : 'bad', (llm.detail || '') + (llm.source ? ' · 来源：' + llm.source : ''))
 }
 
 function stageForEvent(event) {
@@ -1323,10 +1349,19 @@ function handleEvent(event) {
       readOnlyReason: event.data?.readOnlyReason || '',
     }
     renderToggle()
+    refreshControlStates()
+  }
+  if (event.type === 'llm') {
+    if (state.snapshot) {
+      state.snapshot.llm = { ...(state.snapshot.llm || {}), ...(event.data || {}) }
+      renderLlmPill(state.snapshot.llm)
+    }
+    return
   }
   if (event.type === 'refresh-start' || event.type === 'refresh') setRefreshState(true)
   if (event.type === 'refresh-done') {
     setRefreshState(false)
+    void refreshSavedLibrary()
     const result = event.data || {}
     const warnings = result.warnings || []
     const message = result.ok
@@ -1346,10 +1381,20 @@ function handleEvent(event) {
     void refreshSavedLibrary()
   }
   if (event.type === 'summarized' && event.data && !state.summary) renderSummary({ ...event.data, chapters: [], fetchStats: null }, '总结完成')
-  if (event.type === 'progress' && event.data?.stage === 'install') {
-    const message = String(event.data.message || '')
-    if (/安装完成|下载完成/.test(message)) setTimeout(check, 500)
-    else if (/安装失败|下载失败/.test(message)) showToast(message, true)
+  if (event.type === 'install') {
+    const install = event.data || {}
+    const message = String(install.message || '')
+    if (install.state === 'running') {
+      // 按钮在发起请求时已置为忙碌；进度只更新提示文案，无需另加一套状态。
+    } else if (install.state === 'succeeded') {
+      finishInstallButtons(install)
+      showToast(message || '安装完成', false)
+      setTimeout(check, 500)
+    } else if (install.state === 'failed' || install.state === 'cancelled') {
+      finishInstallButtons(install)
+      showToast(message || (install.state === 'cancelled' ? '安装已取消' : '安装失败'), true)
+    }
+    return
   }
   if (event.type === 'vault') renderVaultBanner(event.data || null)
   if (event.type === 'vault-blocked' && event.data) {
@@ -1472,13 +1517,14 @@ function showManualOverride(message, items = []) {
       // 用弹层创建时的原始条目重跑，避免用户中途改了输入框后整理到别的链接。
       await scan(false, true, originalItems)
     } finally {
-      action.disabled = false
+      action.disabled = Boolean(state.snapshot?.status?.readOnly)
       action.textContent = label
     }
   })
   body.append(action)
   state.processingStarted = 0
-  $('summaryStage').textContent = '需要确认'
+  state.stageLabel = '需要确认'
+  $('summaryStage').textContent = state.stageLabel
   $('summaryStage').className = 'stage stopped'
 }
 
@@ -1510,7 +1556,7 @@ function showBatchManualOverride(items = []) {
       try {
         await scan(false, true, [item.url])
       } finally {
-        single.disabled = false
+        single.disabled = Boolean(state.snapshot?.status?.readOnly)
         single.textContent = textLabel
       }
     })
@@ -1533,13 +1579,14 @@ function showBatchManualOverride(items = []) {
     try {
       await scan(false, true, selected)
     } finally {
-      action.disabled = false
+      action.disabled = Boolean(state.snapshot?.status?.readOnly)
       action.textContent = label
     }
   })
   body.append(action)
   state.processingStarted = 0
-  $('summaryStage').textContent = '需要确认'
+  state.stageLabel = '需要确认'
+  $('summaryStage').textContent = state.stageLabel
   $('summaryStage').className = 'stage stopped'
 }
 
@@ -1569,11 +1616,13 @@ async function scan(force, userConfirmed = false, explicitItems = []) {
   const provided = Array.isArray(explicitItems) ? explicitItems.filter(Boolean) : []
   const items = provided.length ? provided : parseScanInput($('manualUrl').value)
   if (!items.length) { showToast('先粘贴视频链接或 BV 号'); return }
-  const button = force ? $('scanForce') : $('scan')
-  button.disabled = true
+  busyState.scan++
+  refreshControlStates()
   const stage = $('summaryStage')
+  stopStageClock()
+  state.stageLabel = '处理中'
   stage.className = 'stage working'
-  stage.textContent = '处理中'
+  stage.textContent = state.stageLabel
   try {
     const payload = items.length === 1
       ? { url: items[0], force, userConfirmed }
@@ -1620,14 +1669,14 @@ async function scan(force, userConfirmed = false, explicitItems = []) {
       showToast(error.message)
     }
   } finally {
-    button.disabled = false
+    busyState.scan = Math.max(0, busyState.scan - 1)
+    refreshControlStates()
   }
 }
 
 function setRefreshState(active) {
-  const button = $('reprocess')
-  button.disabled = active || Boolean(state.snapshot?.status?.readOnly)
-  button.textContent = active ? '重刷中…' : '重刷历史'
+  busyState.refresh = Boolean(active)
+  refreshControlStates()
 }
 
 async function reprocessHistory() {
@@ -1752,29 +1801,41 @@ async function renderModelPicker(row) {
   } catch { /* 取不到列表时保持纯文本提示 */ }
 }
 
+function finishInstallButtons(install = {}) {
+  for (const button of document.querySelectorAll('button[data-install-kind]')) {
+    if (button.dataset.installKind !== install.kind) continue
+    if (install.kind === 'whisper-model' && button.dataset.installModel !== String(install.model || '')) continue
+    button.disabled = Boolean(state.snapshot?.status?.readOnly)
+    button.textContent = install.kind === 'whisper-cli' ? '安装 whisper-cli' : '下载'
+    delete button.dataset.installKind
+    delete button.dataset.installModel
+  }
+}
+
 async function installWhisperModel(button, model) {
   button.disabled = true
   button.textContent = '下载中…'
+  button.dataset.installKind = 'whisper-model'
+  button.dataset.installModel = model.id
   try {
     const data = await api('/api/install/whisper-model', { method: 'POST', body: JSON.stringify({ model: model.id }) })
     showToast(data.message || '已开始下载', true)
   } catch (error) {
     showToast(error.message)
-    button.disabled = false
-    button.textContent = '下载'
+    finishInstallButtons({ kind: 'whisper-model', model: model.id })
   }
 }
 
 async function installWhisperCli(button) {
   button.disabled = true
   button.textContent = '安装中…'
+  button.dataset.installKind = 'whisper-cli'
   try {
     const data = await api('/api/install/whisper-cli', { method: 'POST', body: '{}' })
     showToast(data.message || '已开始安装', true)
   } catch (error) {
     showToast(error.message)
-    button.disabled = false
-    button.textContent = '安装 whisper-cli'
+    finishInstallButtons({ kind: 'whisper-cli' })
   }
 }
 
@@ -1807,7 +1868,10 @@ $('toggle').addEventListener('click', () => {
 })
 $('saveInterval').addEventListener('click', saveInterval)
 $('noteLayout').addEventListener('change', (event) => saveNoteLayout(event.target.value))
-$('interval').addEventListener('keydown', (event) => { if (event.key === 'Enter') saveInterval() })
+$('interval').addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return
+  saveInterval()
+})
 $('scan').addEventListener('click', () => scan(false))
 $('updateClose').addEventListener('click', () => {
   $('updateBanner').hidden = true
@@ -1862,7 +1926,10 @@ $('pendingMore')?.addEventListener('click', loadMorePending)
 $('conceptToggle')?.addEventListener('click', toggleConceptBrowse)
 $('tagToggle')?.addEventListener('click', toggleTagBrowse)
 $('askButton')?.addEventListener('click', askLibrary)
-$('askInput')?.addEventListener('keydown', (event) => { if (event.key === 'Enter') askLibrary() })
+$('askInput')?.addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return
+  if (!event.shiftKey) { event.preventDefault(); askLibrary() }
+})
 
 setInterval(updateStageClock, 1000)
 const appearance = setupAppearance({ $, el, api, showToast })
@@ -1987,6 +2054,8 @@ async function loadModelSettings() {
     if (request !== modelRequest) return
     settingsState.providers = data.providers || []
     settingsState.groups = data.groups || []
+    settingsState.mnemonAvailable = Boolean(data.mnemonAvailable)
+    settingsState.mnemonDisabled = Boolean(data.mnemonDisabled)
     renderProviderOptions()
 
     $('settingsStatus').textContent = data.source === 'none'

@@ -60,6 +60,10 @@ struct PanelView: View {
                 offlineCard
             }
 
+            if let error = model.errorText, !error.isEmpty, model.status != nil {
+                errorBanner(error).padding(.top, 8)
+            }
+
             if let note = model.note, !note.isEmpty {
                 statusNote(note)
                     .padding(.top, 10)
@@ -226,14 +230,37 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 5) {
             Text("本地服务没有在运行")
                 .font(.system(size: 12.5, weight: .semibold))
-            Text("启动服务后，拾影会在后台继续整理视频。")
-                .font(.system(size: 11))
-                .foregroundStyle(secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if let error = model.errorText, !error.isEmpty {
+                Text(error)
+                    .font(.system(size: 11))
+                    .foregroundStyle(red)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("启动服务后，拾影会在后台继续整理视频。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(red.opacity(0.09), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+    }
+
+    private func errorBanner(_ error: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10.5))
+            Text(error)
+                .font(.system(size: 11))
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(red)
+        .padding(.vertical, 8)
+        .padding(.horizontal, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(red.opacity(0.09), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 
     @ViewBuilder
@@ -253,16 +280,20 @@ struct PanelView: View {
         VStack(spacing: 8) {
             HStack(spacing: 6) {
                 actionButton("知识库", icon: "books.vertical") { model.page("knowledge") }
+                    .disabled(model.status == nil)
                 actionButton("笔记目录", icon: "folder") { model.openNotes() }
+                    .disabled(model.status == nil)
                 actionButton("本周回顾", icon: "calendar") { model.weeklyReview() }
                     .help("生成本周回顾并写入 Obsidian")
                     .disabled(model.busy || model.status?.readOnly == true || model.status == nil)
             }
             HStack(spacing: 6) {
                 actionButton("添加视频", icon: "plus") { model.page("workspace") }
-                    .disabled(model.status?.readOnly == true)
+                    .disabled(model.status?.readOnly == true || model.status == nil)
                 actionButton("运行诊断", icon: "stethoscope") { model.diagnose() }
+                    .disabled(model.busy || model.status == nil)
                 actionButton("设置", icon: "gearshape") { model.openSettings() }
+                    .disabled(model.status == nil)
             }
         }
     }

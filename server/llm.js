@@ -11,7 +11,11 @@ import { atomicWrite } from '../core/lib/state.js'
 
 export const MAGPIE_BASE_URL = 'http://127.0.0.1:3425/v1'
 export const MAGPIE_MODEL = 'auto/deepseek-v4.1-flash'
-const CONFIG_PATH = join(homedir(), '.seen', 'llm.json')
+// llm.json 跟随隔离状态目录；未设置 SEEN_STATE_DIR 时仍使用 ~/.seen/llm.json。
+export function getLlmConfigPath() {
+  const stateDir = String(process.env.SEEN_STATE_DIR || '').trim()
+  return join(stateDir || join(homedir(), '.seen'), 'llm.json')
+}
 
 /** 供应商预设。models 只是兜底，界面会优先调用 /models 拉取真实列表。 */
 export const PROVIDERS = [
@@ -60,8 +64,9 @@ export function maskKey(key) {
 
 function readConfigFile() {
   try {
-    if (!existsSync(CONFIG_PATH)) return null
-    const parsed = JSON.parse(readFileSync(CONFIG_PATH, 'utf8'))
+    const configPath = getLlmConfigPath()
+    if (!existsSync(configPath)) return null
+    const parsed = JSON.parse(readFileSync(configPath, 'utf8'))
     if (!parsed || typeof parsed !== 'object') return null
     return parsed
   } catch {
@@ -73,7 +78,7 @@ function normalizeBaseURL(value) {
   return String(value || '').trim().replace(/\/+$/, '')
 }
 
-/** 保存配置到 ~/.seen/llm.json（权限 0600）。 */
+/** 保存配置到状态目录下的 llm.json（权限 0600）。 */
 export function saveLlmConfig({ provider, baseURL, apiKey, model, fallbackModel } = {}) {
   const data = {
     provider: String(provider || 'custom'),
@@ -83,7 +88,7 @@ export function saveLlmConfig({ provider, baseURL, apiKey, model, fallbackModel 
     fallbackModel: String(fallbackModel || '').trim(),
     savedAt: new Date().toISOString(),
   }
-  atomicWrite(CONFIG_PATH, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 })
+  atomicWrite(getLlmConfigPath(), JSON.stringify(data, null, 2) + '\n', { mode: 0o600 })
   return data
 }
 
@@ -177,11 +182,61 @@ export async function fetchModels({ baseURL, apiKey, timeoutMs = 8000 } = {}) {
   }
 }
 
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+/**
+ * 统一构造 token 上限字段：o1/o3/o4 系列、gpt-5 系列（含 openai/gpt-5 这类带前缀模型名）
+ * 使用 max_completion_tokens，其余供应商仍使用 max_tokens。
+ */
+export function buildTokenLimitParam(model, maxTokens = 4096) {
+  const numeric = Number(maxTokens)
+  const limit = Number.isFinite(numeric) && numeric > 0 ? Math.floor(numeric) : 4096
+  const name = String(model || '').trim().toLowerCase().split('/').pop() || ''
+  const usesCompletionLimit = /^(?:o[134](?:$|[^0-9])|gpt-5(?:$|[^0-9]))/.test(name)
+  return usesCompletionLimit ? { max_completion_tokens: limit } : { max_tokens: limit }
+}
+
+/** 解析 OpenAI 兼容响应中的 error 字段为可读错误；不存在时返回 null。 */
+function errorFromPayload(data) {
+  if (!isPlainObject(data) || data.error === undefined || data.error === null || data.error === false) return null
+  const info = data.error
+  let message = ''
+  if (typeof info === 'string') message = info
+  else if (isPlainObject(info)) {
+    if (typeof info.message === 'string') message = info.message
+    else if (info.message !== undefined && info.message !== null) message = String(info.message)
+    else message = JSON.stringify(info)
+  } else message = String(info)
+  const error = new Error(message || 'LLM 服务返回错误')
+  if (isPlainObject(info) && info.code !== undefined) error.code = info.code
+  return error
+}
+
+function assertNoPayloadError(data) {
+  const error = errorFromPayload(data)
+  if (error) throw error
+}
+
+/** 校验非流式 chat completion 的结构与完成字段，返回文本内容。 */
+function completionText(data, { checkLength = true } = {}) {
+  assertNoPayloadError(data)
+  if (!isPlainObject(data)) throw new Error('LLM 响应格式无效')
+  if (checkLength) checkLimit(data)
+  const choice = Array.isArray(data.choices) ? data.choices[0] : null
+  const message = isPlainObject(choice) && isPlainObject(choice.message) ? choice.message : null
+  if (!message || (typeof message.content !== 'string' && !Array.isArray(message.content))) {
+    throw new Error('LLM 响应缺少有效完成字段')
+  }
+  return textFromContent(message.content)
+}
+
 /** 用最小请求测试配置是否可用。 */
 export async function testLlmConfig({ baseURL, apiKey, model, timeoutMs = 20000 } = {}) {
   const url = normalizeBaseURL(baseURL)
-  if (!url) return { ok: false, detail: '缺少 baseURL' }
-  if (!model) return { ok: false, detail: '缺少模型 ID' }
+  if (!url) return { ok: false, reachable: false, detail: '缺少 baseURL' }
+  if (!model) return { ok: false, reachable: false, detail: '缺少模型 ID' }
   const headers = { 'Content-Type': 'application/json' }
   if (apiKey) headers.Authorization = 'Bearer ' + apiKey
   const started = Date.now()
@@ -192,7 +247,7 @@ export async function testLlmConfig({ baseURL, apiKey, model, timeoutMs = 20000 
       body: JSON.stringify({
         model,
         messages: [{ role: 'user', content: 'ping' }],
-        max_tokens: 8,
+        ...buildTokenLimitParam(model, 8),
         stream: false,
       }),
       signal: AbortSignal.timeout(timeoutMs),
@@ -200,15 +255,25 @@ export async function testLlmConfig({ baseURL, apiKey, model, timeoutMs = 20000 
     const latency = Date.now() - started
     if (!res.ok) {
       const detail = await res.text().catch(() => '')
-      return { ok: false, latency, detail: 'HTTP ' + res.status + (detail ? '：' + detail.slice(0, 300) : '') }
+      return { ok: false, reachable: true, latency, detail: 'HTTP ' + res.status + (detail ? '：' + detail.slice(0, 300) : '') }
     }
-    return { ok: true, latency, detail: '连接正常' }
+    const raw = await res.text().catch(() => '')
+    let data
+    try { data = JSON.parse(raw) } catch {
+      return { ok: false, reachable: true, latency, detail: '响应不是有效 JSON' }
+    }
+    try {
+      completionText(data, { checkLength: false })
+    } catch (error) {
+      return { ok: false, reachable: true, latency, detail: String((error && error.message) || error) }
+    }
+    return { ok: true, reachable: true, latency, detail: '连接正常' }
   } catch (error) {
-    return { ok: false, latency: Date.now() - started, detail: String((error && error.message) || error) }
+    return { ok: false, reachable: false, latency: Date.now() - started, detail: String((error && error.message) || error) }
   }
 }
 
-/** 同步读取配置（兼容旧调用）；不做网络探测，Magpie 仅作为兜底默认值。 */
+/** 同步读取显式配置（兼容旧调用）；不做网络探测，也不再静默回退到 Magpie。 */
 export function loadLlmConfig() {
   const saved = readConfigFile()
   if (saved && saved.baseURL) {
@@ -221,15 +286,15 @@ export function loadLlmConfig() {
     }
   }
   const fromEnv = envConfig()
-  if (fromEnv) {
+  if (fromEnv && fromEnv.baseURL) {
     return {
       provider: fromEnv.provider,
-      baseURL: fromEnv.baseURL || MAGPIE_BASE_URL,
+      baseURL: fromEnv.baseURL,
       apiKey: fromEnv.apiKey,
-      model: fromEnv.model || MAGPIE_MODEL,
+      model: fromEnv.model,
     }
   }
-  return { provider: 'magpie', baseURL: MAGPIE_BASE_URL, apiKey: '', model: MAGPIE_MODEL }
+  return { provider: 'none', baseURL: '', apiKey: '', model: '' }
 }
 
 function textFromContent(content) {
@@ -268,6 +333,7 @@ function* streamDeltas(event) {
     if (!payload || payload === '[DONE]') continue
     let data
     try { data = JSON.parse(payload) } catch { continue }
+    assertNoPayloadError(data)
     checkLimit(data)
     const delta = data && data.choices && data.choices[0] && data.choices[0].delta
     const text = delta && typeof delta.content === 'string' ? delta.content : ''
@@ -280,15 +346,16 @@ function* streamDeltas(event) {
  * stream() 返回异步迭代器：{ type: 'text-delta', text }。
  */
 export function createLlmClient(config = loadLlmConfig()) {
+  const initialBaseURL = normalizeBaseURL(config.baseURL)
   let current = {
-    baseURL: normalizeBaseURL(config.baseURL) || MAGPIE_BASE_URL,
+    baseURL: initialBaseURL,
     apiKey: String(config.apiKey || ''),
     model: String(config.model || ''),
-    provider: String(config.provider || 'custom'),
+    provider: String(config.provider || (initialBaseURL ? 'custom' : 'none')),
   }
 
   function currentBaseURL() {
-    return normalizeBaseURL(current.baseURL) || MAGPIE_BASE_URL
+    return normalizeBaseURL(current.baseURL)
   }
 
   function headers() {
@@ -298,61 +365,121 @@ export function createLlmClient(config = loadLlmConfig()) {
   }
 
   async function health() {
+    const checkedAt = Date.now()
     const baseURL = currentBaseURL()
-    if (!baseURL) return { ok: false, detail: '尚未配置模型' }
+    const configured = Boolean(baseURL && current.model)
+    if (!configured) {
+      return { ok: false, configured: false, reachable: false, modelUsable: false, modelsEndpointAvailable: false, checkedAt, detail: '尚未配置模型' }
+    }
     try {
       const res = await fetch(baseURL + '/models', { headers: headers(), signal: AbortSignal.timeout(5000) })
-      if (!res.ok) return { ok: false, detail: 'HTTP ' + res.status }
-      const data = await res.json().catch(() => null)
-      const ids = Array.isArray(data?.data) ? data.data.map((item) => item && item.id).filter(Boolean) : []
-      return { ok: true, detail: '已连接 ' + baseURL, models: ids.slice(0, 30) }
+      if (!res.ok) {
+        const detail = await res.text().catch(() => '')
+        return {
+          ok: false, configured: true, reachable: true, modelUsable: false, modelsEndpointAvailable: false, checkedAt,
+          detail: 'HTTP ' + res.status + (detail ? '：' + detail.slice(0, 200) : ''),
+        }
+      }
+      const raw = await res.text().catch(() => '')
+      let data
+      try { data = JSON.parse(raw) } catch {
+        return { ok: false, configured: true, reachable: true, modelUsable: false, modelsEndpointAvailable: false, checkedAt, detail: '模型列表响应不是有效 JSON' }
+      }
+      try { assertNoPayloadError(data) } catch (error) {
+        return { ok: false, configured: true, reachable: true, modelUsable: false, modelsEndpointAvailable: false, checkedAt, detail: String((error && error.message) || error) }
+      }
+      if (!isPlainObject(data) || !Array.isArray(data.data)) {
+        return { ok: false, configured: true, reachable: true, modelUsable: false, modelsEndpointAvailable: false, checkedAt, detail: '模型列表响应格式无效' }
+      }
+      const ids = data.data.map((item) => (typeof item === 'string' ? item : item && item.id)).filter((id) => typeof id === 'string' && id)
+      return { ok: true, configured: true, reachable: true, modelUsable: false, modelsEndpointAvailable: true, checkedAt, detail: '已连接 ' + baseURL, models: ids.slice(0, 30) }
     } catch (error) {
-      return { ok: false, detail: String((error && error.message) || error) }
+      return { ok: false, configured: true, reachable: false, modelUsable: false, modelsEndpointAvailable: false, checkedAt, detail: String((error && error.message) || error) }
     }
   }
 
   async function* stream(request = {}) {
     const model = request.model || current.model
+    const baseURL = currentBaseURL()
+    if (!baseURL) throw new Error('尚未配置模型，请先在面板里选择供应商并填好 API Key')
     if (!model) throw new Error('尚未配置模型，请先在面板里选择供应商并填好 API Key')
+    const idleMs = Number(request.idleTimeoutMs) > 0 ? Number(request.idleTimeoutMs) : 60000
     const body = {
       model,
       messages: toOpenAiMessages(request.system, request.messages),
-      max_tokens: Number(request.maxTokens || 4096),
+      ...buildTokenLimitParam(model, request.maxTokens || 4096),
       stream: true,
       ...(request.disableThinking && current.provider === 'magpie' && /(?:^|\/)deepseek-v4[.]1-flash$/i.test(model)
         ? { thinking: { type: 'disabled' } } : {}),
     }
     const ac = new AbortController()
-    const onAbort = () => ac.abort()
+    let ownAbort = null
+    const onAbort = () => ac.abort(request.signal.reason)
     if (request.signal) {
-      if (request.signal.aborted) ac.abort()
+      if (request.signal.aborted) ac.abort(request.signal.reason)
       else request.signal.addEventListener('abort', onAbort, { once: true })
     }
-    const timer = setTimeout(() => ac.abort(new Error('LLM 请求超时')), 300000)
+    const abortOwn = (error) => {
+      if (ownAbort) return
+      ownAbort = error
+      ac.abort(error)
+    }
+    const timer = setTimeout(() => abortOwn(Object.assign(new Error('LLM 请求超时'), { code: 'LLM_TIMEOUT' })), 300000)
+    timer.unref?.()
+    let idleTimer = null
+    let reader = null
+    const clearIdle = () => {
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null }
+    }
+    const armIdle = () => {
+      clearIdle()
+      idleTimer = setTimeout(() => abortOwn(Object.assign(new Error('LLM 流空闲超时'), { code: 'LLM_IDLE_TIMEOUT' })), idleMs)
+      idleTimer.unref?.()
+    }
+    const guard = async (promise) => {
+      try {
+        return await promise
+      } catch (error) {
+        if (ownAbort) throw ownAbort
+        if (request.signal?.aborted) {
+          const reason = request.signal.reason
+          if (reason !== undefined) throw reason
+        }
+        throw error
+      }
+    }
     try {
-      const res = await fetch(currentBaseURL() + '/chat/completions', {
+      const res = await guard(fetch(baseURL + '/chat/completions', {
         method: 'POST',
         headers: headers(),
         body: JSON.stringify(body),
         signal: ac.signal,
-      })
+      }))
       if (!res.ok) {
         const detail = await res.text().catch(() => '')
         throw new Error('LLM HTTP ' + res.status + (detail ? '：' + detail.slice(0, 300) : ''))
       }
       const contentType = String(res.headers.get('content-type') || '')
       if (!contentType.includes('text/event-stream')) {
-        const data = await res.json().catch(() => null)
-        checkLimit(data)
-        const text = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content
-        if (typeof text === 'string' && text) yield { type: 'text-delta', text }
+        const raw = await guard(res.text())
+        let data
+        try { data = JSON.parse(raw) } catch { throw new Error('LLM 响应不是有效 JSON') }
+        const text = completionText(data)
+        if (text) yield { type: 'text-delta', text }
         return
       }
-      const reader = res.body.getReader()
+      reader = res.body.getReader()
       const decoder = new TextDecoder()
       let buffer = ''
       while (true) {
-        const { value, done } = await reader.read()
+        armIdle()
+        let read
+        try {
+          read = await guard(reader.read())
+        } finally {
+          clearIdle()
+        }
+        const { value, done } = read
         buffer += done ? decoder.decode() : decoder.decode(value, { stream: true })
         let boundary
         while ((boundary = /\r?\n\r?\n|\r\r/.exec(buffer))) {
@@ -367,7 +494,11 @@ export function createLlmClient(config = loadLlmConfig()) {
       }
     } finally {
       clearTimeout(timer)
+      clearIdle()
       if (request.signal) request.signal.removeEventListener('abort', onAbort)
+      if (reader) {
+        try { await reader.cancel() } catch { /* 连接已结束或已取消 */ }
+      }
     }
   }
 
@@ -377,11 +508,14 @@ export function createLlmClient(config = loadLlmConfig()) {
     get model() { return current.model },
     listProviders: () => [{ id: current.provider, models: [{ id: current.model }] }],
     updateConfig(next = {}) {
+      const baseURL = normalizeBaseURL(next.baseURL !== undefined ? next.baseURL : current.baseURL)
       current = {
-        baseURL: normalizeBaseURL(next.baseURL !== undefined ? next.baseURL : current.baseURL) || MAGPIE_BASE_URL,
+        baseURL,
         apiKey: next.apiKey !== undefined ? String(next.apiKey || '') : current.apiKey,
         model: next.model !== undefined ? String(next.model || '') : current.model,
-        provider: next.provider !== undefined ? String(next.provider || 'custom') : current.provider,
+        provider: next.provider !== undefined
+          ? String(next.provider || (baseURL ? 'custom' : 'none'))
+          : (current.provider === 'none' && baseURL ? 'custom' : current.provider),
       }
       return { ...current }
     },
