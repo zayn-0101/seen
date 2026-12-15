@@ -1066,7 +1066,7 @@
 
 ## 2026-12-15 · Track A 第一性原理评审全链路验收
 
-- 本轮按 `docs/evolution-execution-plan.md` 只执行 Track A，基线为 `main` 的 `32be22a`；`evolution/track-a` 共 51 个提交，92 个文件，+15,675/−1,473 行。Track B（E1–E6）未进入；未推送、未公开发版、未升级已安装应用，也未对真实库执行写入或迁移。
+- 本轮按 `docs/evolution-execution-plan.md` 只执行 Track A，基线为 `main` 的 `32be22a`；`evolution/track-a` 共 52 个提交，92 个文件，+15,675/−1,473 行。Track B（E1–E6）未进入；未推送、未公开发版、未升级已安装应用，也未对真实库执行写入或迁移。
 - Wave 1–3 依次完成契约冻结、采集/字幕/转写加固、分源文本与长视频、笔记元数据与卡片解析、存储事务与任务队列、LLM 配置与健康、检索证据与稳定卡片身份、复测与用量账本、菜单栏剪贴板快捕。测试由基线 589 项增至 775 项；Wave 1–4 各波合流后语法检查分别覆盖 178/179/180/184 个文件，`menubar/build.sh` 均通过。
 - Wave 4 新增 12 项验收测试（`core/test/w4-concurrency-acceptance.test.js`、`w4-grounding-privacy.test.js`、`w4-storage-acceptance.test.js`）和隔离基准 `scripts/benchmark-storage.mjs`，并同步 `docs/architecture.md`、`docs/contracts.md`、`docs/acceptance.md` 与 `README.md`。
 
@@ -1077,7 +1077,7 @@
 3. **并发与取消：通过。** 慢整理/总结阻塞时评分 `hard` 与手写反思仍成功，释放后保留最新评分与手写区。总结阶段外部修改受管正文时返回 `ok:false`、`outcome:'recovery-required'`、`code:'note-changed'`，保留外部编辑和手写区，无新摘要、`saved` 事件或历史变化。`preparing` 与 `summarizing` 阶段取消均穿透 `AbortSignal`；取消后无迟到写入、无历史、无 `saved`，备用模型调用为 0。既有 `controller.test.js` 的排队/准备/待提交取消与 `committing` 拒绝取消也通过。
 4. **向后兼容：通过。** 旧 `operationId` 的 6 元素摘要重试、旧格式笔记、旧模板与扁平目录、旧卡含 `std::vector` 和多行 `?`、改题后旧历史退出当前牌组、同源多篇归属均有回归并通过。`w1-3-hardening.test.js` 与 `storage.test.js` 覆盖，整套 775 项无跳过。
 5. **接地反例：通过。** 既有 `grounding.test.js` 覆盖 `1.5%` 与 `百分之十五`、组别交换、方向相反、校对改数不能自证；`proofread.test.js` 拒绝 `1.5% → 15%` 的数字改写。新增 `w4-grounding-privacy.test.js` 验证 `reviewCards` 的错数字、错方向、错组别与校对改数卡全部被过滤并记 `dropped.claims='card'`；真实 `apply` 的 `repair(cards)` 只留好卡并保留手写区和私人回顾；模板坏项被拦截，坏模板不进入渲染。
-6. **隐私零泄漏：通过。** 新增用例在分类、总结、问答/对照输入埋入手写区和带个人想法的回顾 canary，`ctx.llm.stream` 请求中出现次数为 0；学习档案白名单导出中的禁止字段、手写区、个人回顾为 0。真实 `apply` 的 `poll.log` 在 fake yt-dlp 写出 `SESSDATA` 测试 cookie、模型服务确认 Bearer 头实际发送后，仍只出现 `bili cookie=ok`，Cookie 与 API Key canary 均为 0。既有 `ask.test.js`、`learning-safety.test.js` 的同类断言继续通过。
+6. **隐私零泄漏：通过（按下列已验证范围；对照模式没有专门 canary 测试，未单独验证）。** 新增 `w4-grounding-privacy.test.js` 只在真实 `apply` 的 `repair(cards)` 模型请求中埋入手写区和带个人想法的回顾 canary，断言 `ctx.llm.stream` 请求中出现次数为 0；该文件另验证学习档案白名单导出中的禁止字段、手写区、个人回顾为 0。真实 `apply` 的 `poll.log` 在 fake yt-dlp 写出 `SESSDATA` 测试 cookie、模型服务确认 Bearer 头实际发送后，仍只出现 `bili cookie=ok`，Cookie 与 API Key canary 均为 0。W3 `ask.test.js` 覆盖 `retrieve` / `ask` 的模型材料不含手写区与个人回顾；基线 `learning-safety.test.js` 覆盖分类、总结、问答与 recap 路径。本条不将新增用例计作分类、总结、问答或对照覆盖。
 7. **性能基准：通过。** 隔离合成库通过真实 `apply` 与 `api.study.write('grade')` 端到端测量 40 次，阈值 500ms：
    | 规模 | 笔记/卡/字幕/Markdown | P50 | P95 | 最大 | 档案卷 | 原笔记变更 |
    |---|---|---:|---:|---:|---:|---:|
