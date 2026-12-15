@@ -3,15 +3,13 @@ import { writeVaultText, readVaultText } from './obsidian.js'
 import { parseNoteMarkdown } from './note-check.js'
 import { manualNoteLinkTarget } from './paths.js'
 import { dateKey } from './review-schedule.js'
+import { patchSeenMeta } from './note-meta.js'
 
 const MANUAL = /<!-- MANUAL:START -->([\s\S]*?)<!-- MANUAL:END -->/
-const META = /<!-- seen-meta\s*\n([\s\S]*?)\n-->/
 function patchMeta(text, patch) {
-  if (!META.test(text)) throw new Error('旧格式不支持此操作，未修改笔记')
-  return text.replace(
-    META,
-    (_, json) => '<!-- seen-meta\n' + JSON.stringify({ ...JSON.parse(json), ...patch }, null, 2) + '\n-->'
-  )
+  const result = patchSeenMeta(text, patch)
+  if (!result.ok) throw new Error(result.message)
+  return result.text
 }
 
 export function reflection(text, value) {

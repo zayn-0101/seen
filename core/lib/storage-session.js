@@ -10,6 +10,12 @@ import { storageIO } from './storage-io.js'
 import { encode } from './learning-archive.js'
 import { advance, append, initialize, operation, readJournal, transfer } from './learning-journal.js'
 
+// 前台采样是纯运行态信息：不参与换机档案，也不参与启用前的业务状态一致性比较。
+function businessState(value) {
+  const { lastForeground, ...rest } = value
+  return rest
+}
+
 export function storageSession({ config, state, persistState, protect, busy, disabled, recoverEdits }) {
   const io = storageIO(config)
   let mode = 'legacy', journal, offer
@@ -35,7 +41,9 @@ export function storageSession({ config, state, persistState, protect, busy, dis
     const subjects = structuredClone(source.subjects)
     for (const group of Object.values(subjects))
       group.videos = group.videos.map(row => ({ ...local.get(noteKey(row)), ...row }))
-    const seen = Object.fromEntries(Object.entries(state.seen).filter(([, item]) => !item?.notePath && !item?.ignored))
+    // title: 忽略只属于本机状态，不进入可移植档案；其他设备的档案不会覆盖它们。
+    const seen = Object.fromEntries(Object.entries(state.seen).filter(([key, item]) =>
+      key.startsWith('title:') || (!item?.notePath && !item?.ignored)))
     Object.assign(state, { subjects, seen: { ...seen, ...source.seen }, learning: source.learning,
       subjectAliases: source.subjectAliases, subjectMerge: source.subjectMerge, removed: source.removed,
       libraryId: current.libraryId })
@@ -99,7 +107,7 @@ export function storageSession({ config, state, persistState, protect, busy, dis
         throw new Error('资料未通过恢复预演或检查期间发生变化，请重新检查')
       if (action === 'enable') {
         const local = loadState(join(config.stateDir, 'state.json'), { strict: true })
-        if (!isDeepStrictEqual(local, JSON.parse(JSON.stringify(state)))) throw new Error('本机状态有变动，请重新检查')
+        if (!isDeepStrictEqual(businessState(local), businessState(JSON.parse(JSON.stringify(state))))) throw new Error('本机状态有变动，请重新检查')
       } else if (journal.parts.get(io.path) !== before.data.parts.get(io.path)) throw new Error('清单已改变，请重新启动')
       checkAction(action)
       const token = randomUUID()

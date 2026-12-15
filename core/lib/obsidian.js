@@ -23,6 +23,7 @@ import { videoIdentity } from './source.js'
 import { extractPage } from './bilibili.js'
 import { TRANSCRIPT_DIR, conceptPageRelPath, manualNoteRelPath, normalizeNoteLayout, topicPageRelPath, transcriptNoteRelPath, videoNoteRelPath, weeklyReviewRelPath } from './paths.js'
 import { splitFrontmatter } from './note-check.js'
+import { parseSeenMeta, readSeenMeta, serializeSeenMeta } from './note-meta.js'
 import { transcriptNoteOwner } from './transcript-note.js'
 import { VAULT_IO_TIMEOUT_MS, createVaultQueue, withVaultTimeout } from './vault-access.js'
 import {
@@ -54,18 +55,6 @@ const DEFAULT_NOTE_ROOT = '视频笔记'
 const DEFAULT_SUBJECT = '未分类'
 const OVERVIEW_FILENAME = '总览.md'
 const OBSIDIAN_CLI_CANDIDATES = ['/opt/homebrew/bin/obsidian-cli', '/usr/local/bin/obsidian-cli']
-
-/** v5 笔记把内部字段收在文末的 seen-meta 注释里。 */
-function parseSeenMeta(text) {
-  const match = String(text ?? '').match(/<!--\s*seen-meta\s*\n([\s\S]*?)\n-->/)
-  if (!match) return null
-  try {
-    const meta = JSON.parse(match[1])
-    return meta && typeof meta === 'object' ? meta : null
-  } catch {
-    return null
-  }
-}
 
 /** 当前生效的 vault 守卫（由引擎注入）；没有守卫时按可访问处理。 */
 let activeGuard = null
@@ -599,20 +588,17 @@ export function updateNoteReview({ vaultPath, notePath, review } = {}) {
       if (error?.code === 'ENOENT') return { ok: false, error: '笔记不存在：' + relPath }
       throw error
     }
-    const seenMatch = markdown.match(/(<!--\s*seen-meta\s*\n)([\s\S]*?)(\n-->)/)
-    if (seenMatch) {
-      try {
-        const seen = JSON.parse(seenMatch[2])
-        if (seen && typeof seen === 'object') {
-          seen.review = review && typeof review === 'object' ? review : {}
-          const nextSeen = seenMatch[1] + JSON.stringify(seen, null, 2) + seenMatch[3]
-          const next = markdown.slice(0, seenMatch.index) + nextSeen + markdown.slice(seenMatch.index + seenMatch[0].length)
-          await atomicWrite({ vaultPath, relPath, content: next })
-          return { ok: true, relPath }
-        }
-      } catch {
-        // 隐藏元数据坏了，退回旧版 frontmatter 写法
+    const seenInfo = readSeenMeta(markdown)
+    if (seenInfo.found) {
+      // 已识别的 v5 笔记只写 seen-meta。解析失败不退回 frontmatter；写盘错误直接向上传播。
+      if (!seenInfo.ok) return { ok: false, code: 'seen-meta-invalid', error: 'seen-meta 无法解析，未修改笔记' }
+      const seen = {
+        ...seenInfo.meta,
+        review: review && typeof review === 'object' ? review : {},
       }
+      const next = markdown.slice(0, seenInfo.start) + serializeSeenMeta(seen) + markdown.slice(seenInfo.end)
+      await atomicWrite({ vaultPath, relPath, content: next })
+      return { ok: true, relPath }
     }
     const match = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---/)
     if (!match) return { ok: false, error: '笔记没有 frontmatter：' + relPath }
@@ -751,9 +737,18 @@ export function writeWeeklyReview({ vaultPath, noteRoot, label, markdown } = {})
   const root = normalizeNoteRoot(noteRoot)
   const relPath = toPosix(weeklyReviewRelPath({ noteRoot: root, label }))
   return runVault(async () => {
-    if (await vaultPathExists(vaultPath, relPath)) return { ok: true, skipped: true, relPath, absPath: absoluteFromRel(vaultPath, relPath) }
+    if (await vaultPathExists(vaultPath, relPath)) {
+      return {
+        ok: true,
+        skipped: true,
+        exists: true,
+        message: '回顾原件已存在，请打开原件，或另存为新版本。',
+        relPath,
+        absPath: absoluteFromRel(vaultPath, relPath),
+      }
+    }
     await atomicWrite({ vaultPath, relPath, content: markdown })
-    return { ok: true, skipped: false, relPath, absPath: absoluteFromRel(vaultPath, relPath) }
+    return { ok: true, skipped: false, exists: false, relPath, absPath: absoluteFromRel(vaultPath, relPath) }
   })
 }
 

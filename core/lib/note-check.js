@@ -12,15 +12,17 @@
 import { conceptKey } from './concept.js'
 import { CONTENT_TYPES } from './note-content.js'
 import { TAG_TYPES } from './tags.js'
+import { parseSeenMeta } from './note-meta.js'
+import { parseClock } from './timestamps.js'
+import { MANUAL_START, MANUAL_END } from './note-sections.js'
+
+export { MANUAL_START, MANUAL_END } from './note-sections.js'
 
 /** 当前笔记版式版本；缺失视为 0.3 之前的旧格式，结构缺失只算警告。 */
 export const NOTE_FORMAT = 4
 
 /** v5 笔记版式；中文属性 + 文末 seen-meta。 */
 export const NOTE_FORMAT_V5 = 5
-
-export const MANUAL_START = '<!-- MANUAL:START -->'
-export const MANUAL_END = '<!-- MANUAL:END -->'
 
 const SECTION_ORDER = [
   '视频信息',
@@ -98,13 +100,9 @@ export function splitFrontmatter(markdown) {
   return { frontmatter: match[1], body: text.slice(match[0].length) }
 }
 
-/** mm:ss / hh:mm:ss → 秒。 */
+/** mm:ss / hh:mm:ss → 秒；非法时间按旧口径返回 0，真正解析走 timestamps.parseClock。 */
 export function clockSeconds(value) {
-  const parts = String(value ?? '').trim().split(':').map((item) => Number(item))
-  if (parts.some((item) => !Number.isFinite(item))) return 0
-  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2]
-  if (parts.length === 2) return parts[0] * 60 + parts[1]
-  return 0
+  return parseClock(value) ?? 0
 }
 
 /** 解析一篇笔记：frontmatter 关键字段 + 各区块正文。 */
@@ -127,15 +125,9 @@ export function parseNoteMarkdown(markdown) {
     }
   }
 
-  const seenMetaMatch = body.match(/<!--\s*seen-meta\s*\n([\s\S]*?)\n-->/)
-  if (seenMetaMatch) {
-    try {
-      const seenMeta = JSON.parse(seenMetaMatch[1])
-      if (seenMeta && typeof seenMeta === 'object') Object.assign(meta, seenMeta)
-    } catch {
-      // 隐藏元数据坏了不阻塞结构检查；正文仍可继续解析
-    }
-  }
+  // 隐藏元数据坏了不阻塞结构检查；正文仍可继续解析
+  const seenMeta = parseSeenMeta(body)
+  if (seenMeta) Object.assign(meta, seenMeta)
 
   const lines = body.split(/\r?\n/)
   const sections = []
@@ -448,7 +440,8 @@ export function checkNoteLinks(note, { exists = () => true, selfPath = '' } = {}
 /** 检查索引页里所有 [[双链]] 目标是否存在。 */
 export function checkIndexLinks(markdown, { exists = () => true } = {}) {
   const findings = []
-  for (const match of String(markdown ?? '').matchAll(/\[\[([^\]|#\\]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]/g)) {
+  // 表格里的 [[路径\|别名]] 也要受检：别名分隔符允许前置表格转义反斜杠。
+  for (const match of String(markdown ?? '').matchAll(/\[\[([^\]|#\\]+)(?:#[^\]|]*)?(?:\\?\|[^\]]*)?\]\]/g)) {
     const path = cleanInline(match[1]).replace(/\\/g, '/')
     if (!path) continue
     const rel = path.endsWith('.md') ? path : path + '.md'
