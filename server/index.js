@@ -9,6 +9,7 @@ import { createServer } from 'node:http'
 import { readFile, stat } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { basename, join, dirname, extname, normalize, relative } from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { execFile, spawn } from 'node:child_process'
@@ -28,7 +29,7 @@ import {
 } from './notification.js'
 import { buildWeeklyReview } from '../core/lib/review.js'
 import { readRegistered } from '../core/lib/note-versions.js'
-import { writeWeeklyReview } from '../core/lib/obsidian.js'
+import { normalizeNoteLayout } from '../core/lib/paths.js'
 import { VAULT_HINT, probeVaultAccess } from '../core/lib/vault-access.js'
 import { buildConceptIndex } from '../core/lib/concept.js'
 import { buildTagIndex } from '../core/lib/tags.js'
@@ -195,7 +196,59 @@ let llmConfig = resolvedLlm.config
 let llmSource = llmConfig.model ? resolvedLlm.source : 'none'
 llm.updateConfig(llmConfig)
 engine.setModel({ provider: llmSource === 'none' ? null : llmConfig.provider, model: llmConfig.model || null, fallbackModel: llmConfig.fallbackModel })
-let llmHealth = recoveryMode() ? { ok: false, detail: '恢复检查期间暂停联网' } : await llm.health()
+function normalizeHealth(health = {}) {
+  const modelsEndpointAvailable = Boolean(health.modelsEndpointAvailable ?? health.ok)
+  const modelUsable = health.modelUsable === true
+  const ok = health.ok !== undefined ? Boolean(health.ok) : Boolean(modelUsable || modelsEndpointAvailable)
+  return {
+    ok,
+    configured: Boolean(health.configured),
+    reachable: Boolean(health.reachable),
+    modelUsable,
+    modelsEndpointAvailable,
+    checkedAt: Number(health.checkedAt) || Date.now(),
+    detail: String(health.detail || ''),
+    ...(Array.isArray(health.models) ? { models: health.models } : {}),
+    ...(health.latency !== undefined ? { latency: health.latency } : {}),
+  }
+}
+
+// 广播给所有客户端的健康摘要：不含 baseURL、密钥、模型清单等细节。
+function safeHealth(health = {}) {
+  const normalized = normalizeHealth(health)
+  return {
+    ok: normalized.ok,
+    configured: normalized.configured,
+    reachable: normalized.reachable,
+    modelUsable: normalized.modelUsable,
+    modelsEndpointAvailable: normalized.modelsEndpointAvailable,
+    checkedAt: normalized.checkedAt,
+    detail: normalized.detail,
+  }
+}
+
+function combineLlmHealth(tested, health, saved) {
+  const modelUsable = Boolean(tested?.ok)
+  const modelsEndpointAvailable = Boolean(health?.modelsEndpointAvailable)
+  const reachable = Boolean(modelUsable || health?.reachable || tested?.reachable)
+  const configured = Boolean(saved?.baseURL && saved?.model)
+  const detail = modelUsable ? '连接正常' : String(tested?.detail || health?.detail || '模型不可用')
+  return normalizeHealth({
+    ok: modelUsable,
+    configured,
+    reachable,
+    modelUsable,
+    modelsEndpointAvailable,
+    checkedAt: Date.now(),
+    detail,
+    ...(Array.isArray(health?.models) ? { models: health.models } : {}),
+    ...(tested?.latency !== undefined ? { latency: tested.latency } : {}),
+  })
+}
+
+let llmHealth = recoveryMode()
+  ? normalizeHealth({ ok: false, configured: Boolean(llmConfig.baseURL && llmConfig.model), reachable: false, modelUsable: false, modelsEndpointAvailable: false, checkedAt: Date.now(), detail: '恢复检查期间暂停联网' })
+  : normalizeHealth(await llm.health())
 
 const sseClients = new Set()
 
@@ -204,6 +257,32 @@ function broadcast(event) {
   for (const client of sseClients) {
     try { client.write(payload) } catch { sseClients.delete(client) }
   }
+}
+
+// 依赖安装的结构化事件：running → succeeded / failed / cancelled。
+function broadcastInstall(jobId, kind, model, state, { percent = null, message = '' } = {}) {
+  broadcast({
+    type: 'install',
+    data: { jobId, kind, model, state, percent, message },
+    at: Date.now(),
+  })
+}
+
+function installFailureState(error) {
+  const message = String(error?.message || error || '')
+  return error?.code === 'CANCELLED' || error?.name === 'AbortError' || /cancel|取消/i.test(message)
+    ? 'cancelled'
+    : 'failed'
+}
+
+function progressPercent(progress) {
+  return typeof progress?.percent === 'number' && Number.isFinite(progress.percent) ? progress.percent : null
+}
+
+async function broadcastSnapshotQuietly() {
+  try {
+    broadcast({ type: 'snapshot', data: await snapshot(), at: Date.now() })
+  } catch { /* 快照失败不改变安装终态 */ }
 }
 
 const notifier = createNotifier({ enabled: process.env.SEEN_DISABLE_NOTIFY !== '1' })
@@ -371,8 +450,9 @@ async function snapshot() {
     status: { ...data.status, lastForeground },
     update: updateInfo.available ? { ...updateInfo, current: APP_VERSION } : null,
     llm: {
-      ok: llmHealth.ok,
-      detail: llmHealth.detail,
+      ...normalizeHealth(llmHealth),
+      ok: Boolean(llmHealth.ok),
+      detail: String(llmHealth.detail || ''),
       model: llm.model,
       baseURL: llm.baseURL,
       provider: llm.id,
@@ -382,6 +462,21 @@ async function snapshot() {
       mnemonAvailable,
       enableMnemon: mnemonEnabled(),
     },
+  }
+}
+
+// 菜单栏与 SSE ?view=menubar 共用的精简快照，避免大库首包超过 1MB 被客户端反复断开。
+async function menubarSnapshot() {
+  return {
+    status: await engine.getStatus({ compact: true }),
+    llm: {
+      ...safeHealth(llmHealth),
+      configured: llmSource !== 'none',
+      model: llm.model,
+      provider: llm.id,
+      source: llmSource,
+    },
+    appearance: menuAppearance(ui.appearance),
   }
 }
 
@@ -440,6 +535,15 @@ function keyForEndpoint(baseURL, supplied, current) {
   const normalize = (value) => String(value || '').trim().replace(/\/+$/, '')
   const target = normalize(baseURL)
   return target && target === normalize(current?.baseURL) ? String(current?.apiKey || '') : ''
+}
+
+function isHttpBaseURL(value) {
+  try {
+    const parsed = new URL(String(value || '').trim())
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname)
+  } catch {
+    return false
+  }
 }
 
 const studyReads = new Map([
@@ -564,11 +668,7 @@ const server = createServer(async (req, res) => {
 
     if (pathname === '/api/status' && req.method === 'GET') {
       if (url.searchParams.get('view') === 'menubar') {
-        return json(res, 200, {
-          status: await engine.getStatus({ compact: true }),
-          llm: { configured: llmSource !== 'none' },
-          appearance: menuAppearance(ui.appearance),
-        })
+        return json(res, 200, await menubarSnapshot())
       }
       return json(res, 200, await snapshot())
     }
@@ -654,32 +754,70 @@ const server = createServer(async (req, res) => {
 
     if (pathname === '/api/config' && req.method === 'POST') {
       const body = await readBody(req)
-      let message = ''
+      const before = engine.getConfig()
+      const beforeUi = {
+        pollIntervalMs: ui.pollIntervalMs,
+        noteLayout: ui.noteLayout,
+        started: ui.started,
+        editorPass: ui.editorPass,
+      }
+      // 先全量校验，再应用，任何字段不通过都不会留下半成功的内存状态。
+      const patch = {}
       if (body.pollIntervalMs !== undefined) {
-        const result = engine.setPollInterval(body.pollIntervalMs)
-        if (!result.ok) return json(res, 400, { error: result.message })
-        ui.pollIntervalMs = result.pollIntervalMs
-        message = result.message
+        const value = Math.floor(Number(body.pollIntervalMs))
+        if (!Number.isFinite(value) || value < 2000 || value > 600000) {
+          return json(res, 400, { error: '轮询间隔需在 2 秒到 10 分钟之间' })
+        }
+        patch.pollIntervalMs = value
       }
-      if (body.noteLayout !== undefined) {
-        const result = engine.setNoteLayout(body.noteLayout)
-        if (!result.ok) return json(res, 400, { error: result.message })
-        ui.noteLayout = result.noteLayout
-        message = result.message
-      }
+      if (body.noteLayout !== undefined) patch.noteLayout = normalizeNoteLayout(body.noteLayout)
       if (body.started !== undefined) {
-        const result = body.started ? engine.start() : engine.stop()
-        if (!result.ok) return json(res, 409, { error: result.message })
-        ui.started = Boolean(body.started)
-        message = result.message
+        if (body.started && !before.enabled && !before.polling) {
+          return json(res, 409, { error: 'Agent 未启用（config.enabled=false）' })
+        }
+        patch.started = Boolean(body.started)
       }
-      if (body.editorPass !== undefined) {
-        const result = engine.setEditorPass(body.editorPass)
-        if (!result.ok) return json(res, 400, { error: result.message })
-        ui.editorPass = result.editorPass
-        message = result.message
+      if (body.editorPass !== undefined) patch.editorPass = Boolean(body.editorPass)
+
+      const rollback = () => {
+        try { if (before.polling) engine.start() } catch { /* 尽力恢复 */ }
+        try { engine.setPollInterval(before.pollIntervalMs) } catch { /* 尽力恢复 */ }
+        try { engine.setNoteLayout(before.noteLayout) } catch { /* 尽力恢复 */ }
+        try { engine.setEditorPass(Boolean(before.editorPass)) } catch { /* 尽力恢复 */ }
+        try { if (!before.polling) engine.stop() } catch { /* 尽力恢复 */ }
+        Object.assign(ui, beforeUi)
       }
-      saveUi()
+      let message = ''
+      try {
+        if (patch.pollIntervalMs !== undefined) {
+          const result = engine.setPollInterval(patch.pollIntervalMs)
+          if (!result.ok) { rollback(); return json(res, 400, { error: result.message }) }
+          ui.pollIntervalMs = result.pollIntervalMs
+          message = result.message
+        }
+        if (patch.noteLayout !== undefined) {
+          const result = engine.setNoteLayout(patch.noteLayout)
+          if (!result.ok) { rollback(); return json(res, 400, { error: result.message }) }
+          ui.noteLayout = result.noteLayout
+          message = result.message
+        }
+        if (patch.started !== undefined) {
+          const result = patch.started ? engine.start() : engine.stop()
+          if (!result.ok) { rollback(); return json(res, 409, { error: result.message }) }
+          ui.started = patch.started
+          message = result.message
+        }
+        if (patch.editorPass !== undefined) {
+          const result = engine.setEditorPass(patch.editorPass)
+          if (!result.ok) { rollback(); return json(res, 400, { error: result.message }) }
+          ui.editorPass = result.editorPass
+          message = result.message
+        }
+        saveUi()
+      } catch (error) {
+        rollback()
+        throw error
+      }
       const data = await snapshot()
       return json(res, 200, { ok: true, message, ...data })
     }
@@ -826,34 +964,37 @@ const server = createServer(async (req, res) => {
       return json(res, 200, await check.execute({}))
     }
 
-    // 用户点「安装 whisper-cli」后才会执行，属于显式授权；进度通过 SSE progress 事件推送。
+    // 用户点「安装 whisper-cli」后才会执行，属于显式授权；进度通过结构化 SSE install 事件推送。
     if (pathname === '/api/install/whisper-cli' && req.method === 'POST') {
       if (installingWhisperCli) return json(res, 409, { ok: false, error: '正在安装 whisper-cli，请稍候' })
       installingWhisperCli = true
+      const jobId = randomUUID()
       log('开始安装 whisper-cli：brew install whisper.cpp')
+      broadcastInstall(jobId, 'whisper-cli', null, 'running', { message: 'whisper-cli：准备安装' })
       installWhisperCli({
-        onProgress: (progress) => broadcast({
-          type: 'progress',
-          data: { stage: 'install', message: 'whisper-cli：' + (progress.message || '') },
-          at: Date.now(),
+        onProgress: (progress) => broadcastInstall(jobId, 'whisper-cli', null, 'running', {
+          percent: progressPercent(progress),
+          message: 'whisper-cli：' + (progress?.message || ''),
         }),
-      }).then((result) => {
+      }).then(async (result) => {
         log('whisper-cli 安装' + (result.ok ? '完成：' + result.path : '失败：' + result.error))
-        broadcast({
-          type: 'progress',
-          data: {
-            stage: 'install',
-            message: result.ok ? 'whisper-cli 安装完成，可以重新诊断' : 'whisper-cli 安装失败：' + (result.error || '未知原因'),
-          },
-          at: Date.now(),
+        broadcastInstall(jobId, 'whisper-cli', null, result.ok ? 'succeeded' : 'failed', {
+          percent: result.ok ? 100 : null,
+          message: result.ok ? 'whisper-cli 安装完成，可以重新诊断' : 'whisper-cli 安装失败：' + (result.error || '未知原因'),
         })
-        return snapshot().then((data) => broadcast({ type: 'snapshot', data, at: Date.now() }))
-      }).catch((error) => {
-        log('whisper-cli 安装异常：' + (error?.message || error))
+        await broadcastSnapshotQuietly()
+      }).catch(async (error) => {
+        const detail = String(error?.message || error || '未知原因')
+        const state = installFailureState(error)
+        log(state === 'cancelled' ? 'whisper-cli 安装已取消：' + detail : 'whisper-cli 安装异常：' + detail)
+        broadcastInstall(jobId, 'whisper-cli', null, state, {
+          message: 'whisper-cli ' + (state === 'cancelled' ? '安装已取消：' : '安装失败：') + detail,
+        })
+        await broadcastSnapshotQuietly()
       }).finally(() => {
         installingWhisperCli = false
       })
-      return json(res, 202, { ok: true, message: '已开始安装 whisper-cli（brew install whisper.cpp），进度会显示在面板上' })
+      return json(res, 202, { ok: true, jobId, message: '已开始安装 whisper-cli（brew install whisper.cpp），进度会显示在面板上' })
     }
 
     // 转写模型的可选清单与当前状态（面板缺模型时按推荐顺序展示）
@@ -864,7 +1005,7 @@ const server = createServer(async (req, res) => {
       })
     }
 
-    // 用户点「下载」后才会执行，进度通过 SSE progress 事件推送。
+    // 用户点「下载」后才会执行，进度通过结构化 SSE install 事件推送。
     if (pathname === '/api/install/whisper-model' && req.method === 'POST') {
       const body = await readBody(req)
       const modelId = String(body?.model || '').trim()
@@ -872,36 +1013,42 @@ const server = createServer(async (req, res) => {
       if (!entry) return json(res, 400, { ok: false, error: '不支持的模型：' + (modelId || '（空）') })
       if (installingWhisperModel) return json(res, 409, { ok: false, error: '已有模型正在下载，请稍候' })
       installingWhisperModel = true
+      const jobId = randomUUID()
       log('开始下载 Whisper 模型：' + entry.id + '（' + entry.sizeMb + 'MB）')
+      broadcastInstall(jobId, 'whisper-model', entry.id, 'running', {
+        message: 'Whisper 模型：开始下载 ' + entry.label + '（' + entry.sizeMb + 'MB）',
+      })
       installWhisperModel({
         model: entry.id,
-        onProgress: (progress) => broadcast({
-          type: 'progress',
-          data: { stage: 'install', message: 'Whisper 模型：' + (progress.message || ''), percent: progress.percent ?? null },
-          at: Date.now(),
+        onProgress: (progress) => broadcastInstall(jobId, 'whisper-model', entry.id, 'running', {
+          percent: progressPercent(progress),
+          message: 'Whisper 模型：' + (progress?.message || ''),
         }),
-      }).then((result) => {
+      }).then(async (result) => {
         log('Whisper 模型' + (result.ok ? '下载完成：' + result.path : '下载失败：' + result.error))
-        broadcast({
-          type: 'progress',
-          data: {
-            stage: 'install',
-            message: result.ok
-              ? 'Whisper 模型下载完成（' + entry.label + '），可以重新诊断'
-              : 'Whisper 模型下载失败：' + (result.error || '未知原因'),
-          },
-          at: Date.now(),
+        broadcastInstall(jobId, 'whisper-model', entry.id, result.ok ? 'succeeded' : 'failed', {
+          percent: result.ok ? 100 : null,
+          message: result.ok
+            ? 'Whisper 模型下载完成（' + entry.label + '），可以重新诊断'
+            : 'Whisper 模型下载失败：' + (result.error || '未知原因'),
         })
-        return snapshot().then((data) => broadcast({ type: 'snapshot', data, at: Date.now() }))
-      }).catch((error) => {
-        log('Whisper 模型下载异常：' + (error?.message || error))
+        await broadcastSnapshotQuietly()
+      }).catch(async (error) => {
+        const detail = String(error?.message || error || '未知原因')
+        const state = installFailureState(error)
+        log(state === 'cancelled' ? 'Whisper 模型下载已取消：' + detail : 'Whisper 模型下载异常：' + detail)
+        broadcastInstall(jobId, 'whisper-model', entry.id, state, {
+          message: 'Whisper 模型' + (state === 'cancelled' ? '下载已取消：' : '下载失败：') + detail,
+        })
+        await broadcastSnapshotQuietly()
       }).finally(() => {
         installingWhisperModel = false
       })
-      return json(res, 202, { ok: true, message: '已开始下载 ' + entry.label + '（' + entry.sizeMb + 'MB），进度会显示在面板上' })
+      return json(res, 202, { ok: true, jobId, message: '已开始下载 ' + entry.label + '（' + entry.sizeMb + 'MB），进度会显示在面板上' })
     }
 
     if (pathname === '/api/events' && req.method === 'GET') {
+      const menubarView = url.searchParams.get('view') === 'menubar'
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache',
@@ -910,16 +1057,36 @@ const server = createServer(async (req, res) => {
       })
       res.write(': connected\n\n')
       sseClients.add(res)
-      try {
-        res.write('data: ' + JSON.stringify({ type: 'snapshot', data: await snapshot(), at: Date.now() }) + '\n\n')
-      } catch { /* 忽略 */ }
-      const keepAlive = setInterval(() => {
-        try { res.write(': ping\n\n') } catch { /* 忽略 */ }
-      }, 15000)
-      req.on('close', () => {
-        clearInterval(keepAlive)
+      let keepAlive = null
+      let cleaned = false
+      function cleanup() {
+        if (cleaned) return
+        cleaned = true
+        if (keepAlive) { clearInterval(keepAlive); keepAlive = null }
         sseClients.delete(res)
-      })
+        res.off('close', cleanup)
+        res.off('error', onError)
+        req.off('close', cleanup)
+      }
+      function onError() { cleanup() }
+      // 先挂清理监听，再等待异步快照：客户端提前断开也不会留下 interval 或幽灵订阅。
+      res.on('close', cleanup)
+      res.on('error', onError)
+      req.on('close', cleanup)
+      try {
+        const data = menubarView ? await menubarSnapshot() : await snapshot()
+        if (cleaned || res.destroyed || res.writableEnded) { cleanup(); return }
+        res.write('data: ' + JSON.stringify({ type: 'snapshot', data, at: Date.now() }) + '\n\n')
+      } catch {
+        cleanup()
+        return
+      }
+      if (cleaned || res.destroyed || res.writableEnded) { cleanup(); return }
+      keepAlive = setInterval(() => {
+        if (cleaned || res.destroyed || res.writableEnded) { cleanup(); return }
+        try { res.write(': ping\n\n') } catch { cleanup() }
+      }, 15000)
+      keepAlive.unref?.()
       return
     }
 
@@ -930,7 +1097,7 @@ const server = createServer(async (req, res) => {
         baseURL: llm.baseURL,
         model: llm.model,
         source: llmSource,
-        health: llmHealth,
+        health: normalizeHealth(llmHealth),
         hasKey: Boolean(llmConfig.apiKey),
         maskedKey: maskKey(llmConfig.apiKey),
         saved: saved ? { provider: saved.provider, baseURL: saved.baseURL, model: saved.model, fallbackModel: saved.fallbackModel, maskedKey: maskKey(saved.apiKey) } : null,
@@ -946,28 +1113,40 @@ const server = createServer(async (req, res) => {
       const body = await readBody(req)
       const providerId = body.provider || ''
       const preset = PROVIDERS.find((item) => item.id === providerId)
-      const baseURL = body.baseURL || (preset ? preset.baseURL : '')
+      const baseURL = String(body.baseURL || (preset ? preset.baseURL : '')).trim()
+      if (!isHttpBaseURL(baseURL)) return json(res, 400, { ok: false, error: '服务地址只支持 http:// 或 https://' })
       const apiKey = keyForEndpoint(baseURL, body.apiKey, llmConfig)
       return json(res, 200, await fetchModels({ baseURL, apiKey }))
     }
 
     if (pathname === '/api/llm/test' && req.method === 'POST') {
       const body = await readBody(req)
-      return json(res, 200, await testLlmConfig({ ...body, apiKey: keyForEndpoint(body.baseURL, body.apiKey, llmConfig) }))
+      const baseURL = String(body.baseURL || '').trim()
+      if (!isHttpBaseURL(baseURL)) return json(res, 400, { ok: false, error: '服务地址只支持 http:// 或 https://' })
+      return json(res, 200, await testLlmConfig({ ...body, baseURL, apiKey: keyForEndpoint(baseURL, body.apiKey, llmConfig) }))
     }
 
     if (pathname === '/api/llm' && req.method === 'POST') {
       const body = await readBody(req)
-      if (!URL.canParse(body.baseURL) || !['http:', 'https:'].includes(new URL(body.baseURL).protocol) || !String(body.model || '').trim()) {
+      const baseURL = String(body.baseURL || '').trim()
+      if (!isHttpBaseURL(baseURL) || !String(body.model || '').trim()) {
         return json(res, 400, { ok: false, error: '请填写有效的服务地址和模型 ID' })
       }
-      const apiKey = keyForEndpoint(body.baseURL, body.apiKey, llmConfig)
-      const saved = saveLlmConfig({ provider: body.provider, baseURL: body.baseURL, apiKey, model: body.model, fallbackModel: body.fallbackModel })
+      const apiKey = keyForEndpoint(baseURL, body.apiKey, llmConfig)
+      const saved = saveLlmConfig({ provider: body.provider, baseURL, apiKey, model: body.model, fallbackModel: body.fallbackModel })
       llmConfig = saved
       llmSource = 'settings'
       llm.updateConfig(saved)
       engine.setModel(saved)
-      llmHealth = { ok: false, detail: '正在检查模型连接' }
+      llmHealth = normalizeHealth({
+        ok: false,
+        configured: true,
+        reachable: false,
+        modelUsable: false,
+        modelsEndpointAvailable: false,
+        checkedAt: Date.now(),
+        detail: '正在检查模型连接',
+      })
       const checks = Promise.all([testLlmConfig(saved), llm.health()])
       let mnemonNote = ''
       if (typeof body.enableMnemon === 'boolean' && canUseMnemon && ui.mnemonEnabled !== body.enableMnemon) {
@@ -976,13 +1155,17 @@ const server = createServer(async (req, res) => {
         engine.setMnemonEnabled(mnemonEnabled())
         mnemonNote = ui.mnemonEnabled ? '今后生成的摘要会写入本机记忆库' : '已关闭写入本机记忆库'
       }
-      const [tested, health] = await checks
-      if (llmConfig === saved) llmHealth = health
+      const [tested, modelsHealth] = await checks
+      const health = combineLlmHealth(tested, modelsHealth, saved)
+      if (llmConfig === saved) {
+        llmHealth = health
+        broadcast({ type: 'llm', data: safeHealth(llmHealth), at: Date.now() })
+      }
       return json(res, 200, {
         ok: tested.ok,
         saved: { provider: saved.provider, baseURL: saved.baseURL, model: saved.model, fallbackModel: saved.fallbackModel, maskedKey: maskKey(saved.apiKey) },
         test: tested,
-        health,
+        health: normalizeHealth(health),
         mnemonNote,
       })
     }
@@ -1049,9 +1232,7 @@ async function ensureLastWeekReview() {
     lastWeek.setDate(lastWeek.getDate() - 7)
     const review = buildWeeklyReview({ videos: engine.getHistory(), now: lastWeek })
     if (review.count === 0) return
-    const written = await writeWeeklyReview({
-      vaultPath: status.vaultPath,
-      noteRoot: status.noteRoot,
+    const written = await engine.saveWeeklyReview({
       label: review.label,
       markdown: review.markdown,
     })

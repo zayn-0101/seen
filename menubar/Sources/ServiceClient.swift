@@ -46,6 +46,10 @@ struct ServiceStatus {
     }
     var pendingCount = 0
     var llmConfigured = true
+    var llmUsable = true
+    var llmModel = ""
+    var llmDetail = ""
+    var llmSource = ""
 }
 
 enum ServiceError: LocalizedError {
@@ -73,7 +77,7 @@ enum API {
     private static func request(path: String, method: String, body: Data?) -> URLRequest {
         var req = URLRequest(url: base.appendingPathComponent(path))
         req.httpMethod = method
-        req.timeoutInterval = 1.5
+        req.timeoutInterval = 4
         if let body {
             req.httpBody = body
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -81,7 +85,7 @@ enum API {
         return req
     }
 
-    static func status(timeout: TimeInterval = 1.5) async throws -> ServiceStatus {
+    static func status(timeout: TimeInterval = 4) async throws -> ServiceStatus {
         var req = request(path: "/api/status", method: "GET", body: nil)
         req.url = req.url?.appending(queryItems: [URLQueryItem(name: "view", value: "menubar")])
         req.timeoutInterval = timeout
@@ -174,6 +178,16 @@ enum API {
         }
         if let llm = root["llm"] as? [String: Any] {
             result.llmConfigured = llm["configured"] as? Bool ?? true
+            result.llmModel = llm["model"] as? String ?? ""
+            result.llmDetail = llm["detail"] as? String ?? ""
+            result.llmSource = llm["source"] as? String ?? ""
+            if let usable = llm["modelUsable"] as? Bool {
+                result.llmUsable = usable
+            } else if let ok = llm["ok"] as? Bool {
+                result.llmUsable = ok && result.llmConfigured
+            } else {
+                result.llmUsable = result.llmConfigured
+            }
         }
         if let subjects = status["subjects"] as? [[String: Any]] {
             result.subjects = subjects.compactMap { item in

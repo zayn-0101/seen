@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import UserNotifications
 
@@ -10,6 +11,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     private var authorized = false
     private var requested = false
     private var pending: [(title: String, subtitle: String, body: String)] = []
+    private var activationObserver: NSObjectProtocol?
 
     private static func statusText(_ status: UNAuthorizationStatus) -> String {
         switch status {
@@ -24,30 +26,47 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     /// 申请通知权限；只在第一次调用时触发系统弹窗。
     func requestAuthorization(_ completion: @escaping (Bool) -> Void) {
-        if requested {
-            completion(authorized)
-            return
-        }
-        requested = true
+        refreshAuthorization(promptIfNeeded: true, completion: completion)
+    }
+
+    /// 系统没有权限变更通知，应用重新激活时主动向系统复查；用户也可能刚在系统设置里改过开关。
+    private func refreshAuthorization(promptIfNeeded: Bool, completion: ((Bool) -> Void)? = nil) {
         let center = UNUserNotificationCenter.current()
         center.delegate = self
-        SeenLog.write("通知权限：开始检查")
         center.getNotificationSettings { [weak self] settings in
-            DispatchQueue.main.async {
-                SeenLog.write("通知权限当前状态：" + Self.statusText(settings.authorizationStatus))
+            DispatchQueue.main.async { [weak self] in
+                guard let self else {
+                    completion?(false)
+                    return
+                }
+                let wasAuthorized = self.authorized
+                let state = Self.statusText(settings.authorizationStatus)
                 switch settings.authorizationStatus {
                 case .authorized, .provisional, .ephemeral:
-                    self?.authorized = true
-                    self?.flushPending()
-                    completion(true)
+                    self.authorized = true
+                    if !wasAuthorized { SeenLog.write("通知权限当前状态：" + state) }
+                    self.flushPending()
+                    completion?(true)
                 case .denied:
-                    SeenLog.write("通知权限已被系统拒绝：请到 系统设置 → 通知 → Seen 手动打开")
-                    completion(false)
+                    self.authorized = false
+                    self.pending.removeAll()
+                    if wasAuthorized || promptIfNeeded {
+                        SeenLog.write("通知权限已被系统拒绝：请到 系统设置 → 通知 → Seen 手动打开")
+                    }
+                    completion?(false)
                 case .notDetermined:
-                    self?.requestAuthorizationFromSystem(center: center, completion: completion)
+                    self.authorized = false
+                    if promptIfNeeded && !self.requested {
+                        self.requested = true
+                        SeenLog.write("通知权限：开始检查")
+                        self.requestAuthorizationFromSystem(center: center, completion: completion ?? { _ in })
+                    } else {
+                        completion?(false)
+                    }
                 @unknown default:
+                    self.authorized = false
                     SeenLog.write("通知权限状态未知")
-                    completion(false)
+                    completion?(false)
                 }
             }
         }
@@ -70,21 +89,34 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func prepare() {
+        if activationObserver == nil {
+            activationObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.refreshAuthorization(promptIfNeeded: false)
+            }
+        }
         requestAuthorization { _ in }
     }
 
     func notify(title: String, subtitle: String = "", body: String) {
         let item = (title: title, subtitle: subtitle, body: body)
-        DispatchQueue.main.async {
-            if self.authorized {
-                self.deliver(item)
-            } else if self.requested {
-                // 用户还没点权限弹窗时先暂存，授权后补发。
-                self.pending.append(item)
-                if self.pending.count > 8 { self.pending.removeFirst() }
-                SeenLog.write("通知暂存（未授权）：" + title)
-            } else {
-                SeenLog.write("通知丢弃（尚未请求权限）：" + title)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            // 投递前复查一次系统授权，用户撤销或重新开启后不需要等应用重启。
+            self.refreshAuthorization(promptIfNeeded: false) { _ in
+                if self.authorized {
+                    self.deliver(item)
+                } else if self.requested {
+                    // 用户还没点权限弹窗时先暂存，授权后补发。
+                    self.pending.append(item)
+                    if self.pending.count > 8 { self.pending.removeFirst() }
+                    SeenLog.write("通知暂存（未授权）：" + title)
+                } else {
+                    SeenLog.write("通知丢弃（尚未请求权限）：" + title)
+                }
             }
         }
     }
@@ -107,9 +139,12 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             trigger: nil
         )
         SeenLog.write("通知投递：" + item.title + " / " + item.body)
-        UNUserNotificationCenter.current().add(request) { error in
+        UNUserNotificationCenter.current().add(request) { [weak self] error in
             if let error {
                 SeenLog.write("通知投递失败：" + error.localizedDescription)
+                DispatchQueue.main.async {
+                    self?.refreshAuthorization(promptIfNeeded: false)
+                }
             } else {
                 SeenLog.write("通知投递成功：" + item.title)
             }
@@ -124,5 +159,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     ) {
         SeenLog.write("通知前台展示：" + notification.request.content.title)
         completionHandler([.banner, .sound, .list])
+    }
+
+    deinit {
+        if let activationObserver { NotificationCenter.default.removeObserver(activationObserver) }
     }
 }

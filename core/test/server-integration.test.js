@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { fork, spawnSync } from 'node:child_process'
 import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
-import { createServer } from 'node:http'
+import { createServer, get as httpGet } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { once } from 'node:events'
@@ -12,7 +12,7 @@ import { renderVideoNoteV5 } from '../lib/render.js'
 const serverEntry = resolve(dirname(fileURLToPath(import.meta.url)), '../../server/index.js')
 const fixtureKey = 'fixture-key-do-not-use'
 
-async function startFixture({ video = true, videoCount = 1, locked = false, release, envModel = false, orphan = false, damaged = false, releasePage, mnemon = null, pendingCandidates = null, ui = null } = {}) {
+async function startFixture({ video = true, videoCount = 1, locked = false, release, envModel = false, orphan = false, damaged = false, releasePage, mnemon = null, pendingCandidates = null, ui = null, modelsStatus = 200 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'seen-server-test-'))
   const vault = join(root, 'vault')
   const stateDir = join(root, 'state')
@@ -40,13 +40,17 @@ async function startFixture({ video = true, videoCount = 1, locked = false, rele
     for await (const chunk of req) chunks.push(chunk)
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {}
     modelRequests.push({ path: req.url, authorization: req.headers.authorization || '', model: body.model, stream: body.stream })
+    if (req.url.endsWith('/models') && modelsStatus !== 200) {
+      res.writeHead(modelsStatus, { 'Content-Type': 'application/json' })
+      return res.end(JSON.stringify({ error: { message: 'models endpoint unavailable' } }))
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({ data: [{ id: 'fixture-model' }], choices: [{ message: { content: 'ok' } }] }))
   })
   modelServer.listen(0, '127.0.0.1')
   await once(modelServer, 'listening')
   const modelBase = 'http://127.0.0.1:' + modelServer.address().port
-  if (!envModel) await writeFile(join(root, '.seen', 'llm.json'), JSON.stringify({
+  if (!envModel) await writeFile(join(stateDir, 'llm.json'), JSON.stringify({
     provider: 'fixture', baseURL: modelBase + '/v1', model: 'fixture-model', apiKey: fixtureKey,
   }))
   const initialState = {}
@@ -100,6 +104,12 @@ http.createServer = function (...args) {
   server.once('listening', () => process.send?.({ port: server.address().port }))
   return server
 }
+const activeIntervals = new Set()
+const originalSetInterval = globalThis.setInterval
+const originalClearInterval = globalThis.clearInterval
+globalThis.setInterval = (...args) => { const timer = originalSetInterval(...args); activeIntervals.add(timer); return timer }
+globalThis.clearInterval = (timer) => { activeIntervals.delete(timer); return originalClearInterval(timer) }
+process.on('message', message => { if (message?.type === 'test-active-intervals') process.send?.({ type: 'test-active-intervals', id: message.id, count: activeIntervals.size }) })
 syncBuiltinESMExports()
 `)
   const child = fork(serverEntry, ['--no-open'], {
@@ -130,6 +140,19 @@ syncBuiltinESMExports()
   const base = 'http://127.0.0.1:' + port
   return {
     root, stateDir, vault, modelBase, modelRequests, child, base,
+    async activeIntervals() {
+      return await new Promise((resolve, reject) => {
+        const id = Math.random().toString(36).slice(2)
+        const timeout = setTimeout(() => { child.off('message', onMessage); reject(new Error('读取活动计时器超时')) }, 2000)
+        function onMessage(message) {
+          if (message?.type === 'test-active-intervals' && message.id === id) {
+            clearTimeout(timeout); child.off('message', onMessage); resolve(message.count)
+          }
+        }
+        child.on('message', onMessage)
+        child.send({ type: 'test-active-intervals', id })
+      })
+    },
     async stop() {
       if (child.exitCode === null) {
         child.kill('SIGTERM')
@@ -143,6 +166,50 @@ syncBuiltinESMExports()
 
 function post(base, path, body = {}, headers = {}) {
   return fetch(base + path, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) })
+}
+
+async function openEventStream(url) {
+  const response = await fetch(url)
+  assert.equal(response.status, 200)
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  const events = []
+  let buffer = ''
+  let ended = false
+  let readError = null
+  const pump = (async () => {
+    try {
+      while (true) {
+        const { value, done } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        let boundary
+        while ((boundary = /\r?\n\r?\n/.exec(buffer))) {
+          const block = buffer.slice(0, boundary.index)
+          buffer = buffer.slice(boundary.index + boundary[0].length)
+          const payload = block.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trim()).join('\n')
+          if (payload) { try { events.push(JSON.parse(payload)) } catch { /* ignore malformed diagnostic frames */ } }
+        }
+      }
+    } catch (error) { readError = error } finally { ended = true }
+  })()
+  return {
+    response, events,
+    async waitFor(predicate, timeoutMs = 5000) {
+      const start = Date.now()
+      while (Date.now() - start < timeoutMs) {
+        const hit = events.find(predicate)
+        if (hit) return hit
+        if (ended) throw readError || new Error('SSE 已结束：' + events.map(item => item.type).join(','))
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      throw new Error('等待 SSE 事件超时：' + events.map(item => item.type).join(','))
+    },
+    async close() {
+      try { await reader.cancel() } catch { /* already closed */ }
+      await Promise.race([pump, new Promise(resolve => setTimeout(resolve, 500))])
+    },
+  }
 }
 
 test('阅读器重读 Obsidian 原文件，打开请求仅接受已登记且身份相符的笔记', async t => {
@@ -268,7 +335,7 @@ test('保存模型后，状态与下一次真实问答使用同一模型，同�
   assert.equal(before.source, 'env')
   const saved = await post(f.base, '/api/llm', { provider: 'custom', baseURL: f.modelBase + '/v1', model: 'second-model', apiKey: '' })
   assert.equal((await saved.json()).ok, true)
-  const persisted = join(f.root, '.seen/llm.json')
+  const persisted = join(f.stateDir, 'llm.json')
   assert.equal((await stat(persisted)).mode & 0o777, 0o600)
   assert.equal(JSON.parse(await readFile(persisted, 'utf8')).model, 'second-model')
   const ask = await post(f.base, '/api/ask', { question: '示例视频' })
@@ -604,4 +671,158 @@ test('空状态接入已有库只读启动，暂停联网、自动收录与索�
   assert.equal((await post(f.base, '/api/review')).status, 409)
   assert.equal(await readFile(join(f.vault, '视频笔记/视频索引.md'), 'utf8'), '原索引必须保留')
   assert.deepEqual(f.modelRequests, [])
+})
+
+test('LLM 地址接口只接受 http: 与 https: 协议', async t => {
+  const f = await startFixture()
+  t.after(() => f.stop())
+  const before = f.modelRequests.length
+  for (const value of ['javascript:alert(1)', 'file:///etc/passwd', 'ftp://example.org/v1', 'data:text/plain,x', 'mailto:x@example.org', 'http://', 'not a url']) {
+    for (const path of ['/api/llm/models', '/api/llm/test']) {
+      const response = await post(f.base, path, { provider: 'custom', baseURL: value, model: 'm', apiKey: 'k' })
+      assert.equal(response.status, 400, path + ' ' + value)
+      const body = await response.json()
+      assert.equal(body.ok, false)
+      assert.equal(body.error, '服务地址只支持 http:// 或 https://')
+    }
+  }
+  assert.equal(f.modelRequests.length, before)
+})
+
+test('/models 404 但 chat 200 时判 modelUsable 可用并广播 llm 健康事件', async t => {
+  const f = await startFixture({ modelsStatus: 404 })
+  t.after(() => f.stop())
+  const initial = await (await fetch(f.base + '/api/llm')).json()
+  assert.equal(initial.health.modelsEndpointAvailable, false)
+  assert.equal(initial.health.modelUsable, false)
+  const stream = await openEventStream(f.base + '/api/events')
+  t.after(() => stream.close())
+  await stream.waitFor(event => event.type === 'snapshot')
+  const saved = await post(f.base, '/api/llm', { provider: 'custom', baseURL: f.modelBase + '/v1', model: 'router-model', apiKey: '' })
+  assert.equal(saved.status, 200)
+  const body = await saved.json()
+  assert.equal(body.ok, true)
+  assert.equal(body.health.ok, true)
+  assert.equal(body.health.configured, true)
+  assert.equal(body.health.reachable, true)
+  assert.equal(body.health.modelUsable, true)
+  assert.equal(body.health.modelsEndpointAvailable, false)
+  assert.equal(typeof body.health.checkedAt, 'number')
+  const event = await stream.waitFor(item => item.type === 'llm')
+  assert.deepEqual(Object.keys(event.data).sort(), ['checkedAt', 'configured', 'detail', 'modelUsable', 'modelsEndpointAvailable', 'ok', 'reachable'])
+  assert.equal(event.data.ok, true)
+  assert.equal(event.data.modelUsable, true)
+  assert.equal(event.data.modelsEndpointAvailable, false)
+  assert.equal(event.data.configured, true)
+  assert.equal('baseURL' in event.data, false)
+  assert.equal('apiKey' in event.data, false)
+  assert.equal(typeof event.at, 'number')
+  const after = await (await fetch(f.base + '/api/llm')).json()
+  assert.equal(after.health.modelUsable, true)
+  assert.equal(f.modelRequests.some(row => row.path === '/v1/chat/completions'), true)
+  assert.equal(f.modelRequests.findLast(row => row.path === '/v1/chat/completions')?.authorization, 'Bearer ' + fixtureKey)
+  assert.equal(f.modelRequests.some(row => row.path === '/v1/models'), true)
+})
+
+test('/api/config 先全量校验字段，saveUi 失败时回滚已应用的内存状态', async t => {
+  const f = await startFixture()
+  t.after(() => f.stop())
+  const readConfig = async () => (await (await fetch(f.base + '/api/status')).json()).config
+  const before = await readConfig()
+  assert.equal(before.pollIntervalMs, 15000)
+  assert.equal(before.noteLayout, 'structured')
+  assert.equal(before.editorPass, false)
+
+  const invalid = await post(f.base, '/api/config', { pollIntervalMs: 100, noteLayout: 'flat', editorPass: true })
+  assert.equal(invalid.status, 400)
+  assert.equal((await invalid.json()).error, '轮询间隔需在 2 秒到 10 分钟之间')
+  const unchanged = await readConfig()
+  assert.equal(unchanged.pollIntervalMs, before.pollIntervalMs)
+  assert.equal(unchanged.noteLayout, before.noteLayout)
+  assert.equal(unchanged.editorPass, before.editorPass)
+
+  const uiPath = join(f.stateDir, 'ui.json')
+  await rm(uiPath, { recursive: true, force: true })
+  await mkdir(uiPath, { recursive: true })
+  const failed = await post(f.base, '/api/config', { pollIntervalMs: 2500, noteLayout: 'flat', editorPass: true })
+  assert.equal(failed.status, 500)
+  const after = await readConfig()
+  assert.equal(after.pollIntervalMs, before.pollIntervalMs)
+  assert.equal(after.noteLayout, before.noteLayout)
+  assert.equal(after.editorPass, before.editorPass)
+  assert.equal(after.polling, before.polling)
+
+  await rm(uiPath, { recursive: true, force: true })
+  const accepted = await post(f.base, '/api/config', { pollIntervalMs: 2500, noteLayout: 'flat', editorPass: true })
+  assert.equal(accepted.status, 200)
+  assert.equal((await accepted.json()).ok, true)
+  const next = await readConfig()
+  assert.equal(next.pollIntervalMs, 2500)
+  assert.equal(next.noteLayout, 'flat')
+  assert.equal(next.editorPass, true)
+  const saved = JSON.parse(await readFile(uiPath, 'utf8'))
+  assert.equal(saved.pollIntervalMs, 2500)
+  assert.equal(saved.noteLayout, 'flat')
+  assert.equal(saved.editorPass, true)
+})
+
+test('SSE 提前断开不会泄漏订阅或 keepAlive 计时器', async t => {
+  const f = await startFixture({ videoCount: 250 })
+  t.after(() => f.stop())
+  const baseline = await f.activeIntervals()
+  const abortOne = () => new Promise(resolve => {
+    let settled = false
+    const finish = () => { if (!settled) { settled = true; resolve() } }
+    const request = httpGet(f.base + '/api/events', response => {
+      response.resume()
+      response.destroy()
+      request.destroy()
+      finish()
+    })
+    request.on('error', finish)
+  })
+  for (let index = 0; index < 20; index++) await abortOne()
+  const waitForCount = async expected => {
+    const start = Date.now()
+    let current = await f.activeIntervals()
+    while (current !== expected && Date.now() - start < 3000) {
+      await new Promise(resolve => setTimeout(resolve, 20))
+      current = await f.activeIntervals()
+    }
+    return current
+  }
+  assert.equal(await waitForCount(baseline), baseline)
+
+  const stream = await openEventStream(f.base + '/api/events?view=menubar')
+  t.after(() => stream.close())
+  await stream.waitFor(event => event.type === 'snapshot')
+  assert.equal(await f.activeIntervals(), baseline + 1)
+  await stream.close()
+  assert.equal(await waitForCount(baseline), baseline)
+})
+
+test('GET /api/events?view=menubar 只推精简快照首包', async t => {
+  const f = await startFixture({ videoCount: 250 })
+  t.after(() => f.stop())
+  const full = await openEventStream(f.base + '/api/events')
+  t.after(() => full.close())
+  const fullEvent = await full.waitFor(event => event.type === 'snapshot')
+  assert.equal(fullEvent.data.history.length, 250)
+  const compact = await openEventStream(f.base + '/api/events?view=menubar')
+  t.after(() => compact.close())
+  const compactEvent = await compact.waitFor(event => event.type === 'snapshot')
+  const data = compactEvent.data
+  assert.deepEqual(Object.keys(data).sort(), ['appearance', 'llm', 'status'])
+  for (const key of ['history', 'reviews', 'events']) assert.equal(key in data, false)
+  assert.deepEqual(data.status.subjects, fullEvent.data.status.subjects)
+  assert.equal(data.llm.configured, true)
+  assert.equal(typeof data.llm.modelUsable, 'boolean')
+  assert.equal(typeof data.llm.checkedAt, 'number')
+  assert.ok(data.appearance && data.appearance.theme)
+  const fullBytes = Buffer.byteLength(JSON.stringify(fullEvent))
+  const compactBytes = Buffer.byteLength(JSON.stringify(compactEvent))
+  assert.ok(compactBytes < fullBytes / 20)
+  t.diagnostic('SSE 完整首包 ' + fullBytes + ' 字节，menubar 首包 ' + compactBytes + ' 字节')
+  await compact.close()
+  await full.close()
 })
