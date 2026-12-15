@@ -34,6 +34,7 @@ const messages = {
 }
 
 const count = value => Object.keys(value || {}).length
+const KNOWLEDGE_DIFF_REL = /^资料\/对照\/knowledge-diff-[0-9a-f]{16}\.md$/
 
 export async function readFiles(scan, vaultPath) {
   const documents = new Map(), parts = new Map()
@@ -56,6 +57,7 @@ function classify(documents, root, counts) {
     else if (relative.startsWith('资料/手册/')) counts.manuals++
     else if (relative.startsWith('资料/主题/')) counts.topics++
     else if (relative.startsWith('资料/概念/')) counts.concepts++
+    else if (KNOWLEDGE_DIFF_REL.test(relative) && parseNoteMarkdown(text).type === 'knowledge-diff') counts.knowledgeDiffs++
     else if (relative.startsWith('笔记/') || ['video', 'video-note'].includes(parseNoteMarkdown(text).type)) notes.add(path)
     else counts.other++
   }
@@ -175,7 +177,7 @@ function inspectBackups(statePath, documents, notes, counts) {
 }
 
 export async function previewStorage({ vaultPath, noteRoot, stateDir }) {
-  const counts = { files: 0, notes: 0, transcripts: 0, recaps: 0, manuals: 0, topics: 0, concepts: 0,
+  const counts = { files: 0, notes: 0, transcripts: 0, recaps: 0, manuals: 0, topics: 0, concepts: 0, knowledgeDiffs: 0,
     other: 0, cards: 0, versions: 0, candidates: 0, backups: 0,
     orphan: { '改题有归属': 0, '删题保留历史': 0, '原笔记失联': 0, '归属矛盾': 0, '无证据': 0 } }
   const issues = []

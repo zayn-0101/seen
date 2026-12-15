@@ -13,6 +13,8 @@ import { safeReadFile, safeReaddir, safeStat } from './vault-path.js'
 
 const MAX_FILES = 2000
 const MAX_DEPTH = 6
+export const KNOWLEDGE_DIFF_KIND = '知识对照'
+const KNOWLEDGE_DIFF_FILE = /^knowledge-diff-[0-9a-f]{16}\.md$/
 
 function toPosix(value) {
   return String(value ?? '').replace(/\\/g, '/')
@@ -222,7 +224,7 @@ function makeSnippet(text, term) {
   return (start > 0 ? '…' : '') + text.slice(start, end).replace(/\s+/g, ' ').trim() + (end < text.length ? '…' : '')
 }
 
-function kindOf(relPath) {
+export function kindOf(relPath) {
   const parts = toPosix(relPath).split('/')
   const first = parts[0] || ''
   if (first === '笔记') return '视频笔记'
@@ -233,6 +235,7 @@ function kindOf(relPath) {
     if (kind === '概念') return '概念页'
     if (kind === '主题') return '主题综述'
     if (kind === '回顾') return '周回顾'
+    if (kind === '对照' && parts.length === 3 && KNOWLEDGE_DIFF_FILE.test(parts[2])) return KNOWLEDGE_DIFF_KIND
   }
   if (first === '字幕') return '字幕'
   if (first === '手册') return '学科手册'
@@ -259,6 +262,7 @@ async function search(vaultPath, noteRoot, terms, limit, { kinds, exclude, inclu
   for (const relPath of files) {
     const fullRel = rootRel + '/' + relPath
     const kind = kindOf(relPath)
+    if (kind === KNOWLEDGE_DIFF_KIND && !kinds?.includes?.(kind)) continue
     if (exclude?.has(fullRel) || (kinds && !kinds.includes(kind))) continue
     if (include && !include(fullRel, kind)) continue
     let content = ''
