@@ -118,6 +118,122 @@ struct ServiceTask: Equatable {
     }
 }
 
+/// W3.4 菜单栏剪贴板快捕的本地链接判定。只处理调用方传入的文本，不读取剪贴板。
+enum ClipboardLinkCheck: Equatable {
+    case supported(String)
+    case unsupported(String)
+
+    private static func validYouTubeID(_ value: String) -> Bool {
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+        return value.count == 11 && value.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    static func check(_ raw: String) -> ClipboardLinkCheck {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return .unsupported("剪贴板里没有链接") }
+        guard !text.contains(where: { $0.isWhitespace }) else { return .unsupported("一次只能收录一个链接") }
+        let hasScheme = text.range(of: "^[a-z][a-z0-9+.-]*://", options: [.regularExpression, .caseInsensitive]) != nil
+        let candidate = hasScheme ? text : "https://" + text
+        guard let components = URLComponents(string: candidate),
+              let url = components.url,
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host?.lowercased(), !host.isEmpty else {
+            return .unsupported("不支持：不是有效的网页链接")
+        }
+        let path = url.path.lowercased()
+
+        let youtubeHost = host == "youtube.com" || host.hasSuffix(".youtube.com")
+            || host == "youtube-nocookie.com" || host.hasSuffix(".youtube-nocookie.com")
+            || host == "youtu.be" || host.hasSuffix(".youtu.be")
+        if youtubeHost {
+            if path.hasPrefix("/shorts/") { return .unsupported("不支持：YouTube Shorts 短视频") }
+            if host == "youtu.be" || host.hasSuffix(".youtu.be") {
+                let first = path.split(separator: "/").first.map(String.init) ?? ""
+                if validYouTubeID(first) { return .supported(text) }
+            }
+            if let v = components.queryItems?.first(where: { $0.name == "v" })?.value, validYouTubeID(v) {
+                return .supported(text)
+            }
+            for prefix in ["/embed/", "/live/"] where path.hasPrefix(prefix) {
+                let rest = path.dropFirst(prefix.count).split(separator: "/").first.map(String.init) ?? ""
+                if validYouTubeID(rest) { return .supported(text) }
+            }
+            return .unsupported("不支持：不是 YouTube 普通视频链接")
+        }
+
+        let douyinHost = host == "douyin.com" || host.hasSuffix(".douyin.com")
+            || host == "iesdouyin.com" || host.hasSuffix(".iesdouyin.com")
+        if douyinHost {
+            if path == "/jingxuan" || path.hasPrefix("/jingxuan/") { return .supported(text) }
+            return .unsupported("不支持：只支持抖音精选链接，普通抖音 /video 视频不支持")
+        }
+
+        if host == "bilibili.com" || host.hasSuffix(".bilibili.com") || host == "b23.tv" || host.hasSuffix(".b23.tv") {
+            return .supported(text)
+        }
+        return .unsupported("不支持：只支持 B站、YouTube 普通视频和抖音精选链接")
+    }
+}
+
+/// POST /api/queue/accept 的原始回执。202 才是已入队；其余状态由调用方按码展示。
+struct QueueAcceptResponse: Equatable {
+    let statusCode: Int
+    let taskId: String?
+    let state: String
+    let code: String
+    let message: String
+
+    var accepted: Bool { statusCode == 202 && taskId?.isEmpty == false }
+}
+
+/// W3.4 用统一文案把 HTTP 回执和 task 终态映射为菜单栏反馈；任务终态不会自动重试。
+enum ClipboardAcceptance {
+    static func feedback(for response: QueueAcceptResponse) -> String {
+        let message = response.message
+        if response.accepted {
+            let state = response.state.isEmpty ? "queued" : response.state
+            return "已入队（\(state)）：任务 \(response.taskId ?? "")"
+        }
+        if response.statusCode == 409 && (response.code == "duplicate" || message.contains("已存在") || message.contains("已经有笔记")) {
+            return "已存在：" + (message.isEmpty ? "该视频已经有笔记" : message)
+        }
+        if response.code == "pending-confirmation" || message.contains("待确认") || message.contains("确认仍要整理") {
+            return "待确认：" + (message.isEmpty ? "这个视频需要确认后才整理" : message)
+        }
+        if response.statusCode == 400 || response.code == "unsupported-source" || response.code == "youtube-shorts"
+            || response.code == "douyin-not-jingxuan" || message.contains("不支持") || message.contains("无法识别视频来源") {
+            return "不支持：" + (message.isEmpty ? "剪贴板里的链接不受支持" : message)
+        }
+        if response.statusCode == 429 || response.code == "queue-full" { return "队列已满：" + message }
+        if response.code == "read-only" { return "只读模式：" + message }
+        if message.isEmpty { return "无法加入整理队列（HTTP \(response.statusCode)）" }
+        return message
+    }
+
+    static func feedback(for task: ServiceTask) -> String? {
+        let message = task.message.isEmpty ? task.stateLabel : task.message
+        switch task.state {
+        case "unchanged":
+            if task.message.contains("确认") { return "待确认：" + message }
+            return "已存在：" + message
+        case "failed":
+            if task.message.contains("不支持") || task.message.contains("无法识别视频来源")
+                || task.message.contains("YouTube Shorts") || task.message.contains("只处理抖音精选") || task.message.contains("只支持") {
+                return "不支持：" + message
+            }
+            return "整理失败：" + message
+        case "cancelled":
+            return "已取消：" + message
+        case "partial", "recovery-required":
+            return "需要恢复：" + (task.guidanceText ?? message)
+        case "committed":
+            return "已完成：" + (task.notePath ?? message)
+        default:
+            return nil
+        }
+    }
+}
+
 /// 菜单栏侧的任务状态中心：消费 task/stats SSE，也接收 5 秒刷新带来的 status.tasks。
 final class TaskCenter: ObservableObject, @unchecked Sendable {
     static let shared = TaskCenter()
@@ -126,6 +242,8 @@ final class TaskCenter: ObservableObject, @unchecked Sendable {
     @Published private(set) var notice: ServiceTask?
     @Published private(set) var statLines: [String: String] = [:]
     @Published var actionMessage: String?
+    /// W3.4 剪贴板受理任务结束时的回调（主队列调用）。
+    var onTerminal: ((ServiceTask) -> Void)?
 
     private var activeById: [String: ServiceTask] = [:]
     private var attached = false
@@ -163,6 +281,7 @@ final class TaskCenter: ObservableObject, @unchecked Sendable {
             if task.state == "partial" || task.state == "recovery-required" { notice = task }
         }
         activeTasks = activeById.values.sorted { $0.createdAt < $1.createdAt }
+        if !task.isActive { onTerminal?(task) }
     }
 
     func sync(from tasks: [ServiceTask]) {
@@ -246,6 +365,28 @@ enum API {
         guard let http = response as? HTTPURLResponse else { throw ServiceError.badResponse("取消任务失败") }
         if http.statusCode == 200 { return object["message"] as? String ?? "整理任务已取消" }
         throw ServiceError.badResponse(object["message"] as? String ?? object["error"] as? String ?? "无法取消任务")
+    }
+
+    /// W2.7 的异步受理入口：只提交单个 url，绝不传 force/userConfirmed，也不调用 /api/scan。
+    static func acceptQueue(url: String) async throws -> QueueAcceptResponse {
+        let body = try JSONSerialization.data(withJSONObject: ["url": url])
+        let req = request(path: "/api/queue/accept", method: "POST", body: body)
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse else {
+                throw ServiceError.badResponse("异步受理无响应")
+            }
+            let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+            return QueueAcceptResponse(statusCode: http.statusCode,
+                                       taskId: object["taskId"] as? String,
+                                       state: object["state"] as? String ?? "",
+                                       code: object["code"] as? String ?? "",
+                                       message: object["message"] as? String ?? object["error"] as? String ?? "")
+        } catch let error as ServiceError {
+            throw error
+        } catch {
+            throw ServiceError.unreachable(error.localizedDescription)
+        }
     }
 
     static func setStarted(_ started: Bool) async throws {

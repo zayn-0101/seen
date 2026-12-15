@@ -70,6 +70,9 @@ struct PanelView: View {
             if let notice = taskCenter.notice {
                 taskNotice(notice).padding(.top, 8)
             }
+            if let feedback = model.clipboardFeedback, !feedback.isEmpty {
+                clipboardFeedbackText(feedback).padding(.top, 8)
+            }
 
             if let note = model.note, !note.isEmpty {
                 statusNote(note)
@@ -365,6 +368,15 @@ struct PanelView: View {
         }
     }
 
+    private func clipboardFeedbackText(_ text: String) -> some View {
+        let tint = text.contains("不支持") || text.contains("失败") ? red : secondary
+        return Text(text)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(tint)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var quickActions: some View {
         VStack(spacing: 8) {
             HStack(spacing: 6) {
@@ -383,6 +395,14 @@ struct PanelView: View {
                     .disabled(model.busy || model.status == nil)
                 actionButton("设置", icon: "gearshape") { model.openSettings() }
                     .disabled(model.status == nil)
+            }
+            HStack(spacing: 6) {
+                actionButton(model.clipboardBusy ? "正在收录剪贴板链接…" : "收录剪贴板链接", icon: "doc.on.clipboard") {
+                    // 仅在用户点击的这个 action 内读取 NSPasteboard.general；面板出现、启动和轮询都不读。
+                    model.captureClipboardLink()
+                }
+                .help("只读取点击这一刻的剪贴板文本，不会自动读取或监听剪贴板")
+                .disabled(model.status == nil || model.status?.readOnly == true || model.clipboardBusy || model.busy)
             }
         }
     }

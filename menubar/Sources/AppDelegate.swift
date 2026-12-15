@@ -9,6 +9,10 @@ final class AppModel: ObservableObject {
     @Published var busy = false
     @Published var note: String?
     @Published var autoStart = AutoLaunch.state()
+    @Published var clipboardFeedback: String?
+    @Published var clipboardBusy = false
+    private var clipboardTaskId: String?
+    private var clipboardEarlyTerminal: ServiceTask?
 
     var onQuit: (() -> Void)?
     var onStartService: (() -> Void)?
@@ -64,6 +68,67 @@ final class AppModel: ObservableObject {
         if let detail = data["detail"] as? String { current.llmDetail = detail }
         if let source = data["source"] as? String { current.llmSource = source }
         status = current
+    }
+
+    /// W3.4：本方法只由「收录剪贴板链接」按钮的用户点击 action 调用。
+    /// 隐私边界：NSPasteboard.general 只在这里的用户点击中同步读取一次；
+    /// 不在 onAppear、启动、轮询或任何后台时机预读，也不监听剪贴板变化。
+    func captureClipboardLink() {
+        guard !clipboardBusy else { return }
+        guard let current = status, !current.readOnly else {
+            clipboardFeedback = "只读模式，不能收录链接"
+            return
+        }
+        let raw = NSPasteboard.general.string(forType: .string) ?? ""
+        let link: String
+        switch ClipboardLinkCheck.check(raw) {
+        case .unsupported(let message):
+            clipboardFeedback = message
+            return
+        case .supported(let value):
+            link = value
+        }
+        clipboardBusy = true
+        clipboardTaskId = nil
+        clipboardEarlyTerminal = nil
+        clipboardFeedback = "正在提交剪贴板链接…"
+        TaskCenter.shared.onTerminal = { [weak self] task in
+            guard let self else { return }
+            if let activeId = self.clipboardTaskId {
+                if activeId == task.taskId { self.finishClipboardTask(task) }
+            } else if self.clipboardBusy {
+                self.clipboardEarlyTerminal = task
+            }
+        }
+        Task {
+            do {
+                // W2.7 异步受理：只传单个 url，不传 force/userConfirmed，绝不调用同步 /api/scan。
+                let reply = try await API.acceptQueue(url: link)
+                await MainActor.run { self.handleClipboardAccept(reply) }
+            } catch {
+                await MainActor.run {
+                    self.clipboardFeedback = "提交失败：" + error.localizedDescription
+                    self.clipboardBusy = false
+                }
+            }
+        }
+    }
+
+    private func handleClipboardAccept(_ reply: QueueAcceptResponse) {
+        clipboardFeedback = ClipboardAcceptance.feedback(for: reply)
+        guard reply.accepted, let taskId = reply.taskId, !taskId.isEmpty else {
+            clipboardBusy = false
+            return
+        }
+        clipboardTaskId = taskId
+        if let early = clipboardEarlyTerminal, early.taskId == taskId { finishClipboardTask(early) }
+    }
+
+    private func finishClipboardTask(_ task: ServiceTask) {
+        clipboardFeedback = ClipboardAcceptance.feedback(for: task) ?? clipboardFeedback
+        clipboardBusy = false
+        clipboardTaskId = nil
+        clipboardEarlyTerminal = nil
     }
 
     func togglePolling() {
