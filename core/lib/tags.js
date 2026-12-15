@@ -42,6 +42,8 @@ export function normalizeTagName(value) {
   text = text.replace(/[《》「」『』“”‘’"']/g, '')
   text = text.replace(/^#+/, '')
   text = text.replace(/[\s\u3000]+/g, '')
+  // 技术符号先转写为可读词，再清除剩余标点/符号，保证 Obsidian 标签合法且 C++/C# 不撞。
+  text = text.replace(/\+/g, 'Plus').replace(/#/g, 'Sharp').replace(/\./g, 'Dot')
   text = text.replace(/[\p{P}\p{S}]/gu, '')
   return text
 }

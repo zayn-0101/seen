@@ -7,18 +7,19 @@
 
 import { videoIdentity } from './source.js'
 
-const PUNCT = /[\s\u3000·・,，.。;；:：!！?？'"“”‘’()（）\[\]【】《》<>/\\|#^*~`_\-]+/g
+// 去掉空白与普通标点，保留技术词里有意义的 +、#、.（C++ / C# / Node.js 不与 C、Nodejs 撞键）
+const PUNCT = /[\s\u3000·・,，。;；:：!！?？'"“”‘’()（）\[\]【】《》<>/\\|^*~`_\-]+/g
 
-/** 概念的归一键：去标点空白、统一小写。 */
+/** 概念的归一键：去普通标点空白、统一小写，保留有意义的 +/#/.。 */
 export function conceptKey(name) {
-  const text = typeof name === 'string' ? name : String(name?.name ?? '')
+  const text = typeof name === 'string' ? name : String(name?.displayName ?? name?.name ?? '')
   return text.replace(PUNCT, '').toLowerCase()
 }
 
 /** 概念条目既可能是字符串，也可能是 { name }，统一取名字。 */
 export function conceptNameOf(item) {
   if (typeof item === 'string') return item.trim()
-  return String(item?.name ?? '').trim()
+  return String(item?.displayName ?? item?.name ?? '').trim()
 }
 
 function toNames(list) {

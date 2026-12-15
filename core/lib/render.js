@@ -334,7 +334,7 @@ function normalizeVideos(videos) {
   for (const item of videos) {
     if (typeof item === 'string') {
       const title = cleanInline(item)
-      if (title) result.push({ title, bvid: '', notePath: '', summary: '', createdAt: undefined })
+      if (title) result.push({ title, bvid: '', notePath: '', summary: '', subject: '', createdAt: undefined })
       continue
     }
     if (!isPlainObject(item)) continue
@@ -345,6 +345,7 @@ function normalizeVideos(videos) {
       bvid: String(item.bvid ?? '').trim(),
       notePath: String(item.notePath ?? '').trim(),
       summary: oneLine(item.summary),
+      subject: cleanInline(item.subject ?? ''),
       concepts: Array.isArray(item.concepts) ? item.concepts.map((c) => String(c ?? '').trim()).filter(Boolean) : [],
       terms: Array.isArray(item.terms) ? item.terms : [],
       template: isPlainObject(item.template) ? item.template : {},
@@ -357,7 +358,7 @@ function normalizeVideos(videos) {
   return result
 }
 
-function normalizeSubjects(subjects) {
+function normalizeSubjects(subjects, videos = []) {
   if (!Array.isArray(subjects)) return []
   const seen = new Set()
   const result = []
@@ -366,8 +367,14 @@ function normalizeSubjects(subjects) {
     const name = cleanInline(raw) || DEFAULT_SUBJECT
     if (seen.has(name)) continue
     seen.add(name)
-    const count = isPlainObject(item) ? Number(item.videos ?? item.count) : Number.NaN
-    result.push({ name, count: Number.isFinite(count) && count >= 0 ? Math.floor(count) : null })
+    const count = isPlainObject(item) ? Number(item.videos ?? item.videoCount ?? item.count) : Number.NaN
+    let resolved = Number.isFinite(count) && count >= 0 ? Math.floor(count) : null
+    // Lane C rebuild.js 可传带计数的学科；旧调用只传学科名时从 videos 推导，便于总览展示视频数。
+    if (resolved === null && Array.isArray(videos) && videos.length) {
+      const matched = videos.filter((video) => (cleanInline(video.subject) || DEFAULT_SUBJECT) === name).length
+      if (matched > 0) resolved = matched
+    }
+    result.push({ name, count: resolved })
   }
   return result
 }
@@ -1281,9 +1288,9 @@ export function overviewAutoBody(input = {}) {
   const source = isPlainObject(input) ? input : {}
   const noteRoot = cleanNoteRoot(source.noteRoot)
   const layout = normalizeNoteLayout(source.layout)
-  const subjects = normalizeSubjects(source.subjects)
   const videos = normalizeVideos(source.videos)
-  const lines = ['## 学科总览', '', '```mermaid', 'mindmap', `  root((${noteRoot}))`]
+  const subjects = normalizeSubjects(source.subjects, videos)
+  const lines = ['## 学科总览', '', '```mermaid', 'mindmap', `  root((${mermaidSafe(noteRoot) || DEFAULT_NOTE_ROOT}))`]
   if (subjects.length === 0) {
     lines.push('    （暂无学科）')
   } else {
