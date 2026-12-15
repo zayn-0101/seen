@@ -20,7 +20,7 @@ import { spaceCjkMarkdown } from '../lib/text.js'
 import { conceptKey, conceptNameOf } from '../lib/concept.js'
 import { mergeTags, normalizeTagName } from '../lib/tags.js'
 import { collectTopicPages } from '../lib/topic-pages.js'
-import { overviewAutoBody } from '../lib/render.js'
+import { normalizeConcepts as normalizeRenderConcepts, overviewAutoBody } from '../lib/render.js'
 
 const B = String.fromCharCode(96)
 
@@ -303,6 +303,13 @@ test('summarize 保留多行时间码并带回技术概念的 displayName/lookup
   assert.ok(prompts[0].includes('[00:00] 开场 vector<int>\n[105:30] 后段 x < 5 ... y > 3'))
   assert.deepEqual(result.concepts.map((item) => item.displayName), ['C++', 'C#', 'TypeScript'])
   assert.ok(result.concepts.every((item) => item.lookupKey && item.tagName))
+})
+
+test('render 的 normalizeConcepts 保留 C++ / C# / TypeScript 的 displayName 与独立 lookupKey', () => {
+  const list = normalizeRenderConcepts([{ name: 'C++' }, { name: 'C#' }, { name: 'TypeScript' }])
+  assert.deepEqual(list.map((item) => item.displayName), ['C++', 'C#', 'TypeScript'])
+  assert.notEqual(list[0].lookupKey, list[1].lookupKey)
+  assert.ok(list.every((item) => item.lookupKey && item.tagName))
 })
 
 test('auto-subtitle 分源清洗且 summarize 不二次剥尖括号，结构化字幕可派生时间轴', async () => {

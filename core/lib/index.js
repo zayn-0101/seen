@@ -46,6 +46,7 @@ import { ask } from './retrieval.js'
 import { searchVault, listMarkdownFiles, listMarkdownFilesDetailed } from './vault-search.js'
 import { contentTypeDisplayLabel, isContentType, normalizeContentType, assessNoteQuality } from './note-content.js'
 import { parseNoteMarkdown } from './note-check.js'
+import { parseSeenMeta } from './note-meta.js'
 import { normalizeNoteLayout, normalizeNoteRoot, normalizeStateAuxPaths, transcriptNoteRelPath, AUX_DIR, BACKUP_DIR, TRANSCRIPT_DIR, VIDEO_DIR } from './paths.js'
 import { writeWeeklyReview, writeVaultText, resolveVaultPath, ensureVaultDirs, writeVideoNote, writeTranscriptNote, readTranscriptNote, readVaultText, readNoteIdentity, updateNoteReview, updateNoteTags, updateNoteType, openInObsidian, setVaultGuard, drainVaultQueue, toPosix } from './obsidian.js'
 import { parseTranscriptNote, renderTranscriptNote, transcriptNoteOwner } from './transcript-note.js'
@@ -321,15 +322,8 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   function parseFrontmatterReview(text) {
-    const seen = String(text || '').match(/<!--\s*seen-meta\s*\n([\s\S]*?)\n-->/)
-    if (seen) {
-      try {
-        const meta = JSON.parse(seen[1])
-        if (meta?.review && typeof meta.review === 'object') return meta.review
-      } catch {
-        // 继续尝试旧版 frontmatter
-      }
-    }
+    const meta = parseSeenMeta(text)
+    if (meta?.review && typeof meta.review === 'object') return meta.review
     const match = String(text || '').match(/^---\r?\n([\s\S]*?)\r?\n---/)
     if (!match) return null
     const line = match[1].match(/^review:\s*(.+)$/m)

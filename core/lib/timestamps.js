@@ -7,7 +7,10 @@ export function parseClock(value) {
     return value
   }
   if (typeof value !== 'string') return null
-  const text = value.trim()
+  const text = value
+    .replace(/[\uFF10-\uFF19]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+    .replace(/\uFF1A/g, ':')
+    .trim()
   if (!text) return null
   if (!/^\d+(?::\d{1,2}){1,2}$/.test(text)) return null
   const parts = text.split(':').map(Number)

@@ -128,7 +128,7 @@ export async function rebuildKnowledgePages({ vaultPath, noteRoot, state, layout
   const manuals = subjects.filter(subject => !selected || selected.has(subject))
     .map(subject => ({ subject, videos: videosForManual(state, subject) }))
   const conceptPages = collectConceptPages(visible)
-  const topicPages = collectTopicPages(visible)
+  const topicPages = collectTopicPages(visible, { conceptPages })
   await writeKnowledgeIndexes({ vaultPath, noteRoot, history: visible })
   for (const page of conceptPages) {
     await writeConceptPage({ vaultPath, noteRoot, name: page.name, markdown: buildConceptPageMarkdown({ ...page, noteRoot }) })

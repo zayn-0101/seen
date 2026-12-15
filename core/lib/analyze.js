@@ -17,6 +17,7 @@ import { conceptKey } from './concept.js'
 import { normalizeContentType, normalizeKeyPointPoints, normalizeQuotes, normalizeResources, normalizeReviewCards, normalizeTemplateAll, normalizeTerms, normalizeTypeConfidence, normalizeTypeReason } from './note-content.js'
 import { STRUCTURE_EVIDENCE_KEYS, decideContentType, normalizeStructureEvidence } from './classify-type.js'
 import { normalizeTagName, normalizeTagTypes, normalizeThemes } from './tags.js'
+import { parseClock } from './timestamps.js'
 
 const DEFAULT_MAX_TOKENS = 4096
 const LLM_TIMEOUT_MS = 300000
@@ -1405,37 +1406,13 @@ export function formatClock(seconds) {
 }
 
 /** 解析 [mm:ss] / [hh:mm:ss] 开头的带时间戳转写文本。 */
-/**
- * 解析 mm:ss / hh:mm:ss 成秒；格式不合法返回 null。
- * 与 W1.3 core/lib/timestamps.js 的冻结 parseClock 语义一致：mm:ss 分钟可超过 59，
- * hh:mm:ss 的分秒必须在 0–59；trim 首尾空白，兼容全角数字/冒号。
- */
-export function parseClock(value) {
-  if (value === null || value === undefined) return null
-  const raw = String(value)
-    .replace(/[\uFF10-\uFF19]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
-    .replace(/\uFF1A/g, ':')
-    .trim()
-  if (!raw) return null
-  const parts = raw.split(':')
-  if (parts.length !== 2 && parts.length !== 3) return null
-  if (!parts.every((part) => /^\d+$/.test(part))) return null
-  const nums = parts.map(Number)
-  if (!nums.every((part) => Number.isSafeInteger(part))) return null
-  if (parts.length === 2) {
-    const [minutes, seconds] = nums
-    if (seconds > 59) return null
-    return minutes * 60 + seconds
-  }
-  const [hours, minutes, seconds] = nums
-  if (minutes > 59 || seconds > 59) return null
-  return hours * 3600 + minutes * 60 + seconds
-}
 
 /** 保留旧导出名；W1.3 timestamps.js 合流后由 parseClock 统一实现。 */
 export function clockToSeconds(value) {
   return parseClock(value)
 }
+
+export { parseClock }
 
 export function parseTimedLines(text) {
   const rows = []
@@ -1671,4 +1648,3 @@ export async function segmentTranscript(ctx, config, { title, timedTranscript, d
     return []
   }
 }
-

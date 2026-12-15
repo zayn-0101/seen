@@ -30,6 +30,8 @@ import {
 import { pickSupplement, templateTraits } from './classify-type.js'
 import { NOTE_FORMAT } from './note-check.js'
 import { manualNoteLinkTarget, normalizeNoteLayout } from './paths.js'
+import { readSeenMeta, serializeSeenMeta } from './note-meta.js'
+import { normalizeTagName } from './tags.js'
 import { spaceCjkMarkdown } from './text.js'
 
 export const AUTO_START = '<!-- AUTO:START -->'
@@ -265,19 +267,29 @@ export function normalizeConcepts(value) {
   for (const item of value) {
     const raw = typeof item === 'string' ? { name: item } : (isPlainObject(item) ? item : null)
     if (!raw) continue
-    const name = cleanInline(raw.name ?? raw.title ?? raw.concept ?? '')
-    if (!name) continue
-    const plain = name.replace(/[\s\p{P}]+/gu, '')
-    if (plain.length < 2 || plain.length > 12) continue
-    if (GENERIC_CONCEPTS.has(plain)) continue
-    if (seen.has(plain)) continue
-    seen.add(plain)
+    const displayName = cleanInline(raw.displayName ?? raw.name ?? raw.title ?? raw.concept ?? '')
+    if (!displayName) continue
+    const hasCjk = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/.test(displayName)
+    if (hasCjk) {
+      const plain = displayName.replace(/[\s\p{P}]+/gu, '')
+      if (plain.length < 2 || plain.length > 8) continue
+      if (GENERIC_CONCEPTS.has(plain)) continue
+    } else {
+      const chars = [...displayName]
+      if (chars.length < 1 || chars.length > 24) continue
+      if (!/[\p{L}\p{N}]/u.test(displayName)) continue
+      if (GENERIC_CONCEPTS.has(displayName.replace(/[\s\p{P}]+/gu, ''))) continue
+    }
+    const lookupKey = conceptKey(displayName)
+    if (!lookupKey || seen.has(lookupKey)) continue
+    seen.add(lookupKey)
+    const tagName = normalizeTagName(displayName)
     const brief = cleanInline(raw.brief ?? raw.desc ?? raw.explanation ?? '')
     const aliases = Array.isArray(raw.aliases)
       ? raw.aliases.map((alias) => cleanInline(alias)).filter(Boolean).slice(0, 3)
       : []
-    result.push({ name, brief, aliases })
-    if (result.length >= 8) break
+    result.push({ name: displayName, displayName, lookupKey, tagName, brief, aliases })
+    if (result.length >= 6) break
   }
   return result
 }
@@ -786,7 +798,7 @@ function buildReviewPairs(source, fallbackCards) {
 }
 
 function renderSeenMeta(meta) {
-  return '<!-- seen-meta\n' + JSON.stringify(meta, null, 2) + '\n-->'
+  return serializeSeenMeta(meta)
 }
 
 function renderV5Numbers(numbers, url, platform) {
@@ -857,16 +869,14 @@ export function patchNoteTypeMarkdown(markdown, { contentType, locked = false, r
   const source = String(markdown ?? '')
   const type = normalizeContentType(contentType)
   const label = contentTypeLabel(type)
-  const metaMatch = source.match(/<!--\s*seen-meta\s*\n([\s\S]*?)\n-->/)
-  if (!metaMatch) {
+  const currentMeta = readSeenMeta(source)
+  if (!currentMeta.found) {
     return { ok: false, code: 'note-format-unsupported', message: '这篇笔记不是当前版式，暂不支持直接改类型' }
   }
-  let meta
-  try {
-    meta = JSON.parse(metaMatch[1])
-  } catch {
+  if (!currentMeta.ok) {
     return { ok: false, code: 'note-format-unsupported', message: '笔记的 seen-meta 无法解析，暂不支持直接改类型' }
   }
+  const meta = currentMeta.meta
   if (!meta || meta.format !== 5) {
     return { ok: false, code: 'note-format-unsupported', message: '这篇笔记不是当前版式，暂不支持直接改类型' }
   }
@@ -876,8 +886,8 @@ export function patchNoteTypeMarkdown(markdown, { contentType, locked = false, r
   if (reason) meta.contentTypeReason = reason
   else delete meta.contentTypeReason
   delete meta.contentTypeConfidence
-  const nextMeta = '<!-- seen-meta\n' + JSON.stringify(meta, null, 2) + '\n-->'
-  let next = source.slice(0, metaMatch.index) + nextMeta + source.slice(metaMatch.index + metaMatch[0].length)
+  const nextMeta = serializeSeenMeta(meta)
+  let next = source.slice(0, currentMeta.start) + nextMeta + source.slice(currentMeta.end)
 
   const frontmatterMatch = next.match(/^---\r?\n([\s\S]*?)\r?\n---/)
   if (!frontmatterMatch) {
