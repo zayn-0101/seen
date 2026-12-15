@@ -1000,3 +1000,31 @@ export async function rememberVideo({ config, title, subject, summary, keyPoints
 - 配置、状态、日志、轮询、编排、工具注册都在这里。
 - 内部工具名：`course_map_status`、`course_map_scan`、`course_map_check`，由服务构造的 ctx.tools 注册表调用（对应 /api/status、/api/scan、/api/check），不是对外公开 API。
 - 内部工具的返回 schema 保持原有风格（raw JSON schema + output.schema + render），供服务层调用。
+
+---
+
+## Track A 演进契约冻结（Wave 1：F04 / F05 向后兼容部分）
+
+> 来源：docs/evolution-execution-plan.md §2（F04、F05）+ §0.2 / §0.3。Wave 1 的 W1.3 / W1.4 启动前由 Tech Lead 冻结。完整 F01–F05 与附表 S1–S2 在 Wave 2 前补齐。
+
+### F04 · LLM 配置来源、传输与健康（Wave 1 兼容部分）
+
+- 配置路径：`server/llm.js` 的 llm.json 路径必须优先 `SEEN_STATE_DIR`（未设置时仍是 `~/.seen/llm.json`），与 `server-integration.test.js` 的隔离测试共用同一规则。
+- 来源决策：`resolveLlmConfig()` 统一决定来源与默认值；LLM 客户端只使用解析后的显式配置，不得在客户端静默回退探测 Magpie（启动时的既有显式探测保留，符合 CLAUDE.md 约定）。
+- Token 上限参数：统一由共享 helper（`buildTokenLimitParam`）同时服务 `testLlmConfig()` 和正式请求；识别带前缀模型名（如 `openai/gpt-5`）与 `o1`/`o3`/`o4` 系列 → `max_completion_tokens`，其余 → `max_tokens`，两个入口不得各写一套。
+- 响应校验：`testLlmConfig()` 必须校验响应 JSON 结构合法且含有效完成字段；HTTP 200 返回 HTML、`{}`、`{"error":...}` 一律判失败。
+- 错误传播：`streamDeltas()` 与非流式分支必须抛出 `data.error`；`AbortSignal.reason` 原样透传；流读取设 60 秒空闲超时并在 `finally` 取消 reader。
+- 健康状态四维（保留 ok/detail 向后兼容）：`{ configured, reachable, modelUsable, modelsEndpointAvailable, checkedAt, detail }`。真实 chat 测试通过即 `modelUsable: true`，不得因 `/models` 404/403 误判不可用。新增 SSE 事件按单对象签名 `broadcast({ type:'llm', data: safeHealth, at: Date.now() })`。
+- O05 统计回调预留（Wave 3 才实现）：区分一次业务调用与实际底层请求次数（含空答重试与备用模型）；无 usage 标 `usageAvailable:false`，不得为拿 usage 重放成功请求，统计写失败不影响主流程。
+
+### F05 · 卡片身份与解析兼容（Wave 1 兼容部分）
+
+- 四概念分离：`noteId`（笔记身份）、`cardId`（卡片身份，对外保持 64 位十六进制兼容映射）、`contentRevision`（题目/答案内容版本）、`revision`（评分并发控制令牌，不兼任题目版本）。Wave 1 不得改变既有卡片 ID、排期算法与档案格式。
+- 旧卡与改题规则（与 docs/obsidian-storage-plan.md:95-101、storage.test.js:560 一致）：调整顺序或排版空白 → 保留旧成绩；实质改题/改答案 → 默认视为新题独立排期，保留旧卡历史退出活动牌组，仅用户明确选择承接时关联。
+- 解析器升级兼容：修复 `std::vector`（`indexOf('::')`）与多行 `?` 卡片解析时，必须保留旧解析器对照读取；当同一原文仅因解析器修复产生唯一确定映射时建立旧键关联，不自动改写原件，不让存量成绩失配；Wave 1 结束前旧卡成绩零变化、零失配。
+- 纯解析模块：`note-meta.js` / `note-sections.js` / `card-parser.js` / `timestamps.js` 禁读盘、禁模型、禁依赖 obsidian.js / render.js / index.js。`seen-meta` 序列化必须把 `-->` 输出为字面 `--\u003e` 转义序列，解析兼容 `\r?\n`。
+
+### 附表（Wave 1 相关）
+
+- 数据流向（S1 摘要）：原始字幕 / 转写原文是数字与原话的唯一接地依据；校对后字幕只做专名 / 术语（带 span）证据，不得作为数字证据；用户手写区（MANUAL / 我的补充）与含个人想法的回顾严禁进入任何模型、接地、档案与日志，只能纯本地浏览。
+- 事件签名（S2）：`broadcast({ type, data, at })` 单对象；状态枚举 `accepted / running / committing / committed / unchanged / cancelled / failed / partial / recovery-required`；`recovery-required` 客户端不得当普通失败自动重试。
