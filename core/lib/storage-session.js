@@ -7,8 +7,8 @@ import { noteKey, digest } from './note-versions.js'
 import { registeredNotes } from './storage-guard.js'
 import { previewStorage } from './storage-preview.js'
 import { storageIO } from './storage-io.js'
-import { encode } from './learning-archive.js'
-import { advance, append, initialize, operation, readJournal, transfer } from './learning-journal.js'
+import { encode, isArchiveRecordTooLarge } from './learning-archive.js'
+import { advance, append, initialize, operation, readJournal, requestMatches, transfer } from './learning-journal.js'
 
 // 前台采样是纯运行态信息：不参与换机档案，也不参与启用前的业务状态一致性比较。
 function businessState(value) {
@@ -16,10 +16,20 @@ function businessState(value) {
   return rest
 }
 
-export function storageSession({ config, state, persistState, protect, busy, disabled, recoverEdits }) {
+export function storageSession({ config, state, persistState, protect, busy, disabled, recoverEdits, rebuildDerivedPages, rebuildKnowledgePages, logger }) {
   const io = storageIO(config)
   let mode = 'legacy', journal, offer
   let queue = Promise.resolve()
+  const logs = []
+  function recordError(scope, error) {
+    const item = { at: Date.now(), scope, name: error?.name || 'Error', code: error?.code || 'unknown',
+      message: String(error?.message || error).slice(0, 400) }
+    logs.push(item)
+    if (logs.length > 100) logs.shift()
+    if (typeof logger === 'function') logger(item)
+    else if (logger && typeof logger.log === 'function') logger.log(item)
+    return item
+  }
   function serial(fn) {
     const result = queue.then(fn)
     queue = result.catch(() => {})
@@ -28,7 +38,7 @@ export function storageSession({ config, state, persistState, protect, busy, dis
   function status() {
     const m = journal?.manifest
     return { mode, lastSeq: m?.lastSeq, generation: m?.generation, updatedAt: m?.updatedAt,
-      code: m?.head.slice(0, 10), released: m?.writerId === '' }
+      code: m?.head.slice(0, 10), released: m?.writerId === '', lastError: logs.at(-1) || null }
   }
   function block() {
     mode = 'blocked'
@@ -56,6 +66,7 @@ export function storageSession({ config, state, persistState, protect, busy, dis
     const edit = await io.edit()
     if (!edit && !tx && !device && !state.libraryId && !archive) return false
     try {
+      protect('storage-checking')
       const data = await io.scan()
       let current = tx ? await io.resume(tx, data) : readJournal(data, Boolean(edit))
       const { manifest } = current
@@ -83,8 +94,11 @@ export function storageSession({ config, state, persistState, protect, busy, dis
         persistState()
         if (tx) io.finish()
       }
+      const rebuild = rebuildDerivedPages || rebuildKnowledgePages
+      if (writable && typeof rebuild === 'function') await rebuild(current)
       protect(writable ? '' : 'storage-archive')
-    } catch {
+    } catch (error) {
+      recordError('storage.open', error)
       block()
     }
     return true
@@ -141,6 +155,8 @@ export function storageSession({ config, state, persistState, protect, busy, dis
         protect(release ? 'storage-archive' : '')
         return { ...status(), backup }
       } catch (error) {
+        recordError('storage.confirm', error)
+        if (isArchiveRecordTooLarge(error)) { protect(''); throw error }
         block()
         throw error
       }
@@ -172,11 +188,11 @@ export function storageSession({ config, state, persistState, protect, busy, dis
     return serial(async () => {
       if (mode !== 'writer' || disabled()) return taskReadOnly()
       try { await io.verify(journal) }
-      catch (error) { block(); throw error }
+      catch (error) { recordError('storage.verify', error); block(); throw error }
       const op = operation(action, args)
       const existing = journal.operations.get(op.id)
       if (existing) {
-        if (existing.request !== op.request) throw new Error('操作编号已使用，请刷新后重试')
+        if (!requestMatches(existing, op)) throw new Error('操作编号已使用，请刷新后重试')
         if (action === 'grade') return existing.put.find(([key]) => key === 'card:' + args.cardId)?.[1].progress
         return { ok: true, repeated: true }
       }
@@ -196,6 +212,11 @@ export function storageSession({ config, state, persistState, protect, busy, dis
         await save(action, args, op, draft)
         if (!draft) io.endEdit()
       } catch (error) {
+        recordError('storage.save', error)
+        if (isArchiveRecordTooLarge(error)) {
+          if (!draft) { try { io.endEdit() } catch {} }
+          throw error
+        }
         block()
         throw error
       }
@@ -205,5 +226,5 @@ export function storageSession({ config, state, persistState, protect, busy, dis
   function taskReadOnly() {
     return Promise.reject(new Error('当前不可写，请核对设备和清单'))
   }
-  return { open: archive => serial(() => open(archive)), run, api: { status, prepare, confirm } }
+  return { open: archive => serial(() => open(archive)), run, logs: () => logs.slice(), api: { status, prepare, confirm, logs: () => logs.slice() } }
 }

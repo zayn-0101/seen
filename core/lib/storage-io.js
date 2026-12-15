@@ -22,6 +22,7 @@ async function optional(path) {
 
 export function storageIO(config) {
   const { stateDir, vaultPath, noteRoot } = config
+  const fault = typeof config.fault === 'function' ? config.fault : null
   const devicePath = join(stateDir, 'storage-device.json')
   const pendingPath = join(stateDir, 'storage-pending.json')
   const editPath = join(stateDir, 'storage-edit.json')
@@ -121,19 +122,36 @@ export function storageIO(config) {
       next.set(file, content)
     }
     const journal = candidate || readJournal({ ...data, parts: next })
+    requireMatch(isDeepStrictEqual(journal.parts, next))
     const { manifest } = journal
     const original = await binding()
     requireMatch(isDeepStrictEqual(original, tx.device) || original?.proof === digest(target))
-    for (const [relPath, expectedText, content] of writes) {
+    // 先写完所有数据卷并逐卷读回；此刻旧清单仍必须原样，设备身份也必须是事务开始时的。
+    for (const [index, [relPath, expectedText, content]] of writes.slice(0, -1).entries()) {
       const existing = await text(relPath)
       if (existing === content) continue
       requireMatch(existing === expectedText && await text(path) === before)
       await writeVaultText({ vaultPath, relPath, content, expectedText })
       requireMatch(await text(relPath) === content)
+      if (fault) await fault('after-volume', relPath, index + 1)
     }
-    requireMatch(await text(path) === target)
+    if (await text(path) !== target) {
+      requireMatch(await text(path) === before)
+      for (const [file, content] of journal.parts) if (file !== path) requireMatch(await text(file) === content)
+      requireMatch(await text(path) === before && isDeepStrictEqual(await binding(), tx.device))
+      const [relPath, expectedText, content] = writes.at(-1)
+      requireMatch(relPath === path && expectedText === before && await text(relPath) === expectedText)
+      await writeVaultText({ vaultPath, relPath, content, expectedText })
+      requireMatch(await text(path) === target)
+      if (fault) await fault('after-manifest')
+    }
+    // 清单切换后再次核对提交结果与设备身份，然后才写本机 device 证明。
+    for (const [file, content] of journal.parts) requireMatch(await text(file) === content)
+    const after = await binding()
+    requireMatch(isDeepStrictEqual(after, tx.device) || after?.proof === digest(target))
     writeLocal(devicePath, { libraryId: manifest.libraryId, generation: manifest.generation,
       lastSeq: manifest.lastSeq, head: manifest.head, writerId: release ? '' : manifest.writerId, proof: digest(target) })
+    if (fault) await fault('after-device')
     return journal
   }
 
@@ -147,7 +165,9 @@ export function storageIO(config) {
     const tx = { root: noteRoot, vault: digest(vaultPath), before, writes, release, device: await binding() }
     requireMatch(!await pending() && await text(path) === before)
     candidate ||= readJournal({ ...data, parts: next })
+    requireMatch(isDeepStrictEqual(candidate.parts, next))
     writeLocal(pendingPath, tx)
+    if (fault) await fault('after-pending')
     return resume(tx, data, candidate)
   }
   return { scan, snapshot, backup, verify, binding, pending, resume, commit, finish, path, edit, beginEdit, endEdit }

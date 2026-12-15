@@ -635,3 +635,135 @@ test('同一笔记库的旧副本不能覆盖本机已经确认的更新', async
   await assert.rejects(stale.storage.prepare('takeover'), /不能/)
   assert.equal(await readFile(join(b.stateDir, 'state.json'), 'utf8'), local)
 })
+
+const W22_BULK_SESSIONS = 2601
+
+test('W2.2 2,600+ 条记录多卷提交在五个中断点都能恢复', async t => {
+  const { cp } = await import('node:fs/promises')
+  const { storageIO } = await import('../lib/storage-io.js')
+  const { append, operation, readJournal } = await import('../lib/learning-journal.js')
+  const base = await prepareFixture(t)
+  await base.api.storage.confirm(base.offer.token)
+  const data = await storageIO(base.f).scan()
+  const journal = readJournal(data)
+  const card = readCards(base.documents.get(notePath), base.row)[0]
+  const bulk = JSON.parse(JSON.stringify(journal.state))
+  bulk.learning.sessions ||= []
+  const beforeSessions = bulk.learning.sessions.length
+  for (let i = 0; i < W22_BULK_SESSIONS; i++)
+    bulk.learning.sessions.push({ cardId: card.cardId, notePath, at: 1700000000000 + i, rating: 'easy' })
+  const op = operation('feedback', { notePath, action: 'star', operationId: 'bulk-2601' })
+  const next = append(journal, bulk, data.documents, 'feedback', op)
+  const newVolumes = [...next.keys()].filter(file => !data.parts.has(file) && file.includes('/变更/'))
+  assert.ok(newVolumes.length >= 2, '需要至少两卷变更记录：' + newVolumes.length)
+  for (const point of ['after-pending', 'after-volume:1', 'after-volume:2', 'after-manifest', 'after-device']) {
+    const f = await fixture(t)
+    await cp(base.f.vaultPath, f.vaultPath, { recursive: true })
+    for (const name of ['state.json', 'storage-device.json'])
+      await cp(join(base.f.stateDir, name), join(f.stateDir, name))
+    let hit = false
+    const io = storageIO({ ...f, async fault(stage, relPath, index) {
+      if (!hit && (stage === point || (stage === 'after-volume' && 'after-volume:' + index === point))) {
+        hit = true
+        throw new Error('注入中断 ' + point)
+      }
+    } })
+    await assert.rejects(io.commit(data, next), /注入中断/)
+    assert.equal(hit, true, point)
+    const recovered = await f.boot()
+    assert.equal(recovered.storage.status().mode, 'writer', point)
+    const rebuilt = readJournal(await storageIO(f).scan())
+    assert.equal(rebuilt.state.learning.sessions.length, beforeSessions + W22_BULK_SESSIONS, point)
+    assert.equal(await storageIO(f).pending(), null, point)
+  }
+})
+
+test('W2.2 第二卷写入期间篡改第一卷会被拦截并保留待恢复事务', async t => {
+  const { cp } = await import('node:fs/promises')
+  const { storageIO } = await import('../lib/storage-io.js')
+  const { append, operation, readJournal } = await import('../lib/learning-journal.js')
+  const base = await prepareFixture(t)
+  await base.api.storage.confirm(base.offer.token)
+  const data = await storageIO(base.f).scan()
+  const journal = readJournal(data)
+  const card = readCards(base.documents.get(notePath), base.row)[0]
+  const bulk = JSON.parse(JSON.stringify(journal.state))
+  bulk.learning.sessions ||= []
+  for (let i = 0; i < W22_BULK_SESSIONS; i++)
+    bulk.learning.sessions.push({ cardId: card.cardId, notePath, at: 1700000000000 + i, rating: 'easy' })
+  const next = append(journal, bulk, data.documents, 'feedback', operation('feedback', { notePath, action: 'star', operationId: 'bulk-tamper' }))
+  const f = await fixture(t)
+  await cp(base.f.vaultPath, f.vaultPath, { recursive: true })
+  for (const name of ['state.json', 'storage-device.json'])
+    await cp(join(base.f.stateDir, name), join(f.stateDir, name))
+  let hit = false
+  const io = storageIO({ ...f, async fault(stage, relPath, index) {
+    if (!hit && stage === 'after-volume' && index === 1) {
+      hit = true
+      await writeFile(join(f.vaultPath, relPath), '篡改第一卷')
+    }
+  } })
+  await assert.rejects(io.commit(data, next), /清单或写入位置已变化/)
+  assert.equal(hit, true)
+  assert.notEqual(await io.pending(), null)
+  const blocked = await f.boot()
+  assert.equal(blocked.storage.status().mode, 'blocked')
+  assert.equal(blocked.storage.status().lastError.scope, 'storage.open')
+  assert.match(blocked.storage.status().lastError.message, /清单或写入位置已变化/)
+  assert.ok(blocked.storage.logs().length > 0)
+  assert.equal(await readFile(join(f.vaultPath, [...next.keys()].find(file => !data.parts.has(file) && file.includes('/变更/'))), 'utf8'), '篡改第一卷')
+})
+
+test('W2.2 单条记录超限在 baseline 与 append 都返回精确的 archive-record-too-large', async t => {
+  const { buildBaseline, isArchiveRecordTooLarge } = await import('../lib/learning-archive.js')
+  const { storageIO } = await import('../lib/storage-io.js')
+  const { advance, operation, readJournal } = await import('../lib/learning-journal.js')
+  const { state, documents, row } = sample()
+  const key = noteKey(row)
+  const hugeDays = Array.from({ length: 30000 }, () => '2026-01-01')
+  const hugeState = JSON.parse(JSON.stringify(state))
+  hugeState.learning ||= {}
+  hugeState.learning.notes ||= {}
+  hugeState.learning.notes[key] = { ...(hugeState.learning.notes[key] || {}), readDays: hugeDays }
+  const check = error => {
+    assert.equal(isArchiveRecordTooLarge(error), true)
+    assert.equal(error.code, 'archive-record-too-large')
+    assert.equal(error.limitBytes, 262144)
+    assert.ok(error.requiredBytes > 262144)
+    assert.equal(error.retryable, false)
+    assert.equal(error.message, '单条学习记录超过档案容量限制，本次变更未提交。')
+    assert.equal(JSON.parse(JSON.stringify(error)).ok, false)
+    return true
+  }
+  assert.throws(() => buildBaseline({ state: hugeState, documents, noteRoot }), error => check(error) && error.phase === 'baseline' && error.recordType === 'note')
+  const base = await prepareFixture(t)
+  await base.api.storage.confirm(base.offer.token)
+  const data = await storageIO(base.f).scan()
+  const journal = readJournal(data)
+  const huge = JSON.parse(JSON.stringify(journal.state))
+  huge.learning ||= {}
+  huge.learning.notes ||= {}
+  huge.learning.notes[key] = { ...(huge.learning.notes[key] || {}), readDays: hugeDays }
+  assert.throws(() => advance(journal, journal.state.learning, huge.learning, 'feedback', { notePath, action: 'star' }, operation('feedback', { notePath, action: 'star', operationId: 'too-large' })),
+    error => check(error) && error.phase === 'append' && error.recordType === 'note')
+  assert.deepEqual(journal.parts, data.parts)
+})
+
+test('W2.2 旧 operationId 的旧六元素摘要仍被接受，新请求摘要保持类型化', async () => {
+  const { digest } = await import('../lib/note-versions.js')
+  const { operation, partId, requestMatches } = await import('../lib/learning-journal.js')
+  const args = { notePath, cardId: 'a'.repeat(64), revision: 3, rating: 'easy', operationId: 'legacy-op' }
+  const op = operation('grade', args)
+  const legacy = digest(JSON.stringify(['grade', args.notePath, args.cardId, args.revision, args.rating, undefined]))
+  assert.equal(op.legacyRequest, legacy)
+  assert.notEqual(op.request, legacy)
+  assert.equal(requestMatches({ request: legacy }, op), true)
+  assert.equal(requestMatches({ request: op.request }, op), true)
+  assert.equal(requestMatches({ request: digest('other') }, op), false)
+  assert.equal(operation('grade', { ...args }).request, op.request)
+  assert.equal(operation('grade', { ...args, rating: 'hard' }).request === op.request, false)
+  assert.equal(partId(op.id, 0), op.id)
+  assert.equal(partId(op.id, 1), digest(op.id + ':part:1'))
+  assert.match(partId(op.id, 1), /^[a-f0-9]{64}$/)
+  assert.throws(() => operation('grade', { ...args, operationId: 'a'.repeat(64) + ':part:1' }), /内部保留编号/)
+})
