@@ -746,3 +746,31 @@ test('E4.3：知识对照关系中文名与秒数链接辅助函数', async () =
   assert.match(module.knowledgeDiffTimeUrl('https://www.bilibili.com/video/BVx', 65), /[?&]t=65$/)
   assert.equal(module.knowledgeDiffTimeUrl('javascript:alert(1)', 1), '')
 })
+
+test('E4.4：知识对照面板生成前及生成后都显示「模型归纳，非事实核验」固定声明', async () => {
+  const backend = kdBackend()
+  const { doc } = await harness({ backend })
+  await openReader(doc)
+  const panel = byClass(doc.reader, 'knowledge-diff-panel')[0]
+  const disclaimer = byClass(panel, 'knowledge-diff-disclaimer')[0]
+  assert.ok(disclaimer, '生成前显示固定声明')
+  assert.equal(disclaimer.textContent, '模型归纳，非事实核验。证据只证原文出处，不代表事实已核实。')
+  assert.ok(panel.textContent.includes('模型归纳，非事实核验'))
+  assert.equal(backend.kdCalls, 0, '声明不依赖生成请求')
+
+  await button(panel, '生成知识对照').click()
+  await settle()
+  assert.equal(byClass(panel, 'knowledge-diff-item').length, 4)
+  assert.equal(byClass(panel, 'knowledge-diff-disclaimer')[0].textContent, '模型归纳，非事实核验。证据只证原文出处，不代表事实已核实。')
+  assert.ok(panel.textContent.includes('模型归纳，非事实核验'), '生成结果保留固定声明')
+
+  const empty = kdBackend()
+  empty.kdResponse = { ok: true, generated: false, reason: 'no-evidence', items: [], reportPath: null, dropped: 0 }
+  const emptyRun = await harness({ backend: empty })
+  await openReader(emptyRun.doc)
+  const emptyPanel = byClass(emptyRun.doc.reader, 'knowledge-diff-panel')[0]
+  assert.ok(emptyPanel.textContent.includes('模型归纳，非事实核验'), '无依据时也显示声明')
+  await button(emptyPanel, '生成知识对照').click()
+  await settle()
+  assert.ok(emptyPanel.textContent.includes('模型归纳，非事实核验'), '无依据结果生成后仍保留声明')
+})

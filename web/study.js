@@ -273,7 +273,8 @@ export function mount({
         throw error
       }
     }, 'solid')
-    panel.append(label('选择一篇相关笔记，由你主动生成知识对照。'), row(picker, generate), result)
+    const disclaimer = el('p', 'knowledge-diff-disclaimer', '模型归纳，非事实核验。证据只证原文出处，不代表事实已核实。')
+    panel.append(disclaimer, label('选择一篇相关笔记，由你主动生成知识对照。'), row(picker, generate), result)
     return panel
   }
   let serial = 0,

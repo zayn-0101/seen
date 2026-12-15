@@ -797,6 +797,14 @@
 .knowledge-diff-panel {
   margin-top: 14px;
 }
+.knowledge-diff-disclaimer {
+  margin: 8px 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--accent);
+  color: var(--muted);
+  background: var(--surface-soft);
+  font-size: 13px;
+}
 .knowledge-diff-select {
   min-width: min(280px, 100%);
 }
