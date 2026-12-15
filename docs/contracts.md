@@ -399,10 +399,12 @@ export function shouldProofread(source: string): boolean
 export function splitProofreadChunks(text: string, { maxChars = 2500, overlap = 200 } = {}): string[]
 export function buildProofreadPrompt({ title, source, text, index, total } = {}): string
 export function parseProofreadJson(text: string): { corrections: any[] } | null
-export function normalizeCorrections(raw: any, { transcript = '' } = {}): { corrections: Correction[], rejected: Rejection[] }
+export function normalizeCorrections(raw: any, { transcript = '', segments = null } = {}): { corrections: Correction[], rejected: Rejection[] }
+export function splitProofreadChunkSpans(text: string, { maxChars = 2500, overlap = 200 } = {}): Array<{ text: string, start: number, end: number }>
+export function buildProofreadCacheKey(ctx, config, { title = '', source = '', text = '', chunkChars = 2500, chunkOverlap = 200 } = {}): string
 export function applyCorrections(text: string, corrections: Correction[], { minConfidence = 'high' } = {}): { text: string, applied: Correction[], skipped: Correction[] }
 export function mergeCorrections(lists: Correction[][]): Correction[]
-export async function proofreadTranscript(ctx, config, { title, transcript, timedTranscript, source, cacheDir, chunkChars = 2500, concurrency = 3 } = {}): Promise<{
+export async function proofreadTranscript(ctx, config, { title, transcript, timedTranscript, source, cacheDir, chunkChars = 2500, chunkOverlap = 200, concurrency = 3, signal = null } = {}): Promise<{
   transcript: string,
   timedTranscript: string,
   corrections: Correction[],
@@ -418,6 +420,8 @@ export async function proofreadTranscript(ctx, config, { title, transcript, time
 - 缓存版本为 3。分块大小、版本或输入变动会使缓存失效。
 - 校对结果缓存在 `<stateDir>/proofread/<sha256>.json`，键包含标题、来源、纯文本和带时间轴文本；缓存命中不再调用模型。
 - 原始字幕存档不写校对结果；校对只作用于进入总结的副本。
+- `normalizeCorrections` 的 accepted 记录带 `sourceStart/sourceEnd/segmentIds/applied/rejectionReason`（rejectionReason：`numeric` / `ambiguous-location` / `bad-location` / `not-found` / `conflict` / `overlap` 等）；数字类修改被拒绝。`proofreadTranscript` 支持可选 `signal`，取消时抛出 `AbortSignal.reason`，不吞成普通块失败。
+- 校对缓存键接口为 `buildProofreadCacheKey(ctx, config, { title, source, text, chunkChars, chunkOverlap })`；`PROOFREAD_VERSION = 4`，`PROOFREAD_RULE_VERSION = 'proofread-rules-v2'`。
 
 ## lib/grounding.js
 
@@ -426,10 +430,11 @@ export function normalizeGroundingText(value: string): string
 export function buildGroundingSource({ title, desc, transcript, timedTranscript } = {}): string
 export function isGrounded(value: string, source: string): boolean
 export function isGroundedEntity(value: string, source: string, support = ''): boolean
+export function extractNumericClaims(value: any): string[]
 export function numericCheck(transcript: string): (text: string, context?: string) => boolean
-export function groundSummary(summary: SummaryResult, { title, desc, transcript, timedTranscript } = {}): {
+export function groundSummary(summary: SummaryResult, { title, desc, transcript, timedTranscript, proofread = null, proofreadCorrections = null } = {}): {
   summary: SummaryResult,
-  dropped: { concepts: any[], terms: any[], resources: any[], quotes: any[], numbers: any[], claims?: string[] },
+  dropped: { concepts: any[], terms: any[], resources: any[], quotes: any[], numbers: any[], claims?: string[], discussion?: any[] },
   grounded: boolean,
   sourceLength: number,
 }
@@ -439,7 +444,9 @@ export function countDropped(dropped: object): number
 - 用标题、简介、原始字幕和去时间戳的原始时间轴文本拼成核对依据；NFKC、小写、去标点/符号/空白后做子串匹配。
 - 概念、别名、术语和资源按归一化文本匹配。别名和资源要求直接命中，原话须在去除空白的字幕中逐字出现。
 - 概念和术语优先精确命中。含拉丁字母或数字时不做近似匹配。中文双字缩写允许在 4 字间距内顺序出现。较长名称需有解释中的原文片段并覆盖至少四分之三的不同汉字，拉丁字母占主导的素材可凭解释片段支持译名。
-- `numericCheck` 在字幕中比对完整数值、识别到的单位及部分分组名称。未通过的关键数字、问题、答案、知识点和问答卡会被过滤，摘要改为待核对提示。这项检查无法判定所有事实或因果关系。
+- **数据流向（S1）**：原始字幕 / 转写原文是数字与原话唯一接地依据；`proofread` / `proofreadCorrections` 只经 `proofreadEntityText` 提供带 span 的专名 / 术语证据，不得作为数字证据（`extractNumericClaims` 只看原始字幕、标题和简介）。
+- `numericCheck(transcript)` 与 `extractNumericClaims(value)` 在字幕中比对完整数值、识别到的单位及部分分组名称。未通过的关键数字、问题、答案、知识点、问答卡、结构模板和讨论项会被过滤，并逐项记入 `dropped.claims`（`summary` / `question` / `answer` / `card` / `point` / `discussion` / `template`）与 `dropped.discussion`。
+- **摘要按完整语义句隔离**：只删数字核验失败的整句及紧跟的指代句，绝不按逗号切；摘要全坏时才改为待核对提示。旧稿保护与 2 分封顶继续适用。这项检查无法判定所有事实或因果关系。
 - 无字幕且归一化依据不足 10 字时原样返回 `grounded: false`。
 
 ## lib/classify-type.js
@@ -1129,5 +1136,17 @@ Lane B 的 `analyze.js` 用 `parseClock` 语义替代现有 `clockToSeconds` 的
 ### 附表 S2 · 统一状态、错误码与事件契约
 - **全链路状态枚举**：`accepted`、`running`、`committing`、`committed`、`unchanged`、`cancelled`、`failed`、`partial`（已有可观察部分副作用）、`recovery-required`（恢复完成前限制后续写入，客户端严禁当普通失败自动重试）。
 - **SSE 广播签名**：统一保持 `server/index.js:202-205` 单对象形态 `broadcast({ type, data, at })`；新增 `llm`、`install`、`task` 事件需同时实现服务端广播与 Web/Swift 消费。
+
+
+---
+
+## Track A · W2.6 任务队列与统一提交器接口（Wave 2 实现契约）
+
+- `core/lib/process-queue.js` 的 `createTaskQueue({ run, keyOf = () => '', onError, onState, maxPending = 8, maxPreparing = 1, rejectOnError = false })` 返回 `{ push, submit, enqueue, clear, cancel, size, whenIdle, busy, getTask, listTasks }`。旧 `createProcessQueue` 的 API 与语义保持不变（旧测试依赖）。
+- 任务生命周期状态：`queued → preparing → ready-to-commit → committing → committed | unchanged | partial | cancelled | failed | recovery-required`。每个任务有稳定的 `taskId` 与 `AbortController`；`cancel(taskId)` 对 queued/preparing/ready-to-commit 可取消，进入 `committing` 后返回 `{ ok:false, code:'committing' }` 且不打断短提交。
+- `getTask(taskId)` / `listTasks()` 快照字段：`{ taskId, state, createdAt, updatedAt, key, automatic, title, source, outcome, notePath, warnings, message, stats }`。
+- 控制器对外接口：`enqueueTask(input) -> { ok:true, accepted:true, taskId, state:'queued' } | { ok:false, code:'queue-full', ... }`；`cancelTask(taskId)`、`getTask(taskId)`、`listTasks()`、`getStatsEvents()`。SSE 事件 `type:'task'` 的 data 为任务快照；`type:'stats'` 的 data 为带 `taskId`、`at` 的 O05 统计记录。
+- `scan()` 的同步 Promise 返回保留旧字段并追加 F01：`outcome`（`committed|unchanged|partial|recovery-required|failed|cancelled`）、`operationId`（即 taskId）、`persisted`、`warnings` 与 `taskId`。仅 `outcome==='committed'` 才执行 `openInObsidian`、`mnemon`、`emit('saved')`；`recovery-required` 时绝不当普通失败自动重试。
+- 提交阶段的 storage 业务参数：`{ operationId: taskId, videoIdentity, targetNotePath, intent }`（对应 learning-journal 的 capture 请求摘要）。准备阶段不持 `storage.run` 锁；study 局部编辑用独立串行 `studyEditQueue` 提交，不排在慢准备之后。
 
 

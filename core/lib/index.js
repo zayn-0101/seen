@@ -10,7 +10,8 @@
 
 import { createStudy } from './study.js'
 import { versionStore, readRegistered, contentLoss, readCards } from './note-versions.js'
-import { createHash } from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, appendFileSync, statSync, renameSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -29,10 +30,11 @@ import { getBilibiliCookieHeader } from './session.js'
 import { fetchTranscript } from './transcript.js'
 import { findYtDlp } from './ytdlp.js'
 import { videoIdentity, detectSource, extractDouyinId, extractYoutubeId, isDouyinJingxuanUrl, isYoutubeShortsUrl, sourceLabel } from './source.js'
-import { fetchDouyinContent, findChrome, findFfmpeg } from './douyin.js'
-import { findWhisperCli, findWhisperModel } from './whisper.js'
-import { fetchYoutubeContent, probeYoutube, youtubeWatchUrl } from './youtube.js'
+import { fetchDouyinContent, fetchDouyinMetadata, fetchDouyinTranscript, findChrome, findFfmpeg } from './douyin.js'
+import { findWhisperCli, findWhisperModel, isCancelledError, toCancelledError } from './whisper.js'
+import { fetchYoutubeContent, fetchYoutubeMetadata, fetchYoutubeTranscript, probeYoutube, youtubeWatchUrl } from './youtube.js'
 import { renderVideoNoteV5 } from './render.js'
+import { managedText } from './note-sections.js'
 import { proofreadTranscript, shouldProofread } from './proofread.js'
 import { groundSummary, countDropped } from './grounding.js'
 import { classifyNoteDecision, metadataNoteGate, NOTE_GATE, METADATA_GATE, PENDING_REASONS } from './note-gate.js'
@@ -53,7 +55,7 @@ import { parseTranscriptNote, renderTranscriptNote, transcriptNoteOwner } from '
 import { collectReviews, initialReview, nextReview, normalizeRating } from './review-schedule.js'
 import { VAULT_HINT, createVaultGuard, probeVaultAccess } from './vault-access.js'
 import { findMnemon, rememberVideo } from './mnemon.js'
-import { createProcessQueue } from './process-queue.js'
+import { createProcessQueue, createTaskQueue } from './process-queue.js'
 import { acquireInstanceLock, releaseInstanceLock } from './instance-lock.js'
 
 export { LOCK_EMPTY_STALE_MS, inspectInstanceLock, createInstanceLock, removeStaleInstanceLock, acquireInstanceLock, releaseInstanceLock } from './instance-lock.js'
@@ -144,6 +146,7 @@ function makeLogger(stateDir) {
 
 export function apply(ctx, rawConfig = {}) {
   const config = resolveConfig(rawConfig)
+  if (typeof rawConfig[Symbol.for('seen.test.fault')] === 'function') config.fault = rawConfig[Symbol.for('seen.test.fault')]
 
   let vaultPath
   try {
@@ -227,7 +230,7 @@ export function apply(ctx, rawConfig = {}) {
   let stagedRecovery = null
   let disposed = false
   const storage = storageSession({
-    config: { vaultPath, noteRoot: config.noteRoot, stateDir: config.stateDir },
+    config: { vaultPath, noteRoot: config.noteRoot, stateDir: config.stateDir, fault: config.fault },
     state, persistState,
     async recoverEdits() {
       await reconcilePendingState()
@@ -240,6 +243,8 @@ export function apply(ctx, rawConfig = {}) {
     busy: () => started || processQueue.size() || openBatches || stagedRecovery,
     disabled: () => Boolean(fixedReason || disposed || recoveryPromise || vaultGuard.isBlocked() ||
       (readOnly && readOnlyReason !== 'storage-archive')),
+    rebuildDerivedPages: async () => rebuildKnowledgePages(),
+    logger,
   })
   function schedulePendingRecovery() {
     if (fixedReason || disposed) return Promise.resolve()
@@ -648,13 +653,17 @@ export function apply(ctx, rawConfig = {}) {
     return { title, source, bvid, videoId, page, key }
   }
 
-  async function processTitle(input) {
+  async function processTitle(input, control = null) {
     const { title: rawTitle, source, bvid: inputBvid, videoId: inputVideoId, page: inputPage, key } = identifyInput(input)
     let activeKey = key
     let displayTitle = ''
     let noteWritten = false
     const warnings = []
+    const taskSignal = control?.signal || null
+    const reportStats = (record) => { try { control?.recordStats?.(record) } catch { /* 统计失败不影响主流程 */ } }
+    const throwIfAborted = () => { if (taskSignal?.aborted || control?.isCancelled?.()) throw toCancelledError(taskSignal?.reason) }
     try {
+      throwIfAborted()
       // 重整理使用本地字幕存档时，不重新抓取平台内容，也不重新转写。
       const refresh = Boolean(input?.refresh)
       const archiveOnly = Boolean(input?.archiveOnly)
@@ -743,16 +752,19 @@ export function apply(ctx, rawConfig = {}) {
         logger.log('bili cookie=' + (cookieHeader ? 'ok' : 'none'))
       }
       let content = prefetchedContent
+      let douyinMetadata = null
+      let youtubeMetadata = null
       if (!archiveOnly && config.fetchContent) {
         if (source === 'douyin') {
           emit('fetching', { source, title: rawTitle, message: '解析抖音精选页面，下载音频并转写' })
-          content = await fetchDouyinContent({
+          douyinMetadata = await fetchDouyinMetadata({
             url: input?.url || (inputVideoId ? 'https://www.douyin.com/video/' + inputVideoId : ''),
-            title: rawTitle,
             config,
             force: Boolean(input?.force),
             onProgress: (progress) => emit('progress', { source, automatic: Boolean(input?.automatic), ...progress }),
+            signal: taskSignal,
           })
+          content = douyinMetadata.content
           logger.log('douyin content title=' + JSON.stringify(content?.title || rawTitle) + ' videoId=' + (content?.videoId || 'none') + ' transcript=' + (content?.fetchStats?.transcript || 0) + ' comments=' + (content?.fetchStats?.totalComments || 0))
           emit('content', { source, videoId: content?.videoId || null, title: content?.title || rawTitle, fetchStats: content?.fetchStats || null, chapters: [] })
           if (content?.videoId) {
@@ -763,15 +775,16 @@ export function apply(ctx, rawConfig = {}) {
           }
         } else if (source === 'youtube') {
           emit('fetching', { source, title: rawTitle, message: '解析 YouTube 视频，获取字幕或本地转写' })
-          content = await fetchYoutubeContent({
+          youtubeMetadata = await fetchYoutubeMetadata({
             url: input?.url || (inputVideoId ? youtubeWatchUrl(inputVideoId) : ''),
-            title: rawTitle,
             config,
             force: Boolean(input?.force),
             automatic,
             confirmed: userConfirmed,
             onProgress: (progress) => emit('progress', { source, automatic: Boolean(input?.automatic), ...progress }),
+            signal: taskSignal,
           })
+          content = youtubeMetadata.content
           logger.log('youtube content title=' + JSON.stringify(content?.title || rawTitle) + ' videoId=' + (content?.videoId || 'none') + ' source=' + (content?.transcriptSource || 'none') + ' transcript=' + (content?.fetchStats?.transcript || 0))
           emit('content', { source, videoId: content?.videoId || null, title: content?.title || rawTitle, fetchStats: content?.fetchStats || null, chapters: content?.chapters || [] })
           if (content?.videoId) {
@@ -790,6 +803,7 @@ export function apply(ctx, rawConfig = {}) {
             automatic: Boolean(input?.automatic),
             force: Boolean(input?.force),
             confirmed: userConfirmed,
+            signal: taskSignal,
           })
           logger.log('bili content title=' + JSON.stringify(rawTitle) + ' matched=' + Boolean(content?.matched) + ' bvid=' + (content?.bvid || 'none') + ' danmaku=' + (content?.fetchStats?.danmaku || 0) + ' comments=' + (content?.fetchStats?.comments || 0) + ' transcript=' + (content?.fetchStats?.transcript || 0))
           emit('content', { source, bvid: content?.bvid || null, title: content?.title || rawTitle, fetchStats: content?.fetchStats || null, chapters: content?.chapters || [] })
@@ -799,7 +813,7 @@ export function apply(ctx, rawConfig = {}) {
             try {
               cookieHeader = await getBilibiliCookieHeader({ config, url: content.url })
               if (cookieHeader && content?.aid) {
-                const moreComments = await fetchComments(content.aid, { limit: config.commentLimit, cookieHeader }).catch(() => [])
+                const moreComments = await fetchComments(content.aid, { limit: config.commentLimit, cookieHeader, signal: taskSignal }).catch(() => [])
                 if (moreComments.length > content.comments.length) {
                   content.comments = moreComments
                   content.fetchStats.comments = moreComments.length
@@ -844,11 +858,11 @@ export function apply(ctx, rawConfig = {}) {
       if (!byPath && matchingPaths.size > 1) {
         return { ok: false, code: 'duplicate-video', message: '同一视频已有多篇笔记。请在知识库展开「重复笔记」查看，选择一篇用存档字幕重新整理' }
       }
-      const previousRecord = byPath || matches.find(video => video.notePath) || matches[0]
+      let previousRecord = byPath || matches.find(video => video.notePath) || matches[0]
       const trustedPreviousNotePath = toPosix(previousRecord?.notePath || '')
-      const original = trustedPreviousNotePath ? await readVaultText({vaultPath,relPath:trustedPreviousNotePath}) : null
+      let original = trustedPreviousNotePath ? await readVaultText({vaultPath,relPath:trustedPreviousNotePath}) : null
       if (original && !original.ok && original.code !== 'not-found') throw new Error(original.error)
-      const actualPrevious = original?.ok ? parseNoteMarkdown(original.text) : null
+      let actualPrevious = original?.ok ? parseNoteMarkdown(original.text) : null
       let lockedContentType = ''
       const prefetchedLock = prefetchedContent?.contentTypeLocked === true ? String(prefetchedContent.contentType || '').trim() : ''
       if (isContentType(prefetchedLock)) lockedContentType = prefetchedLock
@@ -916,10 +930,12 @@ export function apply(ctx, rawConfig = {}) {
       let transcriptDetail = ''
       let transcriptAttempts = []
       let transcriptLoaded = false
-      const loadTranscript = async () => {
+      const loadTranscript = async (mode = 'allow') => {
         if (transcriptLoaded) return
         transcriptLoaded = true
-        if (!archiveOnly && !transcript && config.fetchTranscript && content?.bvid) {
+        throwIfAborted()
+        if (archiveOnly || transcript || !config.fetchTranscript) return
+        if (content?.bvid) {
           try {
             const tr = await fetchTranscript({
               bvid: content.bvid,
@@ -935,6 +951,7 @@ export function apply(ctx, rawConfig = {}) {
               allowWhisper: !reviewNeedsTranscript,
               aid: content.aid || null,
               subtitleEntries: content.subtitleEntries || [],
+              signal: taskSignal,
               onProgress: (progress) => emit('progress', {
                 source,
                 automatic: Boolean(input?.automatic),
@@ -952,18 +969,59 @@ export function apply(ctx, rawConfig = {}) {
             }
             logger.log('transcript source=' + (transcriptSource || 'none') + ' detail=' + transcriptDetail + ' length=' + transcript.length + (transcriptAttempts.length ? ' attempts=' + transcriptAttempts.join(' | ') : ''))
           } catch (error) {
+            if (isCancelledError(error) || taskSignal?.aborted) throw error
+            transcriptDetail = '调用异常：' + (error?.message || error)
+            logger.log('transcript.error msg=' + (error?.message || error))
+          }
+        } else if (source === 'youtube' && youtubeMetadata) {
+          try {
+            const tr = await fetchYoutubeTranscript(youtubeMetadata, {
+              config, mode, signal: taskSignal,
+              onProgress: (progress) => emit('progress', { source, automatic: Boolean(input?.automatic), ...progress }),
+            })
+            content = tr.content || content
+            const text = tr.content?.transcript || ''
+            if (text) {
+              transcript = text
+              timedTranscript = tr.content?.timedTranscript || ''
+              transcriptSource = tr.content?.transcriptSource || 'ai-subtitle'
+            }
+            if (tr.transcriptionFailed) warnings.push('音频转写失败，仅保留元数据')
+            logger.log('youtube transcript mode=' + mode + ' source=' + (transcriptSource || 'none') + ' length=' + transcript.length)
+          } catch (error) {
+            if (isCancelledError(error) || taskSignal?.aborted) throw error
+            transcriptDetail = '调用异常：' + (error?.message || error)
+            logger.log('transcript.error msg=' + (error?.message || error))
+          }
+        } else if (source === 'douyin' && douyinMetadata) {
+          try {
+            const tr = await fetchDouyinTranscript(douyinMetadata, {
+              config, mode, signal: taskSignal,
+              onProgress: (progress) => emit('progress', { source, automatic: Boolean(input?.automatic), ...progress }),
+            })
+            content = tr.content || content
+            const text = tr.content?.transcript || ''
+            if (text) {
+              transcript = text
+              timedTranscript = tr.content?.timedTranscript || ''
+              transcriptSource = tr.content?.transcriptSource || 'whisper'
+            }
+            if (tr.transcriptionFailed) warnings.push('音频转写失败，仅保留元数据')
+            logger.log('douyin transcript mode=' + mode + ' source=' + (transcriptSource || 'none') + ' length=' + transcript.length)
+          } catch (error) {
+            if (isCancelledError(error) || taskSignal?.aborted) throw error
             transcriptDetail = '调用异常：' + (error?.message || error)
             logger.log('transcript.error msg=' + (error?.message || error))
           }
         }
       }
-      if (reviewNeedsTranscript) await loadTranscript()
+      if (reviewNeedsTranscript) await loadTranscript('review')
       // 只有明确锁定学科/重刷/存档整理时才跳过模型分类。
       // 用户点「仍要整理」或「整理成笔记」只表示允许越过 gate，学科仍应由模型判断，避免整批落进「未分类」。
       const lockedClassification = subjectLocked || refresh || archiveOnly
       const cls = lockedClassification
         ? { isCourse: true, subject: input?.subject || previousRecord?.subject || pendingCandidate?.subject || '未分类', title: input?.title || rawTitle, keywords: input?.keywords || pendingCandidate?.keywords || [] }
-        : await classify(ctx, config, { title, desc, tags, categories: content?.categories || (content?.category ? [content.category] : []), transcriptSample: reviewNeedsTranscript && transcript ? transcript.slice(0, 1500) : '', existingSubjects: existing })
+        : await classify(ctx, config, { title, desc, tags, categories: content?.categories || (content?.category ? [content.category] : []), transcriptSample: reviewNeedsTranscript && transcript ? transcript.slice(0, 1500) : '', existingSubjects: existing, signal: taskSignal, onStats: reportStats })
       logger.log('classify title=' + JSON.stringify(title) + ' locked=' + subjectLocked + ' gate=' + metadataGate.decision + ' result=' + JSON.stringify(cls))
       if (!cls) {
         throw new Error('视频分类失败（LLM 返回无法解析或调用失败），稍后重试')
@@ -1025,7 +1083,7 @@ export function apply(ctx, rawConfig = {}) {
         emit('pending', { candidate, count: pendingCandidateCount() })
         return { ok: true, pending: true, candidate, stateSaved, warnings, message: '已放入待确认' }
       }
-      if (!reviewNeedsTranscript) await loadTranscript()
+      if (!reviewNeedsTranscript) await loadTranscript('allow')
 
       if(input.repairPart && previousRecord) {
         if (!transcript || (input.repairPart==='timeline' && !timedTranscript)) throw new Error('未取得需要的字幕，未修改原材料')
@@ -1067,6 +1125,7 @@ export function apply(ctx, rawConfig = {}) {
       const originalTranscript = transcript
       const originalTimedTranscript = timedTranscript
       let proofreadStats = null
+      let proofreadCorrections = null
       if (transcript && config.transcriptProofread !== false && shouldProofread(noteTranscriptOrigin)) {
         try {
           const proofread = await proofreadTranscript(ctx, config, {
@@ -1075,9 +1134,11 @@ export function apply(ctx, rawConfig = {}) {
             timedTranscript,
             source: noteTranscriptOrigin,
             cacheDir: config.stateDir,
+            signal: taskSignal,
           })
           transcript = proofread.transcript
           timedTranscript = proofread.timedTranscript
+          proofreadCorrections = proofread.corrections || null
           proofreadStats = proofread.stats
           if (proofread.stats.applied > 0) {
             logger.log('proofread.applied=' + proofread.stats.applied + ' cached=' + proofread.stats.cached + ' corrections=' + proofread.stats.corrections)
@@ -1086,6 +1147,7 @@ export function apply(ctx, rawConfig = {}) {
             logger.log('proofread.errors=' + proofread.stats.errors.join(' | '))
           }
         } catch (error) {
+          if (isCancelledError(error) || taskSignal?.aborted) throw error
           proofreadStats = { errors: ['校对未完成'] }
           logger.log('proofread.failed')
         }
@@ -1109,6 +1171,8 @@ export function apply(ctx, rawConfig = {}) {
         // 历史主题词表：让同一主题在不同视频里沿用同一种写法，避免标签漂移
         vocabulary: buildTagVocabulary(state),
         lockedContentType,
+        signal: taskSignal,
+        onStats: reportStats,
       })
       const contentQuality = transcript ? 'full' : 'metadata-only'
       let groundingDropped = null
@@ -1118,6 +1182,7 @@ export function apply(ctx, rawConfig = {}) {
           desc: content?.desc || '',
           transcript: originalTranscript,
           timedTranscript: originalTimedTranscript,
+          proofreadCorrections,
         })
         summary = grounded.summary
         groundingDropped = grounded.dropped
@@ -1150,8 +1215,53 @@ export function apply(ctx, rawConfig = {}) {
           title: finalTitle,
           timedTranscript: content.timedTranscript,
           duration: Number(content?.duration) || 0,
+          signal: taskSignal,
+          onStats: reportStats,
         })
         if (segments.length > 0) noteChapters = segments
+      }
+      // F01/F03：准备阶段到此为止。不持 storage.run 锁；等提交器真正拿到短锁后再继续写盘。
+      if (control?.checkpoint) {
+        const storageContext = state[Symbol.for('seen.storageContext')] || {}
+        const digestOf = (value) => createHash('sha256').update(String(value ?? '')).digest('hex')
+        await control.checkpoint({
+          jobId: control.taskId || '',
+          identity,
+          intent: archiveOnly ? 'archive-resummarize' : refresh ? 'refresh' : 'capture',
+          base: {
+            libraryId: storageContext.libraryId ?? state.libraryId ?? null,
+            generation: storageContext.generation ?? null,
+            noteId: previousRecord?.noteId || trustedPreviousNotePath || null,
+            notePath: trustedPreviousNotePath,
+            sourceHash: digestOf(original?.ok ? original.text : ''),
+            transcriptHash: digestOf(originalTranscript),
+            preferenceRevision: digestOf(JSON.stringify(state.preferences || {})),
+          },
+          candidate: {
+            summary: summary.summary || '', concepts: noteConcepts, reviewCards: summary.reviewCards || [],
+            transcript: originalTranscript, grounding: groundingDropped,
+          },
+        })
+      }
+      // 提交前在短锁内重读原文、身份、手写区、评分与类型锁。手写区/评分可能刚被局部编辑写入，
+      // 必须用最新原文作为 expectedText 和版本快照，不能拿准备期的旧副本覆盖。
+      if (control && trustedPreviousNotePath) {
+        const fresh = await readVaultText({ vaultPath, relPath: trustedPreviousNotePath })
+        if (!fresh?.ok) {
+          return { ok: false, outcome: 'recovery-required', code: 'note-changed', notePath: trustedPreviousNotePath, warnings: ['原笔记已移动或被改动，已停止覆盖'], message: '原笔记已移动或被改动，已停止覆盖' }
+        }
+        if (original?.ok && managedText(fresh.text) !== managedText(original.text)) {
+          return { ok: false, outcome: 'recovery-required', code: 'note-changed', notePath: trustedPreviousNotePath, warnings: ['笔记正文在整理期间已改变，已停止覆盖'], message: '笔记正文在整理期间已改变，已停止覆盖' }
+        }
+        original = fresh
+        actualPrevious = parseNoteMarkdown(fresh.text)
+        const currentRecord = getHistory().find((video) => toPosix(video.notePath || '') === trustedPreviousNotePath)
+        if (!currentRecord || (videoIdentity(currentRecord) && videoIdentity(currentRecord) !== identity)) {
+          return { ok: false, outcome: 'recovery-required', code: 'note-identity-mismatch', notePath: trustedPreviousNotePath, warnings: ['视频身份在整理期间发生变化，已停止覆盖'], message: '视频身份在整理期间发生变化，已停止覆盖' }
+        }
+        previousRecord = currentRecord
+        const latestLock = actualPrevious?.meta?.contentTypeLocked === true ? String(actualPrevious.meta.contentType || '').trim() : ''
+        if (isContentType(latestLock)) lockedContentType = normalizeContentType(latestLock)
       }
       const relatedNotes = findRelatedVideos(
         { title: finalTitle, source, bvid: noteBvid, page: notePage, videoId: noteVideoId, url: noteUrl, concepts: noteConcepts, keywords },
@@ -1364,96 +1474,107 @@ export function apply(ctx, rawConfig = {}) {
       else videos.push(videoRecord)
       state.subjects[subject].updatedAt = processedAt
 
-      if (config.openInObsidian) {
-        const opened = await openInObsidian({ vaultPath, notePath: writeResult.relPath })
-        if (!opened.ok) logger.log('obsidian.open.error msg=' + (opened.error || 'unknown'))
-      }
-
-      if (config.enableMnemon && status === 'complete') {
-        const m = await rememberVideo({
-          config,
+        const successSeen = {
+          at: Date.now(),
           title: finalTitle,
+          source,
+          bvid: content?.bvid || inputBvid || null,
+          videoId: content?.videoId || inputVideoId || null,
+          page: content?.page || inputPage || 1,
+          cid: content?.cid || null,
           subject,
-          summary: summary.summary,
-          keyPoints: summary.keyPoints,
           notePath: writeResult.relPath,
+          isCourse: true,
+        }
+        const successAliases = new Set([activeKey, key, pendingCandidate?.key, pendingCandidate?.activeKey, pendingCandidate?.observedKey].filter(Boolean))
+        for (const alias of successAliases) markSeen(state, alias, successSeen)
+        state.lastTitle = finalTitle
+        state.lastRunAt = Date.now()
+        // fallback 是 failed（只是材料已保存）：不冒充成功，不计 processed。
+        if (summary.fallback) state.stats.failed += 1
+        else state.stats.processed += 1
+        // 词表只累计主题词，供下一篇提示词复用；学科名不是主题。
+        rememberTags(state, Array.isArray(summary.tags?.themes) ? summary.tags.themes : [])
+        if (!summary.fallback) for (const alias of successAliases) clearFailure(state, alias)
+        pruneSeen(state)
+        delete state.pendingVideos[pendingKey]
+        for (const alias of successAliases) removePendingCandidate(alias)
+        const stateSaved = save()
+        if (!stateSaved) warnings.push('状态保存失败：重启后可能重复处理这条视频')
+        changedSubjects.add(subject)
+
+      const afterCommit = async () => {
+        if (config.openInObsidian) {
+          const opened = await openInObsidian({ vaultPath, notePath: writeResult.relPath })
+          if (!opened.ok) logger.log('obsidian.open.error msg=' + (opened.error || 'unknown'))
+        }
+
+        if (config.enableMnemon && status === 'complete') {
+          const m = await rememberVideo({
+            config,
+            title: finalTitle,
+            subject,
+            summary: summary.summary,
+            keyPoints: summary.keyPoints,
+            notePath: writeResult.relPath,
+            bvid: content?.bvid || inputBvid || '',
+            videoId: content?.videoId || inputVideoId || '',
+            url: content?.url || input?.url || '',
+            keywords,
+            tags: allTags,
+            platformLabel: sourceLabel(source),
+          })
+          state.stats.lastMnemon = { ok: Boolean(m?.ok), at: Date.now(), error: m?.error || '' }
+          if (!m?.ok) logger.log('mnemon.error title=' + JSON.stringify(finalTitle) + ' msg=' + (m?.error || 'unknown'))
+          try { save() } catch { /* 统计性字段写入失败不影响已提交的结果 */ }
+        }
+
+
+        logger.log('note.saved subject=' + JSON.stringify(subject) + ' title=' + JSON.stringify(finalTitle) + ' path=' + writeResult.relPath + ' skipped=' + writeResult.skipped)
+        if (summary.fallback) emit('error', { title: finalTitle, source, notePath:writeResult.relPath, message: summaryFailure + '，原始材料已保存，可在「材料补全」重试' })
+        else emit('saved', {
+          title: finalTitle, status,
+          subject,
+          source,
+          platform: source,
+          notePath: writeResult.relPath,
+          transcriptPath,
           bvid: content?.bvid || inputBvid || '',
           videoId: content?.videoId || inputVideoId || '',
+          author: content?.owner || content?.author || '',
           url: content?.url || input?.url || '',
-          keywords,
-          tags: allTags,
-          platformLabel: sourceLabel(source),
+          summary: summary.summary,
+          keyPoints: summary.keyPoints,
+          discussion: summary.discussion,
+          contentSource: transcriptSource || 'metadata',
+          contentQuality,
+          contentType: noteContentType,
+          contentTypeDisplay: contentTypeDisplayLabel(noteContentType),
+          contentTypeLocked: Boolean(lockedContentType),
+          fetchStats: content?.fetchStats || null,
+          chapters: noteChapters,
+          warnings: warnings.slice(),
+          stateSaved,
         })
-        state.stats.lastMnemon = { ok: Boolean(m?.ok), at: Date.now(), error: m?.error || '' }
-        if (!m?.ok) logger.log('mnemon.error title=' + JSON.stringify(finalTitle) + ' msg=' + (m?.error || 'unknown'))
+        console.log('[seen-core] ' + (isNewSubject ? '新学科' : '更新学科') + '「' + subject + '」 ← ' + finalTitle)
+        return stateSaved
       }
-
-      const successSeen = {
-        at: Date.now(),
-        title: finalTitle,
-        source,
-        bvid: content?.bvid || inputBvid || null,
-        videoId: content?.videoId || inputVideoId || null,
-        page: content?.page || inputPage || 1,
-        cid: content?.cid || null,
-        subject,
-        notePath: writeResult.relPath,
-        isCourse: true,
-      }
-      const successAliases = new Set([activeKey, key, pendingCandidate?.key, pendingCandidate?.activeKey, pendingCandidate?.observedKey].filter(Boolean))
-      for (const alias of successAliases) markSeen(state, alias, successSeen)
-      state.lastTitle = finalTitle
-      state.lastRunAt = Date.now()
-      // fallback 是 failed（只是材料已保存）：不冒充成功，不计 processed。
-      if (summary.fallback) state.stats.failed += 1
-      else state.stats.processed += 1
-      // 词表只累计主题词，供下一篇提示词复用；学科名不是主题。
-      rememberTags(state, Array.isArray(summary.tags?.themes) ? summary.tags.themes : [])
-      if (!summary.fallback) for (const alias of successAliases) clearFailure(state, alias)
-      pruneSeen(state)
-      delete state.pendingVideos[pendingKey]
-      for (const alias of successAliases) removePendingCandidate(alias)
-      const stateSaved = save()
-      if (!stateSaved) warnings.push('状态保存失败：重启后可能重复处理这条视频')
-      changedSubjects.add(subject)
-
-      logger.log('note.saved subject=' + JSON.stringify(subject) + ' title=' + JSON.stringify(finalTitle) + ' path=' + writeResult.relPath + ' skipped=' + writeResult.skipped)
-      if (summary.fallback) emit('error', { title: finalTitle, source, notePath:writeResult.relPath, message: summaryFailure + '，原始材料已保存，可在「材料补全」重试' })
-      else emit('saved', {
-        title: finalTitle, status,
-        subject,
-        source,
-        platform: source,
-        notePath: writeResult.relPath,
-        transcriptPath,
-        bvid: content?.bvid || inputBvid || '',
-        videoId: content?.videoId || inputVideoId || '',
-        author: content?.owner || content?.author || '',
-        url: content?.url || input?.url || '',
-        summary: summary.summary,
-        keyPoints: summary.keyPoints,
-        discussion: summary.discussion,
-        contentSource: transcriptSource || 'metadata',
-        contentQuality,
-        contentType: noteContentType,
-        contentTypeDisplay: contentTypeDisplayLabel(noteContentType),
-        contentTypeLocked: Boolean(lockedContentType),
-        fetchStats: content?.fetchStats || null,
-        chapters: noteChapters,
-        warnings: warnings.slice(),
-        stateSaved,
-      })
-      console.log('[seen-core] ' + (isNewSubject ? '新学科' : '更新学科') + '「' + subject + '」 ← ' + finalTitle)
-      return {
+      const finalResult = {
         ok: !summary.fallback, status,
         message: (summary.fallback ? summaryFailure + '，已保留基础材料' : !transcript ? '材料不足，已生成基础资料' : '已生成') + '「' + subject + '」笔记：' + writeResult.relPath + (warnings.length ? '（' + warnings.length + ' 项警告）' : ''),
         subject,
         notePath: writeResult.relPath,
         warnings: warnings.slice(),
         stateSaved,
+        transcriptPath,
       }
+      Object.defineProperty(finalResult, 'afterCommit', { value: afterCommit, enumerable: false })
+      return finalResult
     } catch (error) {
       const msg = String(error?.message || error)
+      if (isCancelledError(error) || taskSignal?.aborted) {
+        return { ok: false, code: 'cancelled', outcome: 'cancelled', message: '整理任务已取消', warnings }
+      }
       if (error && error.vaultBlocked) {
         logger.log('vault.blocked code=' + (error.code || '') + ' msg=' + msg)
         emit('vault-blocked', { code: error.code || 'timeout', detail: error.detail || msg, hint: VAULT_HINT, title: displayTitle || rawTitle, source })
@@ -1485,32 +1606,149 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
-  // 轮询候选与显式操作按提交顺序共享处理器。
-  const processQueue = createProcessQueue({
-    run: item => storage.run(item.localEdit ? 'edit' : 'capture', {}, async () => {
-      try {
-        if (item.automatic && state.preferences?.mode==='manual') return {ok:true,skipped:true,message:'当前仅手动收录'}
-        if (typeof item.localEdit==='function') {
-          const result=await item.localEdit()
-          if(openBatches===0 && processQueue.size()===1) await updateChangedPages()
-          return result
-        }
-        emit('queue', { size:processQueue.size(), waiting:Math.max(0,processQueue.size()-1) })
-        const result = await processTitle(item)
+  // W2.6/F01/F03：准备阶段不持 storage.run 锁，只有短小的提交闭包进入统一串行提交器。
+  const taskStatsEvents = []
+  function inferOutcome(result) {
+    if (result && typeof result === 'object' && result.outcome) return result.outcome
+    if (result?.code === 'kept' || result?.skipped || result?.pending) return 'unchanged'
+    if (result?.notePath && result?.status) return result.stateSaved === false ? 'partial' : 'committed'
+    if (result?.ok === true) return result.notePath ? 'committed' : 'unchanged'
+    if (result?.code === 'cancelled') return 'cancelled'
+    return 'failed'
+  }
+  function decorateCaptureResult(result, taskCtx, forcedOutcome = '') {
+    const r = result && typeof result === 'object' ? result : { ok: false, message: String(result ?? '') }
+    if (!Array.isArray(r.warnings)) r.warnings = r.warnings ? [String(r.warnings)] : []
+    if (!Object.prototype.hasOwnProperty.call(r, 'notePath')) r.notePath = null
+    if (!Object.prototype.hasOwnProperty.call(r, 'operationId')) r.operationId = taskCtx.taskId
+    if (!Object.prototype.hasOwnProperty.call(r, 'outcome')) r.outcome = forcedOutcome || inferOutcome(r)
+    else if (forcedOutcome) r.outcome = forcedOutcome
+    if (!Object.prototype.hasOwnProperty.call(r, 'persisted')) r.persisted = ['committed', 'partial', 'recovery-required'].includes(r.outcome)
+    return r
+  }
+  async function executeCaptureTask(item, taskCtx) {
+    let startedQueueEvent = false
+    try {
+      if (item.automatic && state.preferences?.mode === 'manual') {
+        return decorateCaptureResult({ ok: true, skipped: true, message: '当前仅手动收录' }, taskCtx)
+      }
+      emit('queue', { size: processQueue.size(), waiting: Math.max(0, processQueue.size() - 1) })
+      startedQueueEvent = true
+      let markReady = null
+      const ready = new Promise((resolve) => { markReady = resolve })
+      let releaseCommit = null
+      let rejectCommit = null
+      let gateSettled = false
+      const commitGate = new Promise((resolve, reject) => { releaseCommit = resolve; rejectCommit = reject })
+      const control = {
+        taskId: taskCtx.taskId,
+        signal: taskCtx.signal,
+        recordStats: (record) => {
+          try { taskCtx.recordStats(record) } catch { /* 统计写入失败不影响主流程 */ }
+          const event = { ...record, taskId: taskCtx.taskId, at: Date.now() }
+          taskStatsEvents.push(event)
+          if (taskStatsEvents.length > 200) taskStatsEvents.shift()
+          try { emit('stats', event) } catch { /* SSE 监听失败不影响主流程 */ }
+        },
+        isCancelled: () => taskCtx.signal.aborted,
+        checkpoint: async (prepared) => {
+          control.prepared = prepared
+          taskCtx.setState('ready-to-commit')
+          markReady(prepared)
+          await commitGate
+        },
+      }
+      const work = processTitle(item, control)
+      // processTitle 可能在到检查点前就早退（skip/待确认/失败）。准备完成后应立即让出，
+      // 不能把整个慢过程塞在 storage.run 的锁里。
+      const first = await Promise.race([
+        work.then((value) => ({ kind: 'settled', value })),
+        ready.then((value) => ({ kind: 'ready', value })),
+      ])
+      if (first.kind === 'settled') {
+        const result = decorateCaptureResult(first.value, taskCtx)
+        if (result.outcome === 'committed' && typeof first.value?.afterCommit === 'function') await first.value.afterCommit()
         if (openBatches === 0 && processQueue.size() === 1) {
           const warning = await updateChangedPages()
           if (warning) result.warnings = [...(result.warnings || []), warning]
         }
         return result
-      } finally {
-        emit('queue',{size:Math.max(0,processQueue.size()-1),waiting:Math.max(0,processQueue.size()-2)})
       }
-    }),
-    keyOf: item => item?.localEdit ? '' : item?.key || identifyInput(item).key,
+      let commitStarted = false
+      let result
+      try {
+        const prepared = first.value || control.prepared || {}
+        const captureArgs = {
+          operationId: taskCtx.taskId,
+          videoIdentity: prepared.identity || '',
+          targetNotePath: prepared.base?.notePath || '',
+          intent: prepared.intent || 'capture',
+        }
+        result = await storage.run('capture', captureArgs, async () => {
+          if (taskCtx.signal.aborted) throw toCancelledError(taskCtx.signal.reason)
+          commitStarted = true
+          taskCtx.setState('committing')
+          gateSettled = true
+          releaseCommit()
+          return await work
+        })
+      } catch (error) {
+        if (taskCtx.signal.aborted || isCancelledError(error)) {
+          if (!gateSettled) { gateSettled = true; rejectCommit(toCancelledError(error)) }
+          await work.catch(() => {})
+          return decorateCaptureResult({ ok: false, code: 'cancelled', message: '整理任务已取消' }, taskCtx, 'cancelled')
+        }
+        if (!commitStarted) {
+          if (!gateSettled) { gateSettled = true; rejectCommit(error) }
+          let stopped
+          try { stopped = await work } catch (cause) { stopped = { ok: false, message: String(cause?.message || cause) } }
+          const failed = decorateCaptureResult(stopped, taskCtx, stopped?.outcome || 'failed')
+          failed.ok = false
+          if (!failed.message) failed.message = '处理失败：' + String(error?.message || error)
+          return failed
+        }
+        // 原文已经写出，但学习档案清单提交失败：不能冒充成功，也不能发 saved/mnemon。
+        let base
+        try { base = await work } catch (cause) { base = { ok: false, message: String(cause?.message || cause) } }
+        base.ok = false
+        base.message = '笔记已写入，但学习档案提交失败，需按恢复指引确认：' + String(error?.message || error)
+        base.warnings = [...(Array.isArray(base.warnings) ? base.warnings : []), '学习档案提交失败：' + String(error?.message || error)]
+        return decorateCaptureResult(base, taskCtx, 'recovery-required')
+      }
+      const decorated = decorateCaptureResult(result, taskCtx)
+      if (decorated.outcome === 'committed' && typeof result?.afterCommit === 'function') {
+        await result.afterCommit()
+      }
+      if (result && typeof result === 'object') { try { delete result.afterCommit } catch { /* 非配置属性 */ } }
+      if (openBatches === 0 && processQueue.size() === 1) {
+        const warning = await updateChangedPages()
+        if (warning) decorated.warnings = [...(decorated.warnings || []), warning]
+      }
+      return decorated
+    } finally {
+      if (startedQueueEvent) emit('queue', { size: Math.max(0, processQueue.size() - 1), waiting: Math.max(0, processQueue.size() - 2) })
+    }
+  }
+  const processQueue = createTaskQueue({
+    run: executeCaptureTask,
+    keyOf: item => item?.key || identifyInput(item).key,
     maxPending: 8,
-    onError: (error, item) => {
-      logger.log('process.queue.error key=' + JSON.stringify(item?.key || '') + ' msg=' + (error?.message || error))
+    maxPreparing: 1,
+    onState: (snapshot) => { try { emit('task', snapshot) } catch { /* 事件监听失败不影响主流程 */ } },
+    onError: (error, item) => { logger.log('process.queue.error key=' + JSON.stringify(item?.key || '') + ' msg=' + (error?.message || error)) },
+  })
+  // 学习评分、反思等局部编辑走独立的串行存储提交器：不和 15 分钟的抓取/转写排同一条准备队。
+  const studyCallContext = new AsyncLocalStorage()
+  const studyEditQueue = createTaskQueue({
+    run: async (item, ctx) => {
+      const result = await storage.run('edit', item.args || {}, () => item.localEdit())
+      if (openBatches === 0 && studyEditQueue.size() === 1) await updateChangedPages()
+      return result
     },
+    keyOf: () => '',
+    maxPending: 32,
+    rejectOnError: true,
+    onError: (error) => { logger.log('study.edit.error msg=' + (error?.message || error)) },
   })
 
   function pendingCandidateStore() {
@@ -2749,9 +2987,9 @@ export function apply(ctx, rawConfig = {}) {
 
   const study=createStudy({state,config,ctx,vaultPath,versions,persistState,getHistory,readOnly:()=>readOnly,blocked:()=>vaultGuard.isBlocked(),
     rebuild:rebuildKnowledgePages,
-    submit:localEdit=>processQueue.submit({localEdit}),
+    submit:localEdit=>studyEditQueue.submit({localEdit, action:studyCallContext.getStore()?.action || 'local-edit', args:studyCallContext.getStore()?.args || {}}),
     repair:(row,part)=>part==='summary'?resummarizeNote(row):processQueue.submit({...row,repairPart:part,refresh:true,force:true,previousNotePath:row.notePath})})
-  const store = (action, task) => (...args) => readOnly ? task(...args) : storage.run(action, {}, () => task(...args))
+  const store = (action, task) => (...args) => readOnly ? task(...args) : storage.run(action, args[0] || {}, () => task(...args))
   const controller = {
     storage: storage.api,
     saveWeeklyReview: store('weekly', ({ label, markdown }) => {
@@ -2764,8 +3002,8 @@ export function apply(ctx, rawConfig = {}) {
         if (['grade', 'feedback', 'alias'].includes(action))
           return storage.run(action, args, draft => study.write(action, args, draft), true)
         if (['comparison', 'save-recap'].includes(action))
-          return storage.run(action, {}, () => study.write(action, args))
-        return study.write(action, args)
+          return storage.run(action, args, () => study.write(action, args))
+        return studyCallContext.run({ action, args: args || {} }, () => study.write(action, args))
       },
     },
     ready,
@@ -2806,6 +3044,11 @@ export function apply(ctx, rawConfig = {}) {
     ignorePending: store('ignorePending', ignorePending),
     getConfig: getSafeConfig,
     getEvents: () => recentEvents.slice(-40),
+    enqueueTask: (input) => readOnly ? { ok: false, message: readOnlyMessage } : processQueue.enqueue(input),
+    cancelTask: (taskId) => processQueue.cancel(taskId),
+    getTask: (taskId) => processQueue.getTask(taskId),
+    listTasks: () => processQueue.listTasks(),
+    getStatsEvents: () => taskStatsEvents.slice(),
     getLastForeground: () => state.lastForeground ? { ...state.lastForeground, isBrowser: isBrowserName(state.lastForeground.app, config) } : null,
     onEvent,
     isReadOnly: () => readOnly,

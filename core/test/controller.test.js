@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply, resolveLastForeground } from '../lib/index.js'
@@ -1225,3 +1225,207 @@ test('W1.5：番剧 bvid 解析返回时轮询已停止，不再入队', { timeo
   assert.equal(api.getEvents().filter(e => e.type === 'stable' || e.type === 'detected').length, 0)
 })
 
+
+
+test('W2.6：任务结果带 F01 四态字段，并汇总带阶段的 O05 统计事件', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'seen-w26-fields-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const ctx = fakeCtx(new Map())
+  ctx.llm.stream = async function* ({ system }) {
+    const reply = system.includes('分类助手')
+      ? { isCourse: true, subject: '测试学科', title: '四态字段测试' }
+      : { summary: '摘要', keyPoints: ['要点'] }
+    yield { type: 'text-delta', text: JSON.stringify(reply) }
+  }
+  const api = apply(ctx, { vaultPath: join(root, 'vault'), stateDir: join(root, 'state'), autoStart: false,
+    exposeController: true, provider: 'fake', model: 'fake-model', enableMnemon: false,
+    fetchContent: false, fetchTranscript: false, openInObsidian: false })
+  await api.ready
+  const result = await api.scan({ title: '四态字段测试', url: 'https://youtu.be/W26Field01', transcript: '足够长的本地字幕文本，用于完成这次总结。' })
+  assert.equal(result.ok, true, result.message)
+  assert.equal(result.outcome, 'committed')
+  assert.equal(typeof result.operationId, 'string')
+  assert.equal(result.persisted, true)
+  assert.ok(Array.isArray(result.warnings))
+  const task = api.listTasks().find(item => item.taskId === result.operationId)
+  assert.equal(task.state, 'committed')
+  assert.equal(task.outcome, 'committed')
+  const stats = api.getStatsEvents()
+  assert.ok(stats.length > 0)
+  for (const item of stats) {
+    for (const key of ['stage', 'provider', 'model', 'startedAt', 'elapsedMs', 'attempts', 'inputTokens', 'outputTokens', 'usageAvailable', 'outcome', 'taskId', 'at']) {
+      assert.ok(Object.prototype.hasOwnProperty.call(item, key), '缺统计字段 ' + key)
+    }
+    assert.equal(item.usageAvailable, false)
+  }
+  assert.ok(stats.some(item => item.stage === 'classify'))
+})
+
+test('W2.6：慢准备阻塞期间评分与反思先落盘，随后提交保留最新评分和手写区', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'seen-w26-slow-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const vaultPath = join(root, 'vault')
+  const stateDir = join(root, 'state')
+  let blocked = false
+  let reachedResolve
+  const reached = new Promise(resolve => { reachedResolve = resolve })
+  let releaseResolve
+  const gate = new Promise(resolve => { releaseResolve = resolve })
+  const ctx = fakeCtx(new Map())
+  ctx.llm.stream = async function* ({ system }) {
+    if (blocked) { reachedResolve(); await gate }
+    const reply = system.includes('分类助手')
+      ? { isCourse: true, subject: '测试学科', title: '慢准备测试' }
+      : { summary: '摘要', keyPoints: [{ title: '要点', points: ['内容'] }], reviewCards: [{ question: '问?', answer: '答' }] }
+    yield { type: 'text-delta', text: JSON.stringify(reply) }
+  }
+  const api = apply(ctx, { vaultPath, stateDir, autoStart: false, exposeController: true,
+    provider: 'fake', model: 'fake-model', enableMnemon: false, fetchContent: false, fetchTranscript: false, openInObsidian: false })
+  await api.ready
+  const first = await api.scan({ title: '慢准备测试', url: 'https://youtu.be/W26Slow0001', transcript: '这是一段用于测试的本地字幕文本，包含足够多文字。'.repeat(20) })
+  assert.equal(first.ok, true, first.message)
+  const offer = await api.storage.prepare('enable')
+  const confirmed = await api.storage.confirm(offer.token)
+  assert.equal(confirmed.mode, 'writer')
+  blocked = true
+  const slowPromise = api.resummarizeNote({ notePath: first.notePath })
+  await reached
+  const cards = await api.study.read('cards')
+  assert.equal(cards.total, 1)
+  await api.study.write('grade', { ...cards.cards[0], rating: 'hard' })
+  const refl = await api.study.write('reflection', { notePath: first.notePath, text: '慢任务期间的补充' })
+  assert.equal(refl.ok, true)
+  assert.equal((await api.study.read('cards')).done, 1)
+  assert.ok(readFileSync(join(vaultPath, first.notePath), 'utf8').includes('慢任务期间的补充'))
+  releaseResolve()
+  const result = await slowPromise
+  assert.equal(result.ok, true, result.message)
+  assert.equal(result.outcome, 'committed')
+  assert.equal((await api.study.read('cards')).done, 1)
+  assert.ok(readFileSync(join(vaultPath, first.notePath), 'utf8').includes('慢任务期间的补充'))
+  assert.ok(readFileSync(join(stateDir, 'state.json'), 'utf8').includes('"hard"'))
+})
+
+test('W2.6：档案提交失败不发 saved、不写 mnemon，返回 recovery-required', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'seen-w26-fault-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const vaultPath = join(root, 'vault')
+  const stateDir = join(root, 'state')
+  const marker = join(root, 'mnemon-called')
+  const bin = join(root, 'mnemon-stub.cjs')
+  writeFileSync(bin, '#!/usr/bin/env node\nrequire("node:fs").writeFileSync(' + JSON.stringify(marker) + ', "called")\n')
+  chmodSync(bin, 0o755)
+  let failNow = false
+  const ctx = fakeCtx(new Map())
+  ctx.llm.stream = async function* ({ system }) {
+    const reply = system.includes('分类助手')
+      ? { isCourse: true, subject: '测试学科', title: '故障注入测试' }
+      : { summary: '摘要', keyPoints: ['要点'] }
+    yield { type: 'text-delta', text: JSON.stringify(reply) }
+  }
+  const raw = { vaultPath, stateDir, autoStart: false, exposeController: true, provider: 'fake', model: 'fake-model',
+    enableMnemon: true, mnemonBin: bin, fetchContent: false, fetchTranscript: false, openInObsidian: false }
+  raw[Symbol.for('seen.test.fault')] = (stage) => { if (failNow && stage === 'after-manifest') throw new Error('模拟档案提交失败') }
+  const api = apply(ctx, raw)
+  await api.ready
+  const initial = await api.scan({ title: '正常初始', url: 'https://youtu.be/W26Fault001', transcript: '本地字幕文本。' })
+  assert.equal(initial.outcome, 'committed')
+  assert.equal(existsSync(marker), true)
+  const offer = await api.storage.prepare('enable')
+  await api.storage.confirm(offer.token)
+  rmSync(marker, { force: true })
+  const seenEvents = []
+  api.onEvent(event => seenEvents.push(event))
+  failNow = true
+  const result = await api.scan({ title: '故障注入测试', url: 'https://youtu.be/W26Fault002', transcript: '另一段本地字幕文本。' })
+  assert.equal(result.ok, false)
+  assert.equal(result.outcome, 'recovery-required')
+  assert.equal(result.persisted, true)
+  assert.ok(result.warnings.some(text => text.includes('学习档案提交失败')))
+  assert.equal(seenEvents.filter(event => event.type === 'saved').length, 0)
+  assert.equal(existsSync(marker), false)
+  assert.equal(api.listTasks().slice(-1)[0].state, 'recovery-required')
+})
+
+test('W2.6：queued 与 preparing 阶段可取消，AbortSignal 穿透准备调用且不重试', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'seen-w26-cancel-prep-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  let block = true
+  let startedResolve
+  const started = new Promise(resolve => { startedResolve = resolve })
+  let sawAbort = false
+  let calls = 0
+  const ctx = fakeCtx(new Map())
+  ctx.llm.stream = async function* ({ system, signal }) {
+    calls += 1
+    if (block) {
+      startedResolve()
+      await new Promise((resolve, reject) => {
+        if (signal.aborted) return reject(signal.reason)
+        signal.addEventListener('abort', () => { sawAbort = true; reject(signal.reason) }, { once: true })
+      })
+      return
+    }
+    const reply = system.includes('分类助手') ? { isCourse: true, subject: '测试学科', title: '取消测试' } : { summary: '摘要', keyPoints: ['要点'] }
+    yield { type: 'text-delta', text: JSON.stringify(reply) }
+  }
+  const api = apply(ctx, { vaultPath: join(root, 'vault'), stateDir: join(root, 'state'), autoStart: false,
+    exposeController: true, provider: 'fake', model: 'fake-model', enableMnemon: false, fetchContent: false, fetchTranscript: false, openInObsidian: false })
+  await api.ready
+  const first = api.enqueueTask({ title: '准备中取消', url: 'https://youtu.be/W26Cancel01', transcript: '足够长的本地字幕文本。' })
+  assert.equal(first.ok, true)
+  await started
+  assert.equal(api.getTask(first.taskId).state, 'preparing')
+  const second = api.enqueueTask({ title: '排队中取消', url: 'https://youtu.be/W26Cancel02', transcript: '足够长的本地字幕文本。' })
+  assert.equal(api.getTask(second.taskId).state, 'queued')
+  const cancelSecond = api.cancelTask(second.taskId)
+  assert.equal(cancelSecond.ok, true)
+  assert.equal(api.getTask(second.taskId).state, 'cancelled')
+  const cancelFirst = api.cancelTask(first.taskId)
+  assert.equal(cancelFirst.ok, true)
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(sawAbort, true)
+  assert.equal(api.getTask(first.taskId).state, 'cancelled')
+  assert.equal(calls, 1)
+  assert.equal(api.getHistory().length, 0)
+  assert.equal(api.getEvents().filter(event => event.type === 'saved').length, 0)
+})
+
+test('W2.6：ready-to-commit 可取消丢弃候选，committing 不可取消且正常提交', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'seen-w26-cancel-ready-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const ctx = fakeCtx(new Map())
+  ctx.llm.stream = async function* ({ system }) {
+    const reply = system.includes('分类助手') ? { isCourse: true, subject: '测试学科', title: '就绪取消测试' } : { summary: '摘要', keyPoints: ['要点'] }
+    yield { type: 'text-delta', text: JSON.stringify(reply) }
+  }
+  const api = apply(ctx, { vaultPath: join(root, 'vault'), stateDir: join(root, 'state'), autoStart: false,
+    exposeController: true, provider: 'fake', model: 'fake-model', enableMnemon: false, fetchContent: false, fetchTranscript: false, openInObsidian: false })
+  await api.ready
+  const ready = new Promise(resolve => {
+    const off = api.onEvent(event => {
+      if (event.type === 'task' && event.data?.state === 'ready-to-commit') { off(); resolve(event.data.taskId) }
+    })
+    const queued = api.enqueueTask({ title: '就绪取消测试', url: 'https://youtu.be/W26Cancel03', transcript: '足够长的本地字幕文本。' })
+    assert.equal(queued.ok, true)
+  })
+  const taskId = await ready
+  assert.equal(api.getTask(taskId).state, 'ready-to-commit')
+  const cancelled = api.cancelTask(taskId)
+  assert.equal(cancelled.ok, true)
+  assert.equal(api.getTask(taskId).state, 'cancelled')
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(api.getHistory().length, 0)
+
+  let committingCancel = null
+  const offCommit = api.onEvent(event => {
+    if (event.type === 'task' && event.data?.state === 'committing' && committingCancel === null) {
+      committingCancel = api.cancelTask(event.data.taskId)
+    }
+  })
+  const result = await api.scan({ title: '提交中不可取消', url: 'https://youtu.be/W26Cancel04', transcript: '足够长的本地字幕文本。' })
+  offCommit()
+  assert.equal(result.outcome, 'committed')
+  assert.equal(committingCancel.ok, false)
+  assert.equal(committingCancel.code, 'committing')
+})
