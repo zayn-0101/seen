@@ -243,7 +243,7 @@ export function apply(ctx, rawConfig = {}) {
     busy: () => started || processQueue.size() || openBatches || stagedRecovery,
     disabled: () => Boolean(fixedReason || disposed || recoveryPromise || vaultGuard.isBlocked() ||
       (readOnly && readOnlyReason !== 'storage-archive')),
-    rebuildDerivedPages: async () => rebuildKnowledgePages(),
+    rebuildDerivedPages: async () => rebuildKnowledgePages({ allowStorageCheckRebuild: true }),
     logger,
   })
   function schedulePendingRecovery() {
@@ -2731,9 +2731,9 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   /** 串行写知识库页面，快照在轮到本次写入时生成。 */
-  function rebuildKnowledgePages({ manualSubjects } = {}) {
+  function rebuildKnowledgePages({ manualSubjects, allowStorageCheckRebuild = false } = {}) {
     const next = pageUpdates.then(async () => {
-      if (readOnly) return { ok: false, message: readOnlyMessage }
+      if (readOnly && !(allowStorageCheckRebuild && readOnlyReason === 'storage-checking')) return { ok: false, message: readOnlyMessage }
       if (vaultGuard.isBlocked()) return { ok: false, message: VAULT_HINT }
       await ensureVaultDirs({ vaultPath, noteRoot: config.noteRoot, stateDir: config.stateDir })
       const result = await rebuildPages({
