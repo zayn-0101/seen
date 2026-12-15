@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   applyCorrections,
+  buildProofreadCacheKey,
   buildProofreadPrompt,
   normalizeCorrections,
   parseProofreadJson,
@@ -155,4 +156,70 @@ test('proofreadTranscript does not cache an empty model response', async () => {
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('normalizeCorrections returns located records and rejects ambiguous repeated words', () => {
+  const text = '前文林世公后文林世公完'
+  const start = text.lastIndexOf('林世公')
+  const result = normalizeCorrections({ corrections: [
+    { before: '林世公', after: '林世功', kind: 'person', confidence: 'high', sourceStart: start },
+  ] }, { transcript: text })
+  assert.equal(result.corrections.length, 1)
+  const item = result.corrections[0]
+  assert.equal(item.sourceStart, start)
+  assert.equal(item.sourceEnd, start + 3)
+  assert.deepEqual(item.segmentIds, [0])
+  assert.equal(item.applied, false)
+  assert.equal(item.rejectionReason, null)
+  const ambiguous = normalizeCorrections({ corrections: [{ before: '林世公', after: '林世功', confidence: 'high' }] }, { transcript: text })
+  assert.equal(ambiguous.corrections.length, 0)
+  assert.equal(ambiguous.rejected[0].reason, 'ambiguous-location')
+})
+
+test('proofreadTranscript maps a located correction to timedTranscript and leaves the other duplicate untouched', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'seen-proofread-located-'))
+  try {
+    const text = '前文林世公后文林世公完'
+    const start = text.lastIndexOf('林世公')
+    const payload = JSON.stringify({ corrections: [{ before: '林世公', after: '林世功', kind: 'person', confidence: 'high', sourceStart: start }] })
+    const config = { provider: 'test', model: 'test', maxTokens: 512, transcriptProofread: true, stateDir: dir }
+    const result = await proofreadTranscript(fakeCtx(payload), config, {
+      title: '定位', transcript: text, timedTranscript: '[00:01] ' + text, source: 'ai-subtitle', cacheDir: dir,
+    })
+    assert.equal(result.transcript, '前文林世公后文林世功完')
+    assert.equal(result.timedTranscript, '[00:01] 前文林世公后文林世功完')
+    assert.equal(result.corrections[0].applied, true)
+    assert.equal(result.corrections[0].sourceStart, start)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('proofreadTranscript timed-only path annotates applied corrections at prompt coordinates', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'seen-proofread-timed-'))
+  try {
+    const payload = JSON.stringify({ corrections: [{ before: '林世公', after: '林世功', kind: 'person', confidence: 'high' }] })
+    const config = { provider: 'test', model: 'test', maxTokens: 512, transcriptProofread: true, stateDir: dir }
+    const result = await proofreadTranscript(fakeCtx(payload), config, {
+      title: '仅时间轴', transcript: '', timedTranscript: '[00:01] 林世公在波斯坦。', source: 'ai-subtitle', cacheDir: dir,
+    })
+    assert.equal(result.timedTranscript, '[00:01] 林世功在波斯坦。')
+    assert.equal(result.corrections.length, 1)
+    assert.equal(result.corrections[0].applied, true)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('buildProofreadCacheKey includes service identity and chunk settings but never apiKey', () => {
+  const ctx = { llm: { baseURL: 'https://example.invalid' } }
+  const config = { provider: 'p', model: 'm', apiKey: 'secret-a' }
+  const args = { title: 't', source: 'ai-subtitle', text: '同一段文本' }
+  const base = buildProofreadCacheKey(ctx, config, args)
+  assert.equal(base, buildProofreadCacheKey(ctx, { ...config, apiKey: 'secret-b' }, args))
+  assert.notEqual(base, buildProofreadCacheKey(ctx, { ...config, model: 'm2' }, args))
+  assert.notEqual(base, buildProofreadCacheKey(ctx, config, { ...args, chunkChars: 1000 }))
+  assert.notEqual(base, buildProofreadCacheKey(ctx, config, { ...args, source: 'whisper' }))
+})
+
+test('normalizeCorrections rejects numeric rewrites such as 1.5% to 15%', () => {
+  const result = normalizeCorrections({ corrections: [{ before: '1.5%', after: '15%', kind: 'term', confidence: 'high' }] }, { transcript: '采用率是1.5%。' })
+  assert.equal(result.corrections.length, 0)
+  assert.equal(result.rejected.some((item) => item.reason === 'numeric'), true)
 })
