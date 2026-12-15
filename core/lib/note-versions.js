@@ -6,17 +6,31 @@ import { readVaultText } from './obsidian.js'
 import { videoIdentity } from './source.js'
 import { explicitPage } from './bilibili.js'
 import { manualStart, managedText } from './note-sections.js'
-import { parseCards } from './card-parser.js'
+import { parseCards, normalizeCardText } from './card-parser.js'
 
 export { manualStart, managedText } from './note-sections.js'
 
 export const digest = (text) => createHash('sha256').update(text).digest('hex')
 export const noteKey = (row) => digest(JSON.stringify([videoIdentity(row), row.notePath]))
 
+/** 题目+答案的内容版本。它与评分并发令牌 revision 分开，不随作答变化。 */
+export function cardContentRevision(card) {
+  return digest(JSON.stringify([normalizeCardText(card?.question), normalizeCardText(card?.answer)]))
+}
+
+/** 卡片身份读取视图：noteId / cardId / contentRevision 三件套；revision 只在 learning.cards 的评分条目里。 */
+export function cardIdentityOf(row, card) {
+  return {
+    noteId: typeof row?.noteId === 'string' && row.noteId ? row.noteId : noteKey(row),
+    cardId: card?.cardId,
+    contentRevision: cardContentRevision(card),
+  }
+}
+
 // 只解析明确问答，不把旧版「标题::要点」转成题目。
 // 新解析器修复 :: 与多行 ?，并由 card-parser 提供旧解析器对照、唯一映射与旧键兼容。
 export function readCards(markdown, row) {
-  return parseCards(markdown, noteKey(row))
+  return parseCards(markdown, noteKey(row)).map((card) => ({ ...card, ...cardIdentityOf(row, card) }))
 }
 
 export function contentLoss(original, next, row) {

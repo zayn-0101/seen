@@ -1,6 +1,6 @@
 import { dateKey } from './review-schedule.js'
 import { findRelatedVideos, conceptKey } from './concept.js'
-import { noteKey } from './note-versions.js'
+import { noteKey, cardContentRevision } from './note-versions.js'
 import { isoWeek, weekLabel } from './review.js'
 
 function offset(now, days) {
@@ -16,6 +16,16 @@ export function eligible(row) {
     row.quality !== 1 &&
     !['failed', 'incomplete'].includes(row.status)
   )
+}
+
+/** 四概念读取视图：身份与评分并发令牌各司其职，revision 不承担题目版本。 */
+export function cardIdentity(card) {
+  return {
+    noteId: card?.noteId ?? null,
+    cardId: card?.cardId ?? null,
+    contentRevision: card?.contentRevision || cardContentRevision(card),
+    revision: Number.isSafeInteger(card?.revision) ? card.revision : 0,
+  }
 }
 
 function linkable(row) {
@@ -157,7 +167,13 @@ export function deck(pool, learning = {}, now = Date.now(), { more = false, all 
   const day = dateKey(now)
   const mapped = pool.map((item) => {
     const current = learning.cards?.[item.cardId]
-    return { ...item, revision: 0, due: item.review?.due || day, ...current }
+    return {
+      ...item,
+      contentRevision: item.contentRevision || cardContentRevision(item),
+      revision: 0,
+      due: item.review?.due || day,
+      ...current,
+    }
   })
   const done = mapped.filter((c) => c.lastAt && dateKey(c.lastAt) === day).length
   const due = mapped.filter((c) => !c.paused && c.skipDay !== day && c.due <= day)
