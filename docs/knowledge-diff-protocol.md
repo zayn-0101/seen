@@ -74,7 +74,7 @@ POST /api/knowledge-diff，JSON body：{ "notePath": "<已登记的 notePath>", 
 ```
 
 - dropped 在所有成功响应都必填：等于模型 items 数组总条数（含超过 20 的）减去最终返回的 items 条数。包含所有未通过字段/证据/relation 校验、重复、超过 5 条上限而被丢弃的候选；generated:false 时 items:[]、dropped 为原数组总条数（合法空数组为 0）。
-- generated:true 时 items 长度为 1–5，reportPath 为相对 noteRoot 的 POSIX 路径。reused:true 表示同一 fingerprint 的已存在报告，未改写该文件，返回它的路径和 items。
+- generated:true 时 items 长度为 1–5，reportPath 为相对 vault 根的 POSIX 路径（含 noteRoot 前缀，如示例）。reused:true 表示同一 fingerprint 的已存在报告，未改写该文件，返回它的路径和 items。
 - 无有效依据（模型返回空 items，或所有 item 未通过校验）：{ ok:true, generated:false, reason:"no-evidence", items:[], reportPath:null, dropped:<number> }；不写报告。
 - conditions 可缺省/空串；其余字段必填。每条 item 形状与 §6 一致。
 
@@ -126,7 +126,7 @@ POST /api/notes/open 的生成页白名单：**不能**把「对照」直接加�
 
 1. 解析 JSON 必须得到 object，items 是数组；否则 409 knowledge-diff-invalid-json。最多读取前 20 个候选，超过的也算入 dropped（dropped = 原数组总条数 − 最终返回条数）。
 2. 每个 item 必须 relation 在上述四值内；currentEvidence 和 previousEvidence 都是非空字符串，trim 后 4–240 个字符，不含 <!--、-->、NUL 等控制字符；explanation 非空且 ≤240 字；conditions 可选且 ≤160 字。不合格只丢该条并计 dropped。
-3. **唯一 canonicalizer（冻结）**：只做 NFC 规范化、CRLF/CR→LF、把制表符/NBSP/U+3000/换行等每一段空白折叠成一个 ASCII 空格、去首尾空白。**不**做 lowercase、去标点、去 Markdown 标记、列表/粗体/斜体/链接语法等价展开、同义词或模糊匹配。构造折叠后的全文和「每个折叠字符→原文 UTF-16 offset」的映射，在折叠全文上用 indexOf 找 fold(currentEvidence)（先 trim）：0 次就丢；多次命中固定取最靠左的第一次，重叠也按此规则。用映射把命中范围回切成原 managedText 的实际 slice（去首尾空白），**返回的 evidence 必须等于这段原文 slice**（不是模型原始串）；只差空白可以匹配，但返回原文格式。任何标记差异（如 **）视为不同，直接丢。
+3. **唯一 canonicalizer（冻结）**：只做 NFC 规范化、CRLF/CR→LF、把制表符/NBSP/U+3000/换行等每一段空白折叠成一个 ASCII 空格、去首尾空白。**不**做 lowercase、去标点、去 Markdown 标记、列表/粗体/斜体/链接语法等价展开、同义词或模糊匹配。构造折叠后的全文和「每个折叠字符→原文 UTF-16 起止范围」的映射（按 Unicode 字形簇边界，不能切碎组合字符；NFC 合并或重排时以整个 cluster 计），在折叠全文上用 indexOf 找 fold(currentEvidence)（先 trim）：0 次就丢；多次命中固定取最靠左的第一次，重叠也按此规则。用映射把命中范围回切成原 managedText 的实际 slice（去首尾空白），**返回的 evidence 必须等于这段原文 slice**（不是模型原始串）；只差空白可以匹配，但返回原文格式。任何标记差异（如 **）视为不同，直接丢。
 4. **seconds 唯一来源**：用匹配起点在原文的 offset 定位其所属的**起始原行**（上一换行之后到下一换行之前）；在该原行从左到右找 Markdown 时间链接（[mm:ss](URL) 的现成渲染格式），只取 URL 的 t 查询参数匹配纯数字或以 s 结尾的数字那第一个链接，转成整数秒。没有就是 null。**不**认行首裸 [mm:ss]；跨行 evidence 只看匹配起点的第一行，不看后续行；不采用模型返回的任何 seconds/noteId。
 5. noteId 用 hydrated row 的 row.noteId || noteKey(row) 分别填 current/previous。
 6. 按 (relation, current.evidence, previous.evidence) 去重后，按模型顺序保留最多 5 条有效 item。若有效 items 为空：generated:false（§4.1）。dedupe 和超过 5 的丢弃要计入 dropped。
@@ -182,9 +182,9 @@ POST /api/notes/open 的生成页白名单：**不能**把「对照」直接加�
 
 1. **主总结未污染**：已有旧笔记含独有 canary 句子；processTitle 的 summarize 捕获请求不含旧笔记文本或 canary（0 次）；同一次生成 knowledge-diff 之后主总结仍一致。
 2. **成功路径**：fake LLM 返回 common/addition/disagreement/example 四类各 1 个有效 item（≥2 条）；generated:true、items 双方 noteId 非空、seconds 来自原文时间链接（无链接 null）、每个 item 的 evidence 是 managedText 原文实际 slice、success 响应含 dropped:0；reportPath 存在、报告含四条说明与双侧 evidence 原句及「模型归纳，非事实核验」；两篇笔记文件 hash 前后相等；state JSON 深等；无 saved。
-3. **证据验证/反例**：编造、只有一侧、改字/跨句改写、来自手写区或我的补充的 evidence 被丢；relation 非法、explanation 空、HTML 注入被丢/转义。新增 canonicalizer 断言：只差空白且落入原文会被接受并回填原文 slice；改粗体符/列表符不算等价被丢；重复命中取最左；跨行看起始行；裸 [mm:ss] 不算秒数；explanation 的假数字被丢。
+3. **证据验证/反例**：编造、只有一侧、改字/跨句改写、来自手写区或我的补充的 evidence 被丢；relation 非法、explanation 空、含 HTML 注释符/控制字符的候选被丢，其余模型文本一律转义后不可执行。新增 canonicalizer 断言：只差空白且落入原文会被接受并回填原文 slice；改粗体符/列表符不算等价被丢；重复命中取最左；跨行看起始行；裸 [mm:ss] 不算秒数；explanation 的假数字被丢。
 4. **无依据不生成**：模型 {"items":[]} 时 generated:false, reason:"no-evidence", reportPath:null, dropped:0 且 vault 无新文件；若有 N 条全被丢，dropped:N。
-5. **候选边界与输入**：无 note / same / non-related / too-large → 409 对应 code，模型调用 0，文件无变化；raw getHistory 无 conceptDetails、hydratedRows 补全后 study.read('explore').links.slice(0,4) 的候选必须被接受（不得 409），且前 5 个以外被拒；非法 body → 400 invalid-input；只读时直接 POST /api/knowledge-diff → 409 四字段 read-only。
+5. **候选边界与输入**：无 note / same / non-related / too-large → 409 对应 code，模型调用 0，文件无变化；raw getHistory 无 conceptDetails、hydratedRows 补全后 study.read('explore').links.slice(0,4) 的候选必须被接受（不得 409），且前 4 个以外被拒；非法 body → 400 invalid-input；只读时直接 POST /api/knowledge-diff → 409 四字段 read-only。
 6. **幂等与并发**：同 notePath+previous+同模型结果隔时间再次请求 → 同 reportPath、reused:true、文件字节未改（createdAt 不参与比较）；两边同时 Promise.all 请求 → 无覆盖、同内容最终 reused:true；不同模型结果不同 fingerprint 不覆盖原报告；同 fingerprint 不同内容 → knowledge-diff-report-conflict。
 7. **隐私**：手写区 canary 与个人回顾 canary 进 ctx.llm.stream 请求字符串 0 次、报告不含、state.json 不含、poll.log/usage.json 不含；只改手写区 canary 后 fingerprint/报告名不变（digest managedText 不受影响）。
 8. **浏览/安全与搜索**：POST /api/notes/open 能打开 regex+type 合法的 资料/对照 报告；任意 资料/对照/*.md 或错 type 仍拒；../、绝对路径、其他目录仍拒；readOnly 不显示按钮、不自动请求；含独有 canary 的报告 /api/search 命中 0；storage-preview.counts.knowledgeDiffs 正确增加（算 1），不再落入 counts.other。
