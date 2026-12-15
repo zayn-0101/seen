@@ -1148,3 +1148,25 @@ Lane B 的 `analyze.js` 用 `parseClock` 语义替代现有 `clockToSeconds` 的
 - 控制器对外接口：`enqueueTask(input) -> { ok:true, accepted:true, taskId, state:'queued' } | { ok:false, code:'queue-full', ... }`；`cancelTask(taskId)`、`getTask(taskId)`、`listTasks()`、`getStatsEvents()`。SSE 事件 `type:'task'` 的 data 为任务快照；`type:'stats'` 的 data 为带 `taskId`、`at` 的 O05 统计记录。
 - `scan()` 的同步 Promise 返回保留旧字段并追加 F01：`outcome`（`committed|unchanged|partial|recovery-required|failed|cancelled`）、`operationId`（即 taskId）、`persisted`、`warnings` 与 `taskId`。仅 `outcome==='committed'` 才执行 `openInObsidian`、`mnemon`、`emit('saved')`；`recovery-required` 时绝不当普通失败自动重试。
 - 提交阶段的 storage 业务参数：`{ operationId: taskId, videoIdentity, targetNotePath, intent }`（对应 learning-journal 的 capture 请求摘要）。准备阶段不持 `storage.run` 锁；study 局部编辑用独立串行 `studyEditQueue` 提交，不排在慢准备之后。
+
+---
+
+## Track A · Wave 3 共享接口冻结（W3.1 ↔ W3.2，2026-12-15）
+
+> Tech Lead 在 Wave 3 启动前冻结。W3.1（Lane B）与 W3.2（Lane C）并行，只能通过本节的公开证据接口协作；W3.3 的交互层消费同一形状。
+
+### 错题原片证据接口（core/lib/retrieval.js 导出，W3.1 实现）
+- 导出 `async function retrieveEvidence({ query, row, vaultPath, limit = 3 } = {})` → `Promise<{ items: Array<{ text: string, seconds: number | null, url: string, term: string }>, reason: null | 'no-transcript' | 'no-match' }>`。
+- `row` 必须是 history 中已登记的记录。实现只允许经 `archiveFor(vaultPath, row, { strict: true })` 读取 `row.transcriptPath` 的原始字幕归档并核验 `transcriptNoteOwner === row.notePath`；严禁全库搜索、不得接受任意 filePath、不得读笔记正文/手写区/个人回顾。归属缺失或不符统一 `reason: 'no-transcript'`，不泄露内容。
+- 只用原始字幕（`archive.timed`，不读 proofread 副本）取原句；每项 `text` 是原文整句/整行（≤500 字），`seconds` 由 `[mm:ss]` / `[hh:mm:ss]` 时间码得整数（无时间轴则 null），`url` 沿用 `buildTimeLink(row.url, row.source, seconds)`，`term` 为命中的实词。items 最多 limit 条并去重。
+- `query` 必须先经修复后的 `splitTerms`（混合中英文、停用词过滤）处理，不得把整段提示词/模板句当关键词；无实词或未命中时 `items: []`、`reason: 'no-match'`。
+
+### 学习层消费形状（W3.2 实现 study.read）
+- `study.read('card-evidence', { notePath, cardId })` 返回（不写 state、不写档案、不写日志）：`{ ok: true, notePath, cardId, question, evidence: Array<{ text, seconds, url, term }>, reason: null | 'no-transcript' | 'no-match' }`。
+- 仅从该 notePath 的卡片集合按 cardId 定位（不可跨笔记），由卡片的 question + answer 的实词调用 `retrieveEvidence`；无字幕/归属不符/无命中给空 evidence 和上述 reason。不得返回或记录 MANUAL、我的补充、个人回顾，不得调用模型。
+- HTTP 接线归 Lane D：在 server/index.js 的 studyReads 映射加 `['/api/card-evidence', 'card-evidence']`（由 W3.5 落盘；W3.3 消费这个 GET）。`GET /api/card-evidence?notePath=...&cardId=...` → 200 与 study.read 返回值同形；不存在的 card/notePath 走现有 409 错误通道，错误文案沿用「卡片不存在或操作无效」。
+
+### W3.1 冻结检索基准
+- 冻结样本集随 W3.1 提交（embed 在 `core/test/vault-search.test.js` 或新夹具 `core/test/fixtures/w3-retrieval-benchmark.json`，全部为虚构的临时 vault 内容，不含真实用户数据）。
+- 评测断言：原篇 Recall@5 ≥ 95% 且不低于旧版；MRR 不低于旧版；有明确证据的字幕定位 90% 在 ±15s 内；已移出、无归属、手写区泄漏为 0。旧版数值必须在改动前从原实现测得并写进测试说明，不得口算。
+- `locate` 的旧返回字段 `{ text, time, url, term }` 保持向后兼容（可追加新字段）；`retrieveEvidence` 是新唯一允许的证据接口，不得让 study.js 直接读 archive 或自写 locate。
