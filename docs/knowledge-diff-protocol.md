@@ -1,6 +1,6 @@
 # E4 · 后置独立双源 Knowledge Diff 协议（v2 草案）
 
-- 状态：**草案 v2，已按第 1 轮评审 KD-01–KD-10 修订，待第 2 轮独立只读评审**
+- 状态：**v2 已通过第 2 轮独立只读评审（2026-12-15）；§11 记录评审与文字勘误**
 - 日期：2026-12-15
 - 范围：Track B 第一个扩展包 E4（docs/evolution-execution-plan.md:467）
 - 前置门槛：Track A 检索基准达标（W3.1 新基准 Recall@5 = 1.0、MRR = 1.0，门槛 ≥ 95% 已满足）
@@ -195,11 +195,11 @@ POST /api/notes/open 的生成页白名单：**不能**把「对照」直接加�
 ## 11. 评审结论与记录（由独立 Reviewer 填写）
 
 - 第 1 轮（2026-12-15，独立只读，Lane V，对象 commit 8965539 / sha256 24525a2f…7a22）：NEEDS_REVISION，10 条 findings（KD-01..KD-10），已按下列修订：KD-01 加 §4.3 vault-search 排除；KD-02 §5 hydrated 共享候选；KD-03 §6 冻结 canonicalizer/原文 slice/秒数规则；KD-04 §5 第4条 managedText digest；KD-05 §7 createdAt/并发 EEXIST；KD-06 §4.1/4.2 dropped 与错误矩阵；KD-07 §9 storage-preview；KD-08 §4.3 notes/open 专用白名单；KD-09 §10 验收补项；KD-10 §6 第8条/报告标注。
-- 第 2 轮评审状态：待评审（对象为修订后的本 v2）
+- 第 2 轮（2026-12-15，独立只读，Lane V，对象 commit fe1401d / sha256 29521a08…a59b）：**PASS**，无 blocker；第 1 轮 KD-01–KD-10 全部 CLOSED。四条非阻断文字注记（reportPath 相对 vault 根、前 4 个候选以外、NFC 映射按 cluster range、HTML 措辞）已在 commit 2023663 勘误，仅文字澄清，不改变规范。
 - 评审人：Lane V（只读）
-- 评审日期：
-- 结论：PASS / REJECT / PARTIAL
-- 阻断项：
+- 评审日期：2026-12-15
+- 结论：PASS
+- 阻断项：无
 
 ## 12. 决策记录（草案阶段采用的解释）
 
