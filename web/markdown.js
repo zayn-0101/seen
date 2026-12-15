@@ -36,7 +36,7 @@ function cells(line) {
   return result.map(s => s.trim())
 }
 
-export function renderMarkdown(source, { el, obsidianUrl, frontmatter = false, notePath = '', citations }) {
+export function renderMarkdown(source, { el, openNote, frontmatter = false, notePath = '', citations }) {
   const root = el('div', 'note-markdown')
   let text = String(source ?? '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
   if (frontmatter) text = text.replace(/^---[ \t]*\n(?:[^\n]*\n)*?(?:---|\.\.\.)[ \t]*(?:\n|$)/, '')
@@ -60,17 +60,31 @@ export function renderMarkdown(source, { el, obsidianUrl, frontmatter = false, n
         const target = dest.startsWith('#') && notePath ? notePath.replace(/\.md$/i, '') + dest : dest
         const local = (wiki || /\.md(?:#.*)?$/i.test(dest) || dest.startsWith('#')) &&
           target && !/^(?:\/|#)|[:\\\u0000-\u001f]|(?:^|\/)\.\.?(?:\/|$)/.test(target)
-        const href = local ? obsidianUrl(target) : wiki ? '' : externalUrl(dest)
-        if (!href || token[0] === '!') {
+        if (token[0] === '!') {
+          parent.append(label)
+          continue
+        }
+        if (local) {
+          // 笔记只在用户点击后经服务端校验并打开，不生成 obsidian:// 直链绕过校验。
+          const button = el('button', 'note-wiki', label)
+          button.type = 'button'
+          button.title = '在 Obsidian 中打开 · ' + target
+          if (typeof openNote === 'function') {
+            button.onclick = () => { Promise.resolve(openNote(target)).catch(() => {}) }
+          } else button.disabled = true
+          parent.append(button)
+          continue
+        }
+        const href = wiki ? '' : externalUrl(dest)
+        if (!href) {
           parent.append(label)
           continue
         }
         const stamp = /^\d{1,3}:\d\d(?::\d\d)?$/.test(label)
-        const link = el('a', local ? 'note-wiki' : stamp ? 'note-time' : '', label)
+        const link = el('a', stamp ? 'note-time' : '', label)
         link.href = href
         link.rel = 'noopener noreferrer'
-        if (local) link.title = '在 Obsidian 中打开 · ' + target
-        else link.target = '_blank'
+        link.target = '_blank'
         parent.append(link)
       } else {
         const mark = marks[token.slice(0, 2)] ? token.slice(0, 2) : token[0]
@@ -149,7 +163,16 @@ export function renderMarkdown(source, { el, obsidianUrl, frontmatter = false, n
       } else if (line.includes('|') && lines[i]?.includes('|') && cells(lines[i]).every(c => /^:?-+:?$/.test(c))) {
         const rows = [cells(line)]
         i++
-        while (i < lines.length && lines[i].includes('|')) rows.push(cells(lines[i++]))
+        const columns = rows[0].length
+        while (i < lines.length) {
+          const candidate = lines[i]
+          const trimmed = candidate.trim()
+          // 表格行必须仍与表头列数一致，且不是标题、列表或引用等新块。
+          if (!candidate.includes('|') || cells(candidate).length !== columns) break
+          if (/^(?:#{1,6}\s|>|`{3,}|~{3,})/.test(trimmed) || listItem.test(candidate)) break
+          rows.push(cells(candidate))
+          i++
+        }
         table(parent, rows)
       } else if (item) {
         const ordered = /^\d/.test(item[2])

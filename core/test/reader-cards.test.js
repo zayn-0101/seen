@@ -122,3 +122,31 @@ test('只读时能查看答案和既有标记，不提供写入操作', async ()
   assert.equal(find(panel, 'question-body')[0].children[0].textContent, card.answer)
   assert.match(find(panel, 'question-actions')[0].children[0].textContent, /答过 2 次/)
 })
+
+test('保存失败重试保留同一题节点、展开状态与旧版本号，不重建整组卡片', async () => {
+  const calls = []
+  let fail = true
+  const panel = setup({
+    rate: async (item, rating) => {
+      calls.push([item.revision, rating])
+      if (fail) { fail = false; throw new Error('暂时离线') }
+      return { result: { revision: item.revision + 1, pin: true } }
+    },
+  })
+  await toggle(panel)
+  const original = find(panel, 'reader-question')
+  const [first, second] = original
+  first.open = true
+  const [pin] = find(first, 'button')
+  await pin.onclick()
+  assert.match(find(first, 'reading-error')[0].textContent, /暂时离线/)
+  assert.equal(first.open, true)
+  assert.equal(find(panel, 'reader-question')[0], first)
+  assert.equal(find(panel, 'reader-question')[1], second)
+  await pin.onclick()
+  assert.deepEqual(calls, [[1, 'pin'], [1, 'pin']])
+  assert.equal(pin.textContent, '取消重点')
+  assert.equal(find(panel, 'reader-question')[0], first)
+  assert.equal(find(panel, 'reading-error')[0].textContent, '')
+  assert.equal(first.open, true)
+})

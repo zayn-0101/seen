@@ -676,6 +676,124 @@
 #pendingCard:not([hidden]) + .pending-empty {
   display: none;
 }
+.note-wiki,
+.note-link,
+.ask-citation,
+.concept-video,
+.transcript-locate {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--accent-ink);
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.note-wiki:hover,
+.note-link:hover,
+.ask-citation:hover,
+.concept-video:hover,
+.transcript-locate:hover {
+  text-decoration: underline;
+  text-underline-offset: .2em;
+}
+.concept-video {
+  font-size: 13px;
+  color: var(--muted);
+}
+.concept-video:hover {
+  color: var(--accent-ink);
+}
+.transcript-line {
+  display: block;
+  border-radius: 4px;
+  padding: 1px 4px;
+  margin-inline: -4px;
+}
+.transcript-line.located {
+  background: var(--amber-soft);
+  outline: 1px solid var(--amber);
+}
+.transcript-match {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border-left: 2px solid var(--accent);
+  background: var(--surface-soft);
+  border-radius: 0 8px 8px 0;
+}
+.transcript-match p {
+  margin: 0 0 6px;
+  white-space: pre-wrap;
+}
+.today-reflections {
+  margin-top: 22px;
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+}
+.reflection-card {
+  margin: 10px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-soft);
+}
+.reflection-card .reflection-text {
+  margin: 8px 0;
+  padding-left: 10px;
+  border-left: 2px solid var(--line-strong);
+  white-space: pre-wrap;
+}
+.reflection-card .label {
+  margin: 4px 0;
+}
+.review-evidence {
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--line);
+}
+.review-evidence h3 {
+  font-size: 14px;
+  margin: 0 0 4px;
+}
+.evidence-item {
+  margin: 10px 0;
+}
+.evidence-text {
+  margin: 0 0 6px;
+  white-space: pre-wrap;
+}
+.evidence-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  font-size: 13px;
+}
+.evidence-actions a {
+  color: var(--accent-ink);
+}
+.retest-summary {
+  margin-top: 20px;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.retest-summary:empty {
+  display: none;
+}
+.retest-card {
+  border-style: dashed;
+}
+.retest-queue {
+  display: grid;
+  gap: 6px;
+}
+.retest-queue button {
+  text-align: left;
+  white-space: normal;
+}
+.rating-done {
+  align-items: center;
+}
 @media (max-width: 650px) {
   .reader-bar strong {
     display: none;
