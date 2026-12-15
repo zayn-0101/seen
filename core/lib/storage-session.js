@@ -114,7 +114,15 @@ export function storageSession({ config, state, persistState, protect, busy, dis
         if (tx) io.finish()
       }
       const rebuild = rebuildDerivedPages || rebuildKnowledgePages
-      if (writable && typeof rebuild === 'function') await rebuild(current)
+      if (writable && typeof rebuild === 'function') {
+        const result = await rebuild(current)
+        if (result !== undefined && result?.ok !== true) {
+          const error = new Error(result?.message || result?.readOnlyMessage || '启动重建失败')
+          error.name = 'StorageRebuildError'
+          error.code = result?.code || 'storage-rebuild-failed'
+          throw error
+        }
+      }
       protect(writable ? '' : 'storage-archive')
     } catch (error) {
       recordError('storage.open', error)
