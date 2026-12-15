@@ -108,9 +108,11 @@ export function videosForManual(state, subject) {
 
 /** 按同一份历史快照写入三份索引，供全量重建与重打标签共用。 */
 export async function writeKnowledgeIndexes({ vaultPath, noteRoot, history }) {
-  await writeIndexNote({ vaultPath, noteRoot, markdown: buildIndexMarkdown(history, { noteRoot }) })
-  await writeConceptIndexNote({ vaultPath, noteRoot, markdown: buildConceptIndexMarkdown(buildConceptIndex(history), { noteRoot }) })
-  await writeTagIndexNote({ vaultPath, noteRoot, markdown: buildTagIndexMarkdown(buildTagIndex(history), { noteRoot }) })
+  // 索引是派生视图：失败记录仍留在 state 的登记里供维修，但不能进入索引。
+  const visible = history.filter(video => video?.status !== 'failed')
+  await writeIndexNote({ vaultPath, noteRoot, markdown: buildIndexMarkdown(visible, { noteRoot }) })
+  await writeConceptIndexNote({ vaultPath, noteRoot, markdown: buildConceptIndexMarkdown(buildConceptIndex(visible), { noteRoot }) })
+  await writeTagIndexNote({ vaultPath, noteRoot, markdown: buildTagIndexMarkdown(buildTagIndex(visible), { noteRoot }) })
 }
 
 /**
@@ -119,13 +121,15 @@ export async function writeKnowledgeIndexes({ vaultPath, noteRoot, history }) {
  */
 export async function rebuildKnowledgePages({ vaultPath, noteRoot, state, layout, manualSubjects, log = () => {} } = {}) {
   const history = buildHistoryFromState(state)
-  const subjects = Object.keys(state?.subjects || {})
+  // buildHistoryFromState 是全量登记视图（含 failed，维修视图要用）；所有派生页面只消费未失败的笔记。
+  const visible = history.filter(video => video.status !== 'failed')
+  const subjects = Object.keys(state?.subjects || {}).filter(subject => visible.some(video => video.subject === subject))
   const selected = manualSubjects && new Set(manualSubjects)
   const manuals = subjects.filter(subject => !selected || selected.has(subject))
     .map(subject => ({ subject, videos: videosForManual(state, subject) }))
-  const conceptPages = collectConceptPages(history)
-  const topicPages = collectTopicPages(history)
-  await writeKnowledgeIndexes({ vaultPath, noteRoot, history })
+  const conceptPages = collectConceptPages(visible)
+  const topicPages = collectTopicPages(visible)
+  await writeKnowledgeIndexes({ vaultPath, noteRoot, history: visible })
   for (const page of conceptPages) {
     await writeConceptPage({ vaultPath, noteRoot, name: page.name, markdown: buildConceptPageMarkdown({ ...page, noteRoot }) })
   }
@@ -139,8 +143,8 @@ export async function rebuildKnowledgePages({ vaultPath, noteRoot, state, layout
   for (const { subject, videos } of manuals) {
     await updateSubjectManual({ vaultPath, noteRoot, subject, videos, layout })
   }
-  const activeSubjects = [...new Set(history.map(v => v.subject))]
-  await updateOverview({ vaultPath, noteRoot, subjects:activeSubjects, videos: history, layout })
-  log('rebuild.pages videos=' + history.length + ' concepts=' + conceptPages.length + ' topics=' + topicPages.length + ' manuals=' + manuals.length)
-  return { videos: history.length, concepts: conceptPages.length, topics: topicPages.length, subjects: subjects.length }
+  const activeSubjects = subjects.map(name => ({ name, count: visible.filter(video => video.subject === name).length }))
+  await updateOverview({ vaultPath, noteRoot, subjects: activeSubjects, videos: visible, layout })
+  log('rebuild.pages videos=' + visible.length + ' concepts=' + conceptPages.length + ' topics=' + topicPages.length + ' manuals=' + manuals.length)
+  return { videos: visible.length, concepts: conceptPages.length, topics: topicPages.length, subjects: subjects.length }
 }

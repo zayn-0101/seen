@@ -5,6 +5,7 @@ import { defaultState, seenKey } from './state.js'
 import { ARCHIVE_DIR, registeredNotes } from './storage-guard.js'
 import { digest, manualStart, matchesNote, noteKey, readCards } from './note-versions.js'
 import { NOTE_FORMAT_V5, parseNoteMarkdown } from './note-check.js'
+import { CONTENT_TYPES } from './note-content.js'
 import { transcriptNoteOwner } from './transcript-note.js'
 import { transcriptNameMatches } from './transcript-audit.js'
 import { videoIdentity } from './source.js'
@@ -33,6 +34,11 @@ function calendarDay(value) {
   const date = new Date(value + 'T00:00:00Z')
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value
 }
+
+const BLOCKED_LABELS = new Map([['__proto__', true], ['prototype', true], ['constructor', true]])
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/
+const PLATFORM_SOURCES = new Set(['bilibili', 'youtube', 'douyin'])
+const CONTENT_TYPE_IDS = new Set(CONTENT_TYPES.map(item => item.id))
 
 function validateProgress(key, value) {
   switch (key) {
@@ -63,10 +69,116 @@ function validateProgress(key, value) {
   }
 }
 
+// 对象键和归属标签：仍按最严的键名校验，防原型污染。
 function safeName(value) {
-  check(typeof value === 'string' && value && !['__proto__', 'prototype', 'constructor'].includes(value))
-  check(!/^(?:\/|[a-z]:[\\/]|~\/)|[\\\0\r\n]/i.test(value) && !value.split('/').includes('..'))
+  check(typeof value === 'string' && value.length > 0 && value.length <= 200 && !BLOCKED_LABELS.has(value) && !CONTROL_CHARS.test(value))
+  check(!/^(?:\/|[a-z]:[\\/]|~\/)|[\\]/i.test(value) && !value.split('/').includes('..'))
   return value
+}
+
+// 库内路径：只接受相对 POSIX 路径，不允许空段、点段或越界写法。
+function safeRelativePath(value) {
+  check(typeof value === 'string' && value.length > 0 && value.length <= 1024 && !CONTROL_CHARS.test(value))
+  check(!value.includes('\\') && !/^(?:\/|[a-z]:|~)/i.test(value))
+  check(value.split('/').every(part => part && part !== '.' && part !== '..'))
+  return value
+}
+
+// 概念、关键词等技术词允许 prototype、constructor、/api/v1、\frac 等文本，但须限长且禁控制字符。
+function safeTerm(value) {
+  check(typeof value === 'string' && value.length <= 200 && !CONTROL_CHARS.test(value))
+  return value
+}
+
+function safeVocabulary(value) {
+  check(Array.isArray(value) && value.length <= 500)
+  for (const item of value) safeTerm(item)
+}
+
+function safeText(value, max) {
+  check(typeof value === 'string' && value.length <= max && !CONTROL_CHARS.test(value))
+  return value
+}
+
+function safeToken(value) {
+  check(typeof value === 'string' && value.length > 0 && value.length <= 128 && /^[A-Za-z0-9_-]+$/.test(value))
+  return value
+}
+
+function validateField(key, value) {
+  validateProgress(key, value)
+  switch (key) {
+    case 'subject': case 'from': case 'to':
+      safeName(value)
+      break
+    case 'oldAlias':
+      if (value !== '') safeName(value)
+      break
+    case 'notePath':
+      safeRelativePath(value)
+      break
+    case 'transcriptPath':
+      if (value !== '') safeRelativePath(value)
+      break
+    case 'source':
+      check(value === null || value === '' || PLATFORM_SOURCES.has(value))
+      break
+    case 'bvid': case 'videoId':
+      if (value !== null && value !== '') safeToken(value)
+      break
+    case 'page':
+      check(Number.isSafeInteger(value) && value >= 1)
+      break
+    case 'cid':
+      check(value === null || value === '' || (Number.isSafeInteger(value) && value >= 0) || (typeof value === 'string' && /^\d{1,40}$/.test(value)))
+      break
+    case 'status':
+      check(value === null || ['complete', 'incomplete', 'failed'].includes(value))
+      break
+    case 'createdAt': case 'updatedAt': case 'at': case 'lastAt':
+      check(Number.isFinite(value) && value > 0)
+      break
+    case 'quality':
+      check(Number.isSafeInteger(value) && value >= 1 && value <= 5)
+      break
+    case 'contentType':
+      check(value === null || value === '' || CONTENT_TYPE_IDS.has(value))
+      break
+    case 'contentTypeLocked':
+      check(typeof value === 'boolean')
+      break
+    case 'contentTypeSource':
+      check(value === null || value === '' || ['model', 'user', 'platform', 'evidence'].includes(value))
+      break
+    case 'typeConfidence':
+      check(value === null || (Number.isFinite(value) && value >= 0 && value <= 1))
+      break
+    case 'category':
+      if (value !== null) safeText(value, 100)
+      break
+    case 'duration':
+      check(value === null || (Number.isFinite(value) && value >= 0))
+      break
+    case 'publishedAt':
+      if (value !== null) safeText(value, 40)
+      break
+    case 'keywords': case 'tags': case 'noteTags': case 'concepts':
+      safeVocabulary(value)
+      break
+    case 'ease':
+      check(Number.isFinite(value) && value > 0)
+      break
+    case 'current':
+      if (value !== '') safeRelativePath(value)
+      break
+    case 'cardId':
+      check(typeof value === 'string' && /^[a-f0-9]{64}$/.test(value))
+      break
+    case 'ids':
+      check(Array.isArray(value) && value.length <= 1000)
+      for (const item of value) check(typeof item === 'string' && /^[a-f0-9]{64}$/.test(item))
+      break
+  }
 }
 
 // 绝不展开整个 v2 行，尤其不能复制其中的抓取数据、私密历史或嵌套对象。
@@ -75,18 +187,21 @@ function select(input, fields) {
   for (const key of fields.split(' ')) {
     if (!Object.hasOwn(input, key) || input[key] === undefined) continue
     const value = input[key]
-    validateProgress(key, value)
-    for (const item of Array.isArray(value) ? value : [value]) {
-      check(item === null || typeof item === 'boolean' || Number.isFinite(item) || typeof item === 'string')
-      if (typeof item === 'string' && item) safeName(item)
-    }
+    validateField(key, value)
     out[key] = value
   }
   return out
 }
 
+function validateIdentity(row) {
+  const identity = videoIdentity(row)
+  check(/^(?:bilibili:BV[0-9A-Za-z]{10}(?::p\d+)?|youtube:[A-Za-z0-9_-]{11}|douyin:\d{10,})$/.test(identity))
+}
+
 function pathInRoot(path, root) {
-  check(safeName(path).startsWith(root + '/') && !path.startsWith(root + '/' + ARCHIVE_DIR + '/'))
+  safeRelativePath(root)
+  safeRelativePath(path)
+  check(path.startsWith(root + '/') && !path.startsWith(root + '/' + ARCHIVE_DIR + '/'))
   check(!path.split('/').some(p => !p || p === '.') && /\.md$/i.test(path))
   return path
 }
@@ -117,6 +232,7 @@ export function* records(state, documents, root, ids) {
   const cardPaths = new Map()
   const rows = registeredNotes(state)
   for (const row of rows) {
+    validateIdentity(row)
     const text = documents.get(pathInRoot(row.notePath, root))
     check(text && matchesNote(text, row, { strict: true }))
     const parsed = parseNoteMarkdown(text)
@@ -150,6 +266,8 @@ export function* records(state, documents, root, ids) {
     yield { type: 'session', fields: select(entry, 'cardId notePath at rating') }
   for (const [key, item] of Object.entries(state.seen || {})) {
     if (item?.reason !== 'user-ignored' || item.ignored !== true) continue
+    // title: 是本机前台采样用的忽略键，只留在本机 state.seen，绝不进可移植档案。
+    if (key.startsWith('title:')) continue
     // 仅允许平台键及已摘要的 URL 键，禁止把前台采样标题带入档案。
     check(/^(?:(?:bvid|youtube|douyin|video):[\w-]+(?::p\d+)?|url:[a-f0-9]{16})$/.test(key))
     yield { type: 'ignore', key, fields: select(item, 'at source videoId bvid page') }
@@ -169,7 +287,7 @@ export function decode(text, label) {
 
 // Map 的键均为库内相对路径。分卷按完整记录切分，不截断 UTF-8 字符。
 export function buildBaseline({ state, documents, noteRoot }) {
-  const folder = safeName(noteRoot) + '/' + ARCHIVE_DIR + '/'
+  const folder = safeRelativePath(noteRoot) + '/' + ARCHIVE_DIR + '/'
   const parts = new Map()
   const manifest = { version: FORMAT, libraryId: randomUUID(), lastSeq: 0, parts: [] }
   let batch = [], bytes = 0
@@ -194,7 +312,7 @@ export function buildBaseline({ state, documents, noteRoot }) {
 }
 
 export function readRecords(parts, root) {
-  const folder = safeName(root) + '/' + ARCHIVE_DIR + '/'
+  const folder = safeRelativePath(root) + '/' + ARCHIVE_DIR + '/'
   const manifest = decode(parts.get(folder + MANIFEST), '清单')
   exactKeys(manifest, 'version libraryId lastSeq parts')
   check(manifest.version === FORMAT && manifest.lastSeq === 0 && UUID.test(manifest.libraryId))
@@ -230,6 +348,7 @@ function readRow(entry, documents, root) {
   }
   if (meta.proofreadIncomplete === true) row.proofread = { errors: ['校对未完成'] }
   if (entry.review) row.review = select(entry.review, scheduleFields)
+  validateIdentity(row)
   check(noteKey(row) === entry.key && videoIdentity(row) === entry.sourceId)
   return row
 }
@@ -243,6 +362,19 @@ export function restoreBaseline({ documents, parts, noteRoot }) {
 export function restoreEntries({ documents, noteRoot, libraryId, entries, live = false, recovering = false }) {
   const header = entries[0]
   check(header?.type === 'library')
+  exactKeys(header, 'type subjects aliases merge daily')
+  check(Array.isArray(header.subjects) && header.subjects.length <= 5000)
+  for (const pair of header.subjects) {
+    check(Array.isArray(pair) && pair.length === 2)
+    safeName(pair[0])
+    select(pair[1], 'createdAt updatedAt')
+  }
+  check(Array.isArray(header.aliases) && header.aliases.length <= 5000)
+  for (const pair of header.aliases) {
+    check(Array.isArray(pair) && pair.length === 2)
+    safeName(pair[0])
+    safeName(pair[1])
+  }
   const state = defaultState()
   const learning = state.learning = select(header.daily, dailyFields)
   state.subjectAliases = Object.fromEntries(header.aliases)

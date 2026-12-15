@@ -68,6 +68,9 @@ function classify(documents, root, counts) {
 function inspect(state, documents, { notes, subtitles }, counts, issue, restored) {
   const rows = registeredNotes(state)
   const learning = state.learning || {}
+  const orphan = counts.orphan
+  let orphanIssueItem
+  const orphanIssue = kind => { orphan[kind] += 1; orphanIssueItem = issue('orphan') }
   const paths = new Set(), keys = new Set(), cards = new Map(), transcripts = new Set()
   counts.registered = rows.length
   counts.subjects = count(state.subjects)
@@ -98,9 +101,12 @@ function inspect(state, documents, { notes, subtitles }, counts, issue, restored
       else transcripts.add(transcriptPath)
       subtitles.delete(transcriptPath)
     }
-    for (const key of restored?.owned?.get(restored.noteIds[noteKey(row)]) || []) cards.set(key, notePath)
+    const owned = restored?.owned?.get(restored.noteIds[noteKey(row)]) || []
+    for (const key of owned) cards.set(key, notePath)
     const items = readCards(text, row)
     for (const card of items) cards.set(card.cardId, notePath)
+    const currentCards = new Set(items.map(card => card.cardId))
+    for (const key of owned) if (!currentCards.has(key)) orphan['改题有归属'] += 1
     if (eligible(row) && !state.removed?.[notePath]) counts.cards += items.length
   }
   // 只有原文的新机没有可供对照的登记，此时不能判断字幕是否缺失或重复。
@@ -108,13 +114,24 @@ function inspect(state, documents, { notes, subtitles }, counts, issue, restored
   for (const path of notes) if (!paths.has(path)) issue('unregistered')
   if (!rows.length && documents.size && !notes.size) issue('unregistered')
   for (const key of [...Object.keys(learning.notes || {}), ...(state.subjectMerge?.ids || [])])
-    if (!keys.has(key)) issue('orphan')
-  for (const path of [...Object.keys(state.removed || {}), learning.current])
-    if (path && !paths.has(path)) issue('orphan')
+    if (!keys.has(key)) orphanIssue('原笔记失联')
+  for (const path of Object.keys(state.removed || {}))
+    if (path && !paths.has(path)) orphanIssue('删题保留历史')
+  if (learning.current && !paths.has(learning.current))
+    orphanIssue(Object.hasOwn(state.removed || {}, learning.current) ? '删题保留历史' : '原笔记失联')
   for (const [key, value] of Object.entries(learning.cards || {}))
-    if (!cards.has(key) || (value.notePath && value.notePath !== cards.get(key))) issue('orphan')
+    if (!cards.has(key)) {
+      if (value?.notePath && paths.has(value.notePath)) orphanIssue('改题有归属')
+      else if (value?.notePath) orphanIssue('原笔记失联')
+      else orphanIssue('无证据')
+    } else if (value.notePath && value.notePath !== cards.get(key)) orphanIssue('归属矛盾')
   for (const { cardId, notePath } of learning.sessions || [])
-    if (!cards.has(cardId) || cards.get(cardId) !== notePath) issue('orphan')
+    if (!cards.has(cardId)) {
+      if (notePath && paths.has(notePath)) orphanIssue('改题有归属')
+      else if (notePath) orphanIssue('原笔记失联')
+      else orphanIssue('无证据')
+    } else if (cards.get(cardId) !== notePath) orphanIssue('归属矛盾')
+  if (orphanIssueItem) orphanIssueItem.breakdown = { ...orphan }
   counts.linkedTranscripts = transcripts.size
   return rows
 }
@@ -159,12 +176,14 @@ function inspectBackups(statePath, documents, notes, counts) {
 
 export async function previewStorage({ vaultPath, noteRoot, stateDir }) {
   const counts = { files: 0, notes: 0, transcripts: 0, recaps: 0, manuals: 0, topics: 0, concepts: 0,
-    other: 0, cards: 0, versions: 0, candidates: 0, backups: 0 }
+    other: 0, cards: 0, versions: 0, candidates: 0, backups: 0,
+    orphan: { '改题有归属': 0, '删题保留历史': 0, '原笔记失联': 0, '归属矛盾': 0, '无证据': 0 } }
   const issues = []
   const issue = (code, amount = 1) => {
     const found = issues.find(item => item.code === code)
     if (found) found.count += amount
     else issues.push({ code, count: amount, message: messages[code] })
+    return found || issues.at(-1)
   }
   const report = { mode: 'unavailable', counts, issues, rehearsal: { ok: false, bytes: 0, volumes: 0 } }
   const statePath = join(stateDir, 'state.json')

@@ -18,6 +18,8 @@ import { loadState, saveState } from '../core/lib/state.js'
 import { resolveVaultPath, safeFilename, toPosix } from '../core/lib/obsidian.js'
 import { withStorageLock } from '../core/lib/storage-guard.js'
 import { checkNoteShape, parseNoteMarkdown } from '../core/lib/note-check.js'
+import { serializeSeenMeta } from '../core/lib/note-meta.js'
+import { parseClock } from '../core/lib/timestamps.js'
 import { cleanDisplayTitle, spaceCjkMarkdown } from '../core/lib/text.js'
 import { conceptKey } from '../core/lib/concept.js'
 
@@ -67,11 +69,7 @@ function dateOnly(value = Date.now()) {
 }
 
 function clockSeconds(value) {
-  const parts = String(value ?? '').trim().split(':').map(Number)
-  if (parts.some((n) => !Number.isFinite(n))) return 0
-  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2]
-  if (parts.length === 2) return parts[0] * 60 + parts[1]
-  return 0
+  return parseClock(value) ?? 0
 }
 
 function durationText(seconds, fallback = '') {
@@ -414,7 +412,7 @@ function transformNote(note, video, originalTitle) {
     ...(clean(note.meta.videoId) ? { videoId: clean(note.meta.videoId) } : {}),
     ...(clean(note.meta.transcriptOrigin) ? { transcriptOrigin: clean(note.meta.transcriptOrigin) } : {}),
   }
-  bodyLines.push('<!-- seen-meta', JSON.stringify(meta, null, 2), '-->', '')
+  bodyLines.push(serializeSeenMeta(meta), '')
 
   return {
     oldRel,

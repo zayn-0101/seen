@@ -5,43 +5,18 @@ import { parseNoteMarkdown } from './note-check.js'
 import { readVaultText } from './obsidian.js'
 import { videoIdentity } from './source.js'
 import { explicitPage } from './bilibili.js'
+import { manualStart, managedText } from './note-sections.js'
+import { parseCards } from './card-parser.js'
+
+export { manualStart, managedText } from './note-sections.js'
 
 export const digest = (text) => createHash('sha256').update(text).digest('hex')
 export const noteKey = (row) => digest(JSON.stringify([videoIdentity(row), row.notePath]))
-export const managedText = (text) =>
-  String(text)
-    .split(/<!--\s*(?:MANUAL:START|seen-meta)|^##\s+(?:\d+\s+)?我的补充\s*$/m)[0]
-    .trimEnd()
 
 // 只解析明确问答，不把旧版「标题::要点」转成题目。
+// 新解析器修复 :: 与多行 ?，并由 card-parser 提供旧解析器对照、唯一映射与旧键兼容。
 export function readCards(markdown, row) {
-  const block =
-    managedText(markdown)
-      .split(/^##\s+(?:\d+\s+)?复习卡片\s*$/m)[1]
-      ?.split(/^## /m)[0] || ''
-  const lines = block
-    .split(/\r?\n/)
-    .map((line) => line.replace(/^>\s?/, '').replace(/\*\*/g, '').trim())
-    .filter(Boolean)
-  const cards = new Map()
-  const norm = (value) => value.normalize('NFC').trim().replace(/\s+/g, ' ')
-  for (const [i, line] of lines.entries()) {
-    const [question, answer] =
-      line === '?' ? [lines[i - 1], lines[i + 1]?.replace(/^答案[：:]\s*/, '')] : line.split('::')
-    if (!question || !/[?？]$/.test(question) || !answer?.trim()) continue
-    const cardId = digest(JSON.stringify([noteKey(row), norm(question), norm(answer)]))
-    cards.set(cardId, { cardId, question, answer })
-  }
-  return [...cards.values()]
-}
-
-// 写入前要求手写区唯一且闭合。只允许在起始标记之前调整生成的章节。
-export function manualStart(text) {
-  const begin = '<!-- MANUAL:START -->'
-  const end = '<!-- MANUAL:END -->'
-  const at = text.indexOf(begin)
-  const until = text.indexOf(end)
-  return at >= 0 && until > at && at === text.lastIndexOf(begin) && until === text.lastIndexOf(end) ? at : -1
+  return parseCards(markdown, noteKey(row))
 }
 
 export function contentLoss(original, next, row) {
