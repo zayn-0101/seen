@@ -31,31 +31,228 @@ export function spaceCjk(value) {
   return text.replace(/[ \t]+/g, ' ').trim()
 }
 
+const MD_BACKTICK = String.fromCharCode(96)
+
+function mdStash(tokens, text) {
+  tokens.push(text)
+  return '\u0000' + (tokens.length - 1) + '\u0000'
+}
+
+function mdRestore(text, tokens) {
+  return text.replace(/\u0000(\d+)\u0000/g, (full, index) => tokens[Number(index)] ?? '')
+}
+
+function bareUrlStart(text, index) {
+  if (index > 0 && /[A-Za-z0-9]/.test(text[index - 1])) return false
+  return /^(?:https?|ftp):\/\//i.test(text.slice(index))
+}
+
+function bareUrlEnd(text, start) {
+  let index = start
+  let depth = 0
+  while (index < text.length) {
+    const ch = text[index]
+    if (/\s/.test(ch) || ch === '<' || ch === '>') break
+    if (ch === '(') { depth += 1; index += 1; continue }
+    if (ch === ')') { if (depth === 0) break; depth -= 1; index += 1; continue }
+    if ('，。；：！？、'.includes(ch)) break
+    index += 1
+  }
+  return index
+}
+
+function inlineCodeEnd(text, start, run) {
+  let index = start + run
+  while (index < text.length) {
+    if (text[index] === MD_BACKTICK) {
+      let length = 0
+      while (text[index + length] === MD_BACKTICK) length += 1
+      if (length === run) return index
+      index += length
+    } else index += 1
+  }
+  return -1
+}
+
+/** 处理链接别名/图片说明中的可见文字：保护行内代码和裸 URL 后再补空格。 */
+function formatMarkdownInlineFragment(text) {
+  const tokens = []
+  let out = ''
+  let index = 0
+  while (index < text.length) {
+    if (text[index] === MD_BACKTICK) {
+      let run = 0
+      while (text[index + run] === MD_BACKTICK) run += 1
+      const close = inlineCodeEnd(text, index, run)
+      if (close >= 0) {
+        out += mdStash(tokens, text.slice(index, close + run))
+        index = close + run
+        continue
+      }
+      out += text.slice(index, index + run)
+      index += run
+      continue
+    }
+    if (bareUrlStart(text, index)) {
+      const end = bareUrlEnd(text, index)
+      out += mdStash(tokens, text.slice(index, end))
+      index = end
+      continue
+    }
+    out += text[index]
+    index += 1
+  }
+  return mdRestore(spaceCjk(out), tokens)
+}
+
+function scanMarkdownInline(text, tokens) {
+  let out = ''
+  let index = 0
+  while (index < text.length) {
+    if (text.startsWith('<!--', index)) {
+      const end = text.indexOf('-->', index + 4)
+      if (end >= 0) {
+        out += mdStash(tokens, text.slice(index, end + 3))
+        index = end + 3
+        continue
+      }
+      out += mdStash(tokens, text.slice(index))
+      break
+    }
+    if (text[index] === MD_BACKTICK) {
+      let run = 0
+      while (text[index + run] === MD_BACKTICK) run += 1
+      const close = inlineCodeEnd(text, index, run)
+      if (close >= 0) {
+        out += mdStash(tokens, text.slice(index, close + run))
+        index = close + run
+        continue
+      }
+      out += text.slice(index, index + run)
+      index += run
+      continue
+    }
+    const isEmbed = text[index] === '!' && text.startsWith('[[', index + 1)
+    if (text.startsWith('[[', index) || isEmbed) {
+      const open = isEmbed ? index + 1 : index
+      const close = text.indexOf(']]', open + 2)
+      if (close >= 0) {
+        const inner = text.slice(open + 2, close)
+        const pipe = inner.indexOf('|')
+        let rendered
+        if (pipe >= 0) {
+          // 表格里的 \| 也是分隔符：pathPart 保留末尾反斜杠，路径和分隔符都原样不动，只处理别名。
+          const pathPart = inner.slice(0, pipe)
+          const alias = inner.slice(pipe + 1)
+          rendered = '[[' + pathPart + '|' + formatMarkdownInlineFragment(alias) + ']]'
+        } else {
+          rendered = text.slice(open, close + 2)
+        }
+        out += (isEmbed ? '!' : '') + mdStash(tokens, rendered)
+        index = close + 2
+        continue
+      }
+    }
+    const isImage = text[index] === '!' && text[index + 1] === '[' && text[index + 2] !== '['
+    if (text[index] === '[' || isImage) {
+      const open = isImage ? index + 1 : index
+      let bracketDepth = 0
+      let close = -1
+      for (let cursor = open; cursor < text.length; cursor += 1) {
+        const ch = text[cursor]
+        if (ch === '\\') { cursor += 1; continue }
+        if (ch === '[') bracketDepth += 1
+        else if (ch === ']') {
+          bracketDepth -= 1
+          if (bracketDepth === 0) { close = cursor; break }
+        }
+      }
+      if (close > open && text[close + 1] === '(') {
+        let parenDepth = 0
+        let end = -1
+        for (let cursor = close + 1; cursor < text.length; cursor += 1) {
+          const ch = text[cursor]
+          if (ch === '\\') { cursor += 1; continue }
+          if (ch === '(') parenDepth += 1
+          else if (ch === ')') {
+            parenDepth -= 1
+            if (parenDepth === 0) { end = cursor; break }
+          }
+        }
+        if (end > close + 1) {
+          const label = text.slice(open + 1, close)
+          const target = text.slice(close + 1, end + 1)
+          const rendered = '[' + formatMarkdownInlineFragment(label) + ']' + target
+          out += (isImage ? '!' : '') + mdStash(tokens, rendered)
+          index = end + 1
+          continue
+        }
+      }
+    }
+    if (bareUrlStart(text, index)) {
+      const end = bareUrlEnd(text, index)
+      out += mdStash(tokens, text.slice(index, end))
+      index = end
+      continue
+    }
+    out += text[index]
+    index += 1
+  }
+  return spaceCjk(out)
+}
+
+function processMarkdownLine(rawLine) {
+  const cr = rawLine.endsWith('\r') ? '\r' : ''
+  const line = cr ? rawLine.slice(0, -1) : rawLine
+  if (!line) return rawLine
+  const indent = (line.match(/^[ \t]*/) || [''])[0]
+  const trailing = (line.match(/[ \t]*$/) || [''])[0]
+  if (indent.length + trailing.length >= line.length) return rawLine
+  const body = line.slice(indent.length, line.length - trailing.length)
+  const tokens = []
+  const formatted = scanMarkdownInline(body, tokens)
+  return indent + mdRestore(formatted, tokens) + trailing + cr
+}
+
+const MD_FENCE_OPEN = /^ {0,3}(\x60{3,}|~{3,})(.*)$/
+const MD_FENCE_CLOSE = /^ {0,3}(\x60{3,}|~{3,})[ \t]*$/
+
 /**
- * 在 Markdown 正文里补中英文空格，同时保护链接目标、URL、行内代码和 HTML 注释。
- * 只处理可见文字；链接别名单独处理，不改写路径。
+ * 在 Markdown 正文里补中英文空格：轻量逐行状态机保护围栏代码块、多反引号行内代码、
+ * 双链/嵌入（含表格 \| 与别名）、链接/图片（含 URL 嵌套括号）、裸 URL 和 HTML 注释。
+ * 只处理可见文字；双链路径、代码块/行内代码和 URL 绝不插入空格，保留缩进与双空格硬换行。
  */
 export function spaceCjkMarkdown(value) {
   const source = String(value ?? '')
-  const tokens = []
-  const stash = (text) => {
-    tokens.push(text)
-    return '\u0000' + (tokens.length - 1) + '\u0000'
+  const lines = source.split('\n')
+  const output = []
+  let fence = null
+  let inComment = false
+  for (const rawLine of lines) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+    if (inComment) {
+      output.push(rawLine)
+      if (line.includes('-->')) inComment = false
+      continue
+    }
+    if (fence) {
+      output.push(rawLine)
+      const close = line.match(MD_FENCE_CLOSE)
+      if (close && close[1][0] === fence.char && close[1].length >= fence.length) fence = null
+      continue
+    }
+    const opening = line.match(MD_FENCE_OPEN)
+    if (opening && !(opening[1][0] === MD_BACKTICK && opening[2].includes(MD_BACKTICK))) {
+      fence = { char: opening[1][0], length: opening[1].length }
+      output.push(rawLine)
+      continue
+    }
+    const commentStart = line.indexOf('<!--')
+    const unclosedComment = commentStart >= 0 && line.indexOf('-->', commentStart + 4) < 0
+    output.push(processMarkdownLine(rawLine))
+    if (unclosedComment) inComment = true
   }
-  let text = source
-    .replace(/<!--[\s\S]*?-->/g, stash)
-    .replace(/`[^`\n]*`/g, stash)
-  text = text.replace(/\[\[([^\]]+)\]\]/g, (full, inner) => {
-    const pipe = inner.indexOf('|')
-    if (pipe < 0) return full
-    return '[[' + inner.slice(0, pipe + 1) + spaceCjk(inner.slice(pipe + 1)) + ']]'
-  })
-  text = text.replace(/(!?\[)([^\]]*)(\]\()([^)]+)(\))/g, (full, open, label, middle, url, close) => {
-    return open + spaceCjk(label) + middle + url + close
-  })
-  text = text.replace(/https?:\/\/[^\s<>()]+/g, stash)
-  text = spaceCjk(text)
-  return text.replace(/\u0000(\d+)\u0000/g, (full, index) => tokens[Number(index)] ?? '')
+  return output.join('\n')
 }
 
 function stripPlatformSuffixes(text) {

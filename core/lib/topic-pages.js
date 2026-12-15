@@ -86,9 +86,13 @@ export function collectConceptPages(history, { minVideos = 2, max = 300 } = {}) 
 
 /**
  * 汇总主题页：主题标签出现在 >= minVideos 篇笔记时建页。
+ * 相关概念先按 conceptKey 归一；调用方提供 conceptPages/conceptPageNames 时，
+ * 只保留真实存在的概念页（使用该页面的规范名），再按出现次数取前 10。
+ * 为兼容旧调用方，未提供现存概念页集合时不额外过滤（rebuild.js 可在接线时传入）。
  * 返回 [{ name, videos: [{title,notePath,subject}], concepts: [{name,count}] }]
  */
-export function collectTopicPages(history, { minVideos = 3, max = 200 } = {}) {
+export function collectTopicPages(history, options = {}) {
+  const { minVideos = 3, max = 200 } = options || {}
   const videos = Array.isArray(history) ? history : []
   const themes = new Map()
   for (const video of videos) {
@@ -107,6 +111,22 @@ export function collectTopicPages(history, { minVideos = 3, max = 200 } = {}) {
       themes.get(key).videos.push({ title: String(video.title || ''), notePath: String(video.notePath || ''), subject })
     }
   }
+
+  const rawExisting = options?.conceptPages ?? options?.existingConceptPages ?? options?.conceptPageNames ?? options?.existingConcepts
+  const hasExistingFilter = rawExisting !== undefined && rawExisting !== null
+  const existingByKey = new Map()
+  if (hasExistingFilter) {
+    const names = rawExisting instanceof Set || rawExisting instanceof Map
+      ? [...rawExisting.keys()].map((key) => (rawExisting instanceof Map ? rawExisting.get(key) : key))
+      : (Array.isArray(rawExisting) ? rawExisting : [rawExisting])
+    for (const item of names) {
+      const name = conceptNameOf(item)
+      const key = conceptKey(name)
+      if (!key) continue
+      if (!existingByKey.has(key)) existingByKey.set(key, name)
+    }
+  }
+
   const pages = []
   for (const page of themes.values()) {
     if (page.videos.length < minVideos) continue
@@ -116,11 +136,17 @@ export function collectTopicPages(history, { minVideos = 3, max = 200 } = {}) {
     for (const video of videos) {
       if (!video || !members.has(keyOf(video))) continue
       for (const entry of conceptEntries(video)) {
-        counts.set(entry.name, (counts.get(entry.name) || 0) + 1)
+        let canonicalName = entry.name
+        if (hasExistingFilter) {
+          if (!existingByKey.has(entry.key)) continue
+          canonicalName = existingByKey.get(entry.key)
+        }
+        const current = counts.get(entry.key)
+        if (current) current.count += 1
+        else counts.set(entry.key, { name: canonicalName, count: 1 })
       }
     }
-    const concepts = [...counts.entries()]
-      .map(([name, count]) => ({ name, count }))
+    const concepts = [...counts.values()]
       .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
       .slice(0, 10)
     pages.push({ name: page.name, videos: page.videos, concepts })

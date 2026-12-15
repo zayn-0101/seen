@@ -16,7 +16,7 @@ import { cachedDigest } from './summary-cache.js'
 import { conceptKey } from './concept.js'
 import { normalizeContentType, normalizeKeyPointPoints, normalizeQuotes, normalizeResources, normalizeReviewCards, normalizeTemplateAll, normalizeTerms, normalizeTypeConfidence, normalizeTypeReason } from './note-content.js'
 import { STRUCTURE_EVIDENCE_KEYS, decideContentType, normalizeStructureEvidence } from './classify-type.js'
-import { normalizeTagTypes, normalizeThemes } from './tags.js'
+import { normalizeTagName, normalizeTagTypes, normalizeThemes } from './tags.js'
 
 const DEFAULT_MAX_TOKENS = 4096
 const LLM_TIMEOUT_MS = 300000
@@ -528,15 +528,63 @@ function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function cleanText(value) {
-  return String(value ?? '')
-    .replace(/<[^>]*>/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
+// 仅这些来源是已知的平台 HTML 字幕。普通技术文本、转写和模型输出不得剥尖括号。
+const PLATFORM_HTML_SUBTITLE_SOURCES = new Set([
+  'ai-subtitle', 'up-subtitle', 'auto-subtitle', 'youtube-subtitle',
+  'bilibili', 'youtube', 'bilibili-ai-subtitle', 'bilibili-up-subtitle', 'platform-subtitle',
+])
+const DISPLAY_HTML_TAG = '<\\/?(?:a|abbr|b|big|br|cite|code|c|del|div|em|font|i|ins|lang|mark|p|q|rp|rt|ruby|s|small|span|strike|strong|sub|sup|time|u|v|w)(?:\\s+[A-Za-z_:][A-Za-z0-9_.:-]*\\s*=\\s*(?:"[^"]*"|\'[^\']*\'|[^\\s"\'=<>`]+))*\\s*\\/?>'
+
+function isPlatformHtmlSubtitleSource(source) {
+  const value = String(source ?? '').trim().toLowerCase()
+  if (!value) return false
+  return PLATFORM_HTML_SUBTITLE_SOURCES.has(value) || /(?:^|[-_])(?:ai-subtitle|up-subtitle|auto-subtitle|youtube-subtitle)$/.test(value)
 }
 
-function truncateText(value, max) {
-  const text = cleanText(value)
+function decodeHtmlEntities(text) {
+  return text.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (full, entity) => {
+    const key = entity.toLowerCase()
+    if (key === 'amp') return '&'
+    if (key === 'lt') return '<'
+    if (key === 'gt') return '>'
+    if (key === 'quot') return '"'
+    if (key === 'apos') return "'"
+    if (key === 'nbsp') return ' '
+    const code = key.startsWith('#x') ? parseInt(key.slice(2), 16) : parseInt(key.slice(1), 10)
+    if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return full
+    try { return String.fromCodePoint(code) } catch { return full }
+  })
+}
+
+/**
+ * 按来源清洗字幕文本。只有已知平台 HTML 字幕才剥离明确的展示标签；
+ * 普通技术文本、Whisper、存档与模型输出中的 vector<int>、x < 5 ... y > 3 原样保留。
+ */
+export function cleanSubtitleText(value, { source = '', multiline = false } = {}) {
+  let text = String(value ?? '').replace(/\r\n?/g, '\n')
+  if (isPlatformHtmlSubtitleSource(source)) {
+    text = decodeHtmlEntities(text.replace(new RegExp(DISPLAY_HTML_TAG, 'gi'), ' '))
+  }
+  text = text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200D\uFEFF]/g, '')
+  if (!multiline) return text.replace(/\s+/g, ' ').trim()
+  return text
+    .split('\n')
+    .map((line) => line.replace(/[ \t\u00A0\u3000]+/g, ' ').trim())
+    .filter(Boolean)
+    .join('\n')
+}
+
+/** 带时间码的多行字幕清洗：保留 [mm:ss] 换行结构，只压行内空白。 */
+export function cleanTimedText(value, { source = '' } = {}) {
+  return cleanSubtitleText(value, { source, multiline: true })
+}
+
+function cleanText(value) {
+  return cleanSubtitleText(value, { multiline: false })
+}
+
+function truncateText(value, max, { timed = false, source = '' } = {}) {
+  const text = timed ? cleanTimedText(value, { source }) : cleanText(value)
   const chars = [...text]
   return chars.length > max ? chars.slice(0, max).join('') : text
 }
@@ -749,6 +797,8 @@ const GENERIC_CONCEPTS = new Set([
   '总结', '介绍', '讲解', '分析', '案例', '故事', '话题', '主题', '讨论', '分享',
 ])
 
+const CJK_CHAR = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/
+
 /** 规范化核心概念：过滤泛化词、限长、去重，最多 6 个。 */
 export function normalizeConcepts(value) {
   if (!Array.isArray(value)) return []
@@ -757,22 +807,33 @@ export function normalizeConcepts(value) {
   for (const item of value) {
     const raw = typeof item === 'string' ? { name: item } : (isPlainObject(item) ? item : null)
     if (!raw) continue
-    const name = cleanText(raw.name ?? raw.title ?? raw.concept ?? '')
-    if (!name) continue
+    const displayName = cleanText(raw.displayName ?? raw.name ?? raw.title ?? raw.concept ?? '')
+    if (!displayName) continue
     // 带括号的概念多半是模型顺手加的注释，标签里没法点选
-    if (/[（(【《]/.test(name)) continue
-    const plain = name.replace(/[\s\p{P}]+/gu, '')
-    if (plain.length < 2 || plain.length > 8) continue
-    if (GENERIC_CONCEPTS.has(plain)) continue
-    // 与标签体系共用 conceptKey，保证「DSH / DeepSeek-Harness」这类写法只留一个
-    const key = conceptKey(name)
-    if (!key || seen.has(key)) continue
-    seen.add(key)
+    if (/[（(【《]/.test(displayName)) continue
+    const hasCjk = CJK_CHAR.test(displayName)
+    if (hasCjk) {
+      // 中文概念沿用 ≤8 字上限（按去空白/标点后的字符数，与旧行为一致）
+      const plain = displayName.replace(/[\s\p{P}]+/gu, '')
+      if (plain.length < 2 || plain.length > 8) continue
+      if (GENERIC_CONCEPTS.has(plain)) continue
+    } else {
+      // 纯英文/技术词允许到 24 字符，保留 TypeScript、Transformer、C++、C#、Node.js 等写法
+      const chars = [...displayName]
+      if (chars.length < 1 || chars.length > 24) continue
+      if (!/[\p{L}\p{N}]/u.test(displayName)) continue
+      const generic = displayName.replace(/[\s\p{P}]+/gu, '')
+      if (GENERIC_CONCEPTS.has(generic)) continue
+    }
+    const lookupKey = conceptKey(displayName)
+    if (!lookupKey || seen.has(lookupKey)) continue
+    seen.add(lookupKey)
+    const tagName = normalizeTagName(displayName)
     const brief = truncateText(cleanText(raw.brief ?? raw.desc ?? raw.explanation ?? ''), 80)
     const aliases = Array.isArray(raw.aliases)
       ? raw.aliases.map((alias) => cleanText(alias)).filter(Boolean).slice(0, 3)
       : []
-    result.push({ name, brief, aliases })
+    result.push({ name: displayName, displayName, lookupKey, tagName, brief, aliases })
     if (result.length >= 6) break
   }
   return result
@@ -919,7 +980,7 @@ async function digestStep(ctx, config, system, prompt, maxTokens) {
     for (const profile of [config ?? {}, alternate(config)]) {
       if (!profile) continue
       try {
-        const text = cleanText(await callLlm(ctx, profile, { system, messages: [userMessage(prompt)], maxTokens, disableThinking: true }))
+        const text = cleanTimedText(await callLlm(ctx, profile, { system, messages: [userMessage(prompt)], maxTokens, disableThinking: true }))
         if (text && text.length <= MAX_MATERIAL_TRANSCRIPT_CHARS) return text
       } catch { /* 允许用户指定的同服务备用模型接手 */ }
     }
@@ -981,7 +1042,7 @@ async function mergeDigests(ctx, config, { title, parts = [] }) {
   return combined.length > MAX_MATERIAL_TRANSCRIPT_CHARS ? null : combined
 }
 
-function buildMaterialBlock(content, { transcriptText = null } = {}) {
+function buildMaterialBlock(content, { transcriptText = null, transcriptIsDigest = false, transcriptCleaned = false } = {}) {
   if (!content) {
     return '（未抓取到简介、字幕、弹幕或评论，请仅基于标题、学科与关键词做合理总结，不要编造具体事实。）'
   }
@@ -1007,8 +1068,15 @@ function buildMaterialBlock(content, { transcriptText = null } = {}) {
     parts.push('【内容类型提示】纪录片（平台标注，可能是纪录片系列的单集）')
   }
 
-  const timed = cleanText(content.timedTranscript)
-  const transcript = cleanText(transcriptText === null ? content.transcript : transcriptText)
+  const transcriptSource = String(content.transcriptSource ?? '').trim()
+  const cleaningSource = transcriptIsDigest || transcriptCleaned ? '' : transcriptSource
+  const timed = transcriptCleaned
+    ? cleanTimedText(content.timedTranscript)
+    : cleanTimedText(content.timedTranscript, { source: cleaningSource })
+  const rawTranscript = transcriptText === null ? content.transcript : transcriptText
+  const transcript = transcriptIsDigest || transcriptCleaned
+    ? cleanTimedText(rawTranscript)
+    : cleanSubtitleText(rawTranscript, { source: transcriptSource })
   const transcriptBody = timed || transcript
   if (transcriptBody) {
     const sourceLabel = content.transcriptSource === 'ai-subtitle'
@@ -1018,7 +1086,7 @@ function buildMaterialBlock(content, { transcriptText = null } = {}) {
         : content.transcriptSource === 'whisper'
           ? '（来源：语音识别 Whisper 转写，自动识别，可能存在同音错字）'
           : ''
-    parts.push('【视频字幕/讲解文本' + sourceLabel + '】\n' + truncateText(transcriptBody, MAX_MATERIAL_TRANSCRIPT_CHARS))
+    parts.push('【视频字幕/讲解文本' + sourceLabel + '】\n' + truncateText(transcriptBody, MAX_MATERIAL_TRANSCRIPT_CHARS, { timed: true, source: cleaningSource }))
   }
 
   const danmaku = Array.isArray(content.danmaku)
@@ -1047,7 +1115,7 @@ function buildMaterialBlock(content, { transcriptText = null } = {}) {
   return parts.join('\n\n')
 }
 
-export function buildSummarizePrompt({ title, subject, keywords, content, transcriptChunked = false, longTranscript = false, vocabulary = [], typeClassifier = 'model' }) {
+export function buildSummarizePrompt({ title, subject, keywords, content, transcriptChunked = false, transcriptCleaned = false, longTranscript = false, vocabulary = [], typeClassifier = 'model' }) {
   const keywordList = Array.isArray(keywords)
     ? keywords.map((keyword) => cleanText(keyword)).filter(Boolean)
     : []
@@ -1075,7 +1143,7 @@ export function buildSummarizePrompt({ title, subject, keywords, content, transc
     '',
     ...vocabularySection,
     '【素材数据开始】',
-    buildMaterialBlock(content),
+    buildMaterialBlock(content, { transcriptIsDigest: transcriptChunked, transcriptCleaned: Boolean(transcriptCleaned && !transcriptChunked) }),
     transcriptChunked ? '（说明：原始字幕较长，以上字幕是分块压缩后的摘要，仍需覆盖全片主要内容。）' : '',
     '【素材数据结束】',
     '',
@@ -1146,7 +1214,7 @@ function isValidSummaryRaw(raw, { fallbackTitle = '' } = {}) {
 }
 
 function buildDigestFallback(title, digest) {
-  const text = cleanText(digest)
+  const text = cleanTimedText(digest)
   const sentences = text
     .split(/\n+|(?<=[。！？])/)
     .map((item) => cleanText(item))
@@ -1211,8 +1279,22 @@ export async function summarize(ctx, config, input = {}) {
   const { title = '', subject = '', keywords = [], content = null, transcript = '', transcriptSource = '', vocabulary = [], lockedContentType = '' } = input || {}
   const typeClassifier = config?.typeClassifier === 'evidence' ? 'evidence' : 'model'
   const fallbackTitle = cleanText(title)
-  const plainTranscript = cleanText(transcript || content?.transcript || '')
-  const timedTranscript = cleanText(content?.timedTranscript || '')
+  const nestedSubtitle = isPlainObject(content?.subtitle)
+    ? content.subtitle
+    : (isPlainObject(input?.subtitle) ? input.subtitle : null)
+  const subtitleSource = String(transcriptSource || content?.transcriptSource || content?.transcriptOrigin || content?.source || nestedSubtitle?.source || '').trim()
+  const rawTimed = content?.timedTranscript ?? content?.timed ?? nestedSubtitle?.timedTranscript ?? ''
+  const subtitle = buildSubtitleModel({
+    transcript: transcript || content?.transcript || content?.text || nestedSubtitle?.text || '',
+    timedTranscript: rawTimed,
+    segments: Array.isArray(content?.segments) ? content.segments : (Array.isArray(nestedSubtitle?.segments) ? nestedSubtitle.segments : []),
+    source: subtitleSource,
+    language: content?.language ?? content?.languageCode ?? content?.lang ?? nestedSubtitle?.language ?? '',
+    duration: content?.duration ?? nestedSubtitle?.duration,
+  })
+  const plainTranscript = subtitle.text
+  const timedTranscript = cleanTimedText(rawTimed, { source: subtitle.source })
+    || (subtitle.segments.length ? timedTextFromSegments(subtitle.segments) : '')
   // 带时间轴字幕信息更全；有它时优先用它判断长度、做分块，而不是只看纯文本。
   const materialTranscript = timedTranscript || plainTranscript
   const longTranscript = materialTranscript.length > 8000
@@ -1230,10 +1312,10 @@ export async function summarize(ctx, config, input = {}) {
         ...content,
         transcript: transcriptDigest,
         transcriptSource: transcriptSource || content?.transcriptSource || '',
-        timedTranscript: transcriptChunked ? '' : content?.timedTranscript,
+        timedTranscript: transcriptChunked ? '' : timedTranscript,
       }
     : { transcript: transcriptDigest, transcriptSource }
-  const prompt = buildSummarizePrompt({ title, subject, keywords, content: promptContent, transcriptChunked, longTranscript, vocabulary, typeClassifier })
+  const prompt = buildSummarizePrompt({ title, subject, keywords, content: promptContent, transcriptChunked, transcriptCleaned: true, longTranscript, vocabulary, typeClassifier })
 
   const request = async (extra, profile = config) => {
     let text
@@ -1323,45 +1405,180 @@ export function formatClock(seconds) {
 }
 
 /** 解析 [mm:ss] / [hh:mm:ss] 开头的带时间戳转写文本。 */
-/** 把 mm:ss / hh:mm:ss 解析成秒；格式不合法返回 null。 */
+/**
+ * 解析 mm:ss / hh:mm:ss 成秒；格式不合法返回 null。
+ * 与 W1.3 core/lib/timestamps.js 的冻结 parseClock 语义一致：mm:ss 分钟可超过 59，
+ * hh:mm:ss 的分秒必须在 0–59；trim 首尾空白，兼容全角数字/冒号。
+ */
+export function parseClock(value) {
+  if (value === null || value === undefined) return null
+  const raw = String(value)
+    .replace(/[\uFF10-\uFF19]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+    .replace(/\uFF1A/g, ':')
+    .trim()
+  if (!raw) return null
+  const parts = raw.split(':')
+  if (parts.length !== 2 && parts.length !== 3) return null
+  if (!parts.every((part) => /^\d+$/.test(part))) return null
+  const nums = parts.map(Number)
+  if (!nums.every((part) => Number.isSafeInteger(part))) return null
+  if (parts.length === 2) {
+    const [minutes, seconds] = nums
+    if (seconds > 59) return null
+    return minutes * 60 + seconds
+  }
+  const [hours, minutes, seconds] = nums
+  if (minutes > 59 || seconds > 59) return null
+  return hours * 3600 + minutes * 60 + seconds
+}
+
+/** 保留旧导出名；W1.3 timestamps.js 合流后由 parseClock 统一实现。 */
 export function clockToSeconds(value) {
-  const match = String(value ?? '').trim().match(/^(?:(\d{1,2}):)?(\d{1,3}):(\d{1,2})$/)
-  if (!match) return null
-  const hh = Number(match[1] || 0)
-  const mm = Number(match[2])
-  const ss = Number(match[3])
-  if (!Number.isFinite(hh) || !Number.isFinite(mm) || !Number.isFinite(ss)) return null
-  if (mm > 59 || ss > 59) return null
-  return hh * 3600 + mm * 60 + ss
+  return parseClock(value)
 }
 
 export function parseTimedLines(text) {
   const rows = []
-  for (const raw of String(text ?? '').split('\n')) {
-    const match = raw.match(/^\[(\d{1,2}):(\d{2})(?::(\d{2}))?\]\s*(.*)$/)
+  for (const raw of String(text ?? '').split(/\r?\n/)) {
+    const match = raw.match(/^\s*\[([^\]]+)\]\s*(.*)$/)
     if (!match) continue
-    const [, a, b, c, body] = match
-    const seconds = c === undefined ? Number(a) * 60 + Number(b) : Number(a) * 3600 + Number(b) * 60 + Number(c)
-    const content = body.trim()
-    if (!Number.isFinite(seconds) || !content) continue
+    const seconds = parseClock(match[1])
+    if (seconds === null) continue
+    const content = match[2].trim()
+    if (!content) continue
     rows.push({ seconds, text: content })
   }
   return rows
 }
 
-/** 按固定间隔抽样时间点，作为段落边界的候选（避免模型编时间）。 */
-export function sampleTimedPoints(lines, options = {}) {
-  const step = Number(options.stepSeconds) > 0 ? Number(options.stepSeconds) : 45
-  const maxPoints = Number(options.maxPoints) > 0 ? Number(options.maxPoints) : 60
-  const points = []
-  let last = -Infinity
-  for (const line of Array.isArray(lines) ? lines : []) {
-    if (line.seconds - last < step) continue
-    points.push(line)
-    last = line.seconds
-    if (points.length >= maxPoints) break
+/** 把带时间码的字幕解析成结构化分段；endMs 取下一段起点，末段取 duration（若有）。 */
+export function parseTimedSegments(value, { duration = 0, source = '' } = {}) {
+  const rows = parseTimedLines(cleanTimedText(value, { source }))
+  const totalMs = Number(duration) > 0 && Number.isFinite(Number(duration)) ? Math.round(Number(duration) * 1000) : 0
+  return rows.map((row, index) => {
+    const startMs = Math.max(0, Math.round(row.seconds * 1000))
+    let endMs = startMs
+    if (index + 1 < rows.length) endMs = Math.max(startMs, Math.round(rows[index + 1].seconds * 1000))
+    else if (totalMs > startMs) endMs = totalMs
+    return { startMs, endMs, text: row.text }
+  })
+}
+
+function normalizeSubtitleSegments(value, { duration = 0, source = '' } = {}) {
+  const totalMs = Number(duration) > 0 && Number.isFinite(Number(duration)) ? Math.round(Number(duration) * 1000) : 0
+  const cleaned = []
+  for (const item of Array.isArray(value) ? value : []) {
+    if (!isPlainObject(item)) continue
+    const rawStart = item.startMs ?? item.start_ms ?? (item.start !== undefined ? Number(item.start) * 1000 : undefined)
+    const startMs = Number(rawStart)
+    if (!Number.isFinite(startMs) || startMs < 0) continue
+    const text = cleanSubtitleText(item.text ?? item.content ?? '', { source })
+    if (!text) continue
+    const rawEnd = item.endMs ?? item.end_ms ?? (item.end !== undefined ? Number(item.end) * 1000 : undefined)
+    let endMs = Number(rawEnd)
+    if (!Number.isFinite(endMs) || endMs < startMs) endMs = Math.round(startMs)
+    cleaned.push({ startMs: Math.round(startMs), endMs: Math.round(endMs), text })
   }
-  return points
+  cleaned.sort((a, b) => a.startMs - b.startMs)
+  for (let i = 0; i < cleaned.length; i += 1) {
+    if (cleaned[i].endMs > cleaned[i].startMs) continue
+    if (i + 1 < cleaned.length && cleaned[i + 1].startMs > cleaned[i].startMs) cleaned[i].endMs = cleaned[i + 1].startMs
+    else if (i === cleaned.length - 1 && totalMs > cleaned[i].startMs) cleaned[i].endMs = totalMs
+  }
+  return cleaned
+}
+
+/**
+ * 提取结构化字幕表示：{ text, segments:[{startMs,endMs,text}], source, language }。
+ * 既接受平面 transcript/timedTranscript，也接受已有的 subtitle/segments 结构；
+ * 原始 transcript/timedTranscript 字段保持兼容，由调用方继续派生。
+ */
+export function buildSubtitleModel(input = {}) {
+  const source = typeof input === 'string' ? { transcript: input } : (isPlainObject(input) ? input : {})
+  const nested = isPlainObject(source.subtitle) ? source.subtitle : {}
+  const subtitleSource = String(source.source ?? source.subtitleSource ?? source.transcriptSource ?? source.transcriptOrigin ?? nested.source ?? '').trim()
+  const language = String(source.language ?? source.languageCode ?? source.lang ?? source.transcriptLanguage ?? source.subtitleLanguage ?? nested.language ?? '').trim()
+  const rawTimed = source.timedTranscript ?? source.timed ?? nested.timedTranscript ?? ''
+  const duration = source.duration ?? nested.duration
+  let segments = []
+  if (String(rawTimed ?? '').trim()) {
+    segments = parseTimedSegments(rawTimed, { source: subtitleSource, duration })
+  } else if (Array.isArray(source.segments ?? nested.segments)) {
+    segments = normalizeSubtitleSegments(source.segments ?? nested.segments, { duration, source: subtitleSource })
+  }
+  let text = cleanSubtitleText(source.transcript ?? source.text ?? nested.text ?? '', { source: subtitleSource })
+  if (!text && segments.length) text = segments.map((segment) => segment.text).join(' ').replace(/\s+/g, ' ').trim()
+  return { text, segments, source: subtitleSource, language }
+}
+
+function timedTextFromSegments(segments = []) {
+  return (Array.isArray(segments) ? segments : [])
+    .map((segment) => {
+      const text = cleanText(segment?.text)
+      if (!text) return ''
+      const startMs = Math.max(0, Number(segment?.startMs) || 0)
+      return '[' + formatClock(Math.floor(startMs / 1000)) + '] ' + text
+    })
+    .filter(Boolean)
+    .join('\n')
+}
+
+/**
+ * 抽取段落边界候选（避免模型编时间）。
+ * 默认按全时长等距目标点在各区间挑最近的真实字幕行，保证首段、中段、尾段都有候选；
+ * 显式传入 stepSeconds 时保留旧的固定间隔贪心行为以兼容既有调用。
+ */
+export function sampleTimedPoints(lines, options = {}) {
+  const list = (Array.isArray(lines) ? lines : [])
+    .filter((line) => line && Number.isFinite(Number(line.seconds)) && Number(line.seconds) >= 0)
+  if (!list.length) return []
+  const maxPoints = Number(options.maxPoints) > 0 ? Math.floor(Number(options.maxPoints)) : 60
+  const step = Number(options.stepSeconds) > 0 ? Number(options.stepSeconds) : 45
+  if (Number(options.stepSeconds) > 0) {
+    const points = []
+    let last = -Infinity
+    for (const line of list) {
+      if (Number(line.seconds) - last < step) continue
+      points.push(line)
+      last = Number(line.seconds)
+      if (points.length >= maxPoints) break
+    }
+    return points
+  }
+  const unique = []
+  const seenSeconds = new Set()
+  for (const line of list) {
+    const seconds = Number(line.seconds)
+    if (seenSeconds.has(seconds)) continue
+    seenSeconds.add(seconds)
+    unique.push(line)
+  }
+  unique.sort((a, b) => Number(a.seconds) - Number(b.seconds))
+  const count = Math.min(maxPoints, unique.length)
+  if (count <= 1) return unique.slice(0, 1)
+  const start = Number(unique[0].seconds)
+  let end = Number(options.duration) > 0 && Number.isFinite(Number(options.duration)) ? Number(options.duration) : Number(unique[unique.length - 1].seconds)
+  if (end < start) end = start
+  if (end === start) return unique.slice(0, count)
+  const targets = Array.from({ length: count }, (_, index) => start + ((end - start) * index) / (count - 1))
+  const used = new Set()
+  const selected = []
+  for (const target of targets) {
+    let bestIndex = -1
+    let bestDistance = Infinity
+    for (let index = 0; index < unique.length; index += 1) {
+      if (used.has(index)) continue
+      const distance = Math.abs(Number(unique[index].seconds) - target)
+      if (distance < bestDistance) {
+        bestDistance = distance
+        bestIndex = index
+      }
+    }
+    if (bestIndex < 0) break
+    used.add(bestIndex)
+    selected.push(unique[bestIndex])
+  }
+  return selected.sort((a, b) => Number(a.seconds) - Number(b.seconds))
 }
 
 /**
@@ -1416,7 +1633,7 @@ function buildSegmentPrompt(title, points) {
     '1. 每个段落的起始时间必须从下面出现的时间点里原样选，不要自己编造时间；',
     '2. 段落要按时间顺序，覆盖整段视频，不要重叠；',
     '3. 标题写这一段「在讲什么」，不要写「第一部分」这类空话；',
-    '4. 只输出 JSON，不要解释：{"segments":[{"at":"mm:ss","title":"..."}]}',
+    '4. 只输出 JSON，不要解释：{"segments":[{"at":"mm:ss","title":"..."}]}（超过 1 小时用 hh:mm:ss）',
     '',
     '视频标题：' + title,
     '',
@@ -1429,7 +1646,7 @@ function buildSegmentPrompt(title, points) {
 export async function segmentTranscript(ctx, config, { title, timedTranscript, duration } = {}) {
   const seconds = Number(duration) || 0
   if (seconds > 0 && seconds < 240) return []
-  const points = sampleTimedPoints(parseTimedLines(timedTranscript))
+  const points = sampleTimedPoints(parseTimedLines(timedTranscript), { duration: seconds })
   if (points.length < 3) return []
   const ask = async () => {
     const text = await callLlm(ctx, config, {
