@@ -17,6 +17,10 @@ const state = {
   pending: [],
   pendingCount: 0,
   pendingHasMore: false,
+  tasks: new Map(),
+  taskStats: new Map(),
+  taskNotice: null,
+  taskNotified: new Set(),
 }
 
 const busyState = { scan: 0, refresh: false }
@@ -1293,6 +1297,152 @@ function renderLlmPill(llm = {}) {
   setPill($('llmPill'), label, llm.ok ? 'ok' : 'bad', (llm.detail || '') + (llm.source ? ' · 来源：' + llm.source : ''))
 }
 
+const TASK_TERMINAL_STATES = new Set(['committed', 'unchanged', 'partial', 'cancelled', 'failed', 'recovery-required'])
+const TASK_STATE_TEXT = {
+  queued: '排队中', preparing: '准备中', 'ready-to-commit': '待提交', committing: '提交中',
+  committed: '已完成', unchanged: '无变化', cancelled: '已取消', failed: '失败',
+  partial: '部分完成 · 请核对', 'recovery-required': '需要恢复 · 请勿重试',
+}
+const TASK_RECOVERY_TEXT = {
+  partial: '任务产生了部分可观察副作用：请先检查已经写入的笔记和状态，再决定是否继续。系统不会自动重试。',
+  'recovery-required': '笔记正文已写入，但学习档案提交失败。请按恢复指引确认并修复学习档案；恢复完成前不要再次写入，也不要把本任务当普通失败自动重试。',
+}
+
+function activeTaskList() {
+  return [...state.tasks.values()]
+    .filter(task => task && task.taskId && !TASK_TERMINAL_STATES.has(task.state))
+    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
+}
+
+function setupTaskUI() {
+  if ($('taskBar')) return
+  const topbar = document.querySelector('.topbar')
+  const actions = topbar?.querySelector('.top-actions') || topbar
+  if (!topbar || !actions) return
+  const bar = el('div', 'task-bar hidden')
+  bar.id = 'taskBar'
+  bar.setAttribute('role', 'status')
+  bar.setAttribute('aria-live', 'polite')
+  bar.append(el('span', 'task-state'))
+  bar.firstChild.id = 'taskState'
+  const title = el('span', 'task-title')
+  title.id = 'taskTitle'
+  const stage = el('span', 'task-stage')
+  stage.id = 'taskStage'
+  const cancel = el('button', 'task-cancel', '取消任务')
+  cancel.id = 'taskCancel'
+  cancel.type = 'button'
+  cancel.addEventListener('click', () => { void cancelActiveTask() })
+  bar.append(title, stage, cancel)
+  actions.prepend(bar)
+
+  const notice = el('div', 'task-notice hidden')
+  notice.id = 'taskNotice'
+  notice.setAttribute('role', 'alert')
+  topbar.after(notice)
+  renderTaskBar()
+  renderTaskNotice()
+}
+
+function renderTaskBar() {
+  const bar = $('taskBar')
+  if (!bar) return
+  const active = activeTaskList()
+  bar.classList.toggle('hidden', active.length === 0)
+  if (!active.length) return
+  const task = active[0]
+  $('taskState').textContent = TASK_STATE_TEXT[task.state] || task.state || '处理中'
+  $('taskTitle').textContent = (task.title || task.source || task.key || '未命名视频') + (active.length > 1 ? ' 等 ' + active.length + ' 个任务' : '')
+  const record = state.taskStats.get(task.taskId)
+  $('taskStage').textContent = record?.stage ? '阶段：' + record.stage : ''
+  const cancel = $('taskCancel')
+  cancel.textContent = task.state === 'committing' ? '提交中，不能取消' : '取消任务'
+  cancel.dataset.state = task.state || ''
+}
+
+function renderTaskNotice() {
+  const notice = $('taskNotice')
+  if (!notice) return
+  const task = state.taskNotice
+  notice.replaceChildren()
+  notice.classList.toggle('hidden', !task)
+  notice.dataset.state = task?.state || ''
+  if (!task) return
+  const title = el('strong', '', TASK_STATE_TEXT[task.state] || task.state)
+  const text = el('span', '', (task.title || task.source || '整理任务') + '：' + (task.message || TASK_RECOVERY_TEXT[task.state] || ''))
+  notice.append(title, text)
+  const guidance = task.recovery?.guidance || TASK_RECOVERY_TEXT[task.state] || ''
+  if (guidance) notice.append(el('p', 'task-guidance', guidance))
+  if (Array.isArray(task.warnings) && task.warnings.length) notice.append(el('p', 'task-warning', task.warnings.join('；')))
+  const close = el('button', 'task-dismiss', '知道了')
+  close.type = 'button'
+  close.addEventListener('click', () => { state.taskNotice = null; renderTaskNotice() })
+  notice.append(close)
+}
+
+function announceTaskTerminal(task) {
+  if (!task?.taskId || state.taskNotified.has(task.taskId)) return
+  state.taskNotified.add(task.taskId)
+  const title = task.title || task.source || ''
+  if (task.state === 'committed') showToast('整理已完成：' + title)
+  else if (task.state === 'unchanged') showToast('整理完成：没有需要保存的变化：' + title)
+  else if (task.state === 'cancelled') showToast(task.message || '整理任务已取消')
+  else if (task.state === 'failed') showToast((task.message || '整理失败') + (title ? '：' + title : ''), true)
+  else if (task.state === 'partial' || task.state === 'recovery-required') {
+    state.taskNotice = task
+    renderTaskNotice()
+    showToast((TASK_STATE_TEXT[task.state] || task.state) + '：' + (task.message || ''), true)
+  }
+}
+
+function applyTaskEvent(task) {
+  if (!task?.taskId) return
+  if (TASK_TERMINAL_STATES.has(task.state)) {
+    state.tasks.delete(task.taskId)
+    announceTaskTerminal(task)
+  } else {
+    state.tasks.set(task.taskId, { ...(state.tasks.get(task.taskId) || {}), ...task })
+  }
+  renderTaskBar()
+}
+
+function applyTaskStats(record) {
+  if (!record?.taskId) return
+  state.taskStats.set(record.taskId, record)
+  renderTaskBar()
+}
+
+async function refreshTasks() {
+  try {
+    const data = await api('/api/tasks')
+    const active = new Map()
+    for (const task of data.tasks || []) {
+      if (task && task.taskId && !TASK_TERMINAL_STATES.has(task.state)) active.set(task.taskId, task)
+    }
+    state.tasks = active
+    renderTaskBar()
+  } catch { /* 任务列表不可用时保持当前事件状态 */ }
+}
+
+async function cancelActiveTask() {
+  const active = activeTaskList()
+  if (!active.length) return
+  const task = active[0]
+  const button = $('taskCancel')
+  if (button) button.disabled = true
+  try {
+    const data = await api('/api/queue/cancel', { method: 'POST', body: JSON.stringify({ taskId: task.taskId }) })
+    showToast(data.message || '整理任务已取消')
+    applyTaskEvent({ ...task, state: 'cancelled', outcome: 'cancelled', message: data.message || '整理任务已取消' })
+    await refreshTasks()
+  } catch (error) {
+    showToast(error.data?.code === 'committing' ? '任务已进入提交阶段，不能取消' : (error.message || '取消失败'), true)
+    await refreshTasks()
+  } finally {
+    if (button) button.disabled = false
+  }
+}
+
 function stageForEvent(event) {
   const stage = $('summaryStage')
   if (event.type === 'progress' && event.data?.message) {
@@ -1330,6 +1480,8 @@ function handleEvent(event) {
   if (event.type === 'appearance') return appearance.sync(event.data, event.revision)
   // 通知事件只给菜单栏应用消费；网页不需要显示。
   if (event.type === 'notification') return
+  if (event.type === 'task') { applyTaskEvent(event.data || {}); return }
+  if (event.type === 'stats') { applyTaskStats(event.data || {}); return }
   state.events.push(event)
   if (state.events.length > 100) state.events.shift()
   if (event.type === 'queue' || event.type === 'stable') {
@@ -1422,6 +1574,7 @@ function connect() {
   source.onopen = () => {
     appearance.beginStream()
     renderConnection(true)
+    void refreshTasks()
   }
   source.onmessage = (message) => {
     try { handleEvent(JSON.parse(message.data)) } catch { /* 忽略 */ }
@@ -1438,6 +1591,7 @@ async function load() {
     const snap = await api('/api/status')
     renderConnection(true)
     renderSnapshot(snap)
+    await refreshTasks()
   } catch (error) {
     renderConnection(false)
     showToast('无法连接本地服务：' + error.message, true)
@@ -1933,6 +2087,7 @@ $('askInput')?.addEventListener('keydown', (event) => {
 
 setInterval(updateStageClock, 1000)
 const appearance = setupAppearance({ $, el, api, showToast })
+setupTaskUI()
 const initialStatus = load()
 connect()
 initialStatus.then(handleSettingsHash)

@@ -467,8 +467,10 @@ async function snapshot() {
 
 // 菜单栏与 SSE ?view=menubar 共用的精简快照，避免大库首包超过 1MB 被客户端反复断开。
 async function menubarSnapshot() {
+  const status = await engine.getStatus({ compact: true })
+  status.tasks = liveTaskSnapshots()
   return {
-    status: await engine.getStatus({ compact: true }),
+    status,
     llm: {
       ...safeHealth(llmHealth),
       configured: llmSource !== 'none',
@@ -546,6 +548,31 @@ function isHttpBaseURL(value) {
   }
 }
 
+const TASK_TERMINAL_STATES = new Set(['committed', 'unchanged', 'partial', 'cancelled', 'failed', 'recovery-required'])
+const TASK_RECOVERY_GUIDANCE = {
+  partial: '任务产生了部分可观察副作用：请先检查已经写入的笔记和状态，再决定是否继续。系统不会自动重试。',
+  'recovery-required': '笔记正文已写入，但学习档案提交失败。请按恢复指引确认并修复学习档案；恢复完成前不要再次写入，也不要把本任务当普通失败自动重试。',
+}
+
+function taskGuidance(state) {
+  const guidance = TASK_RECOVERY_GUIDANCE[state]
+  if (!guidance) return null
+  return { required: state === 'recovery-required', retryable: false, state, guidance }
+}
+
+function withTaskGuidance(task) {
+  const guidance = taskGuidance(task?.state)
+  return guidance ? { ...task, recovery: guidance } : task
+}
+
+function liveTaskSnapshots() {
+  return (engine.listTasks() || []).filter(task => !TASK_TERMINAL_STATES.has(task.state)).map(withTaskGuidance)
+}
+
+function queueError(res, status, code, message) {
+  return json(res, status, { ok: false, code, message, error: message })
+}
+
 const studyReads = new Map([
   ['/api/today','today'], ['/api/explore','explore'], ['/api/recaps','recaps'],
   ['/api/notes/versions','versions'], ['/api/maintenance/issues','issues'], ['/api/preferences','preferences']
@@ -558,7 +585,7 @@ const studyWrites = new Map([
 ])
 
 let storagePreview = null
-const READ_ONLY_POSTS = new Set(['/api/storage/prepare', '/api/storage/confirm', '/api/ask', '/api/check', '/api/llm/models', '/api/llm/test', '/api/vault/probe', '/api/notes/open'])
+const READ_ONLY_POSTS = new Set(['/api/storage/prepare', '/api/storage/confirm', '/api/ask', '/api/check', '/api/llm/models', '/api/llm/test', '/api/vault/probe', '/api/notes/open', '/api/queue/accept', '/api/queue/cancel'])
 
 async function serveStatic(res, { pathname, searchParams }) {
   const safe = pathname === '/' ? '/index.html' : pathname
@@ -867,13 +894,80 @@ const server = createServer(async (req, res) => {
       }
       const result = await engine.scan({ title: body.title, url: body.url, force: Boolean(body.force), userConfirmed: Boolean(body.userConfirmed) })
       const data = await snapshot()
-      const status = result.ok ? 200
+      const recovery = taskGuidance(result?.outcome)
+      const status = recovery?.state === 'recovery-required' ? 409
+        : recovery?.state === 'partial' ? 200
+        : result.ok ? 200
         : result.code === 'queue-full' ? 429
         : result.code === 'pending-full' ? 409
         : ['duplicate-video', 'note-identity-mismatch'].includes(result.code) ? 409
         : (result.code === 'douyin-not-jingxuan' || result.code === 'unsupported-source' || result.code === 'youtube-shorts') ? 400
         : 500
-      return json(res, status, { ...data, result, ...(result.ok ? {} : { error: result.message }) })
+      return json(res, status, { ...data, result, ...(recovery ? { recovery } : {}), ...(result.ok ? {} : { error: result.message }) })
+    }
+
+    // W2.7：异步受理与同步 /api/scan 使用同一份 scan 输入；立即 202，不等待整理完成。
+    if (pathname === '/api/queue/accept' && req.method === 'POST') {
+      if (engine.isReadOnly()) {
+        return queueError(res, 409, 'read-only', engine.getConfig().readOnlyMessage)
+      }
+      const body = await readBody(req)
+      const force = Boolean(body.force)
+      const userConfirmed = Boolean(body.userConfirmed)
+      if (body.urls !== undefined) {
+        if (!Array.isArray(body.urls) || !body.urls.length || body.urls.some(url => typeof url !== 'string' || !url.trim())) {
+          return queueError(res, 400, 'invalid-input', '请提供至少一个视频链接')
+        }
+        if (body.urls.length > 20) return queueError(res, 400, 'invalid-input', '一次最多粘贴 20 个视频链接')
+        const accepted = []
+        for (const raw of body.urls) {
+          const result = engine.enqueueTask({ url: raw.trim(), force, userConfirmed })
+          if (!result?.ok) {
+            for (const done of accepted) engine.cancelTask(done.taskId)
+            const status = result?.code === 'queue-full' ? 429 : 409
+            return queueError(res, status, result?.code || 'queue-rejected', result?.message || '无法加入整理队列')
+          }
+          accepted.push(result)
+        }
+        return json(res, 202, {
+          ok: true, accepted: true, count: accepted.length,
+          taskId: accepted[0].taskId, taskIds: accepted.map(item => item.taskId), state: 'queued',
+        })
+      }
+      if (body.url !== undefined && typeof body.url !== 'string') return queueError(res, 400, 'invalid-input', '视频链接必须是字符串')
+      if (body.title !== undefined && typeof body.title !== 'string') return queueError(res, 400, 'invalid-input', '视频标题必须是字符串')
+      if (!String(body.url || '').trim() && !String(body.title || '').trim()) {
+        return queueError(res, 400, 'invalid-input', '请提供视频链接或标题')
+      }
+      const result = engine.enqueueTask({ title: body.title, url: body.url, force, userConfirmed })
+      if (!result?.ok) {
+        const status = result?.code === 'queue-full' ? 429 : result?.code === 'read-only' ? 409 : 409
+        return queueError(res, status, result?.code || 'queue-rejected', result?.message || '无法加入整理队列')
+      }
+      return json(res, 202, { ok: true, accepted: true, taskId: result.taskId, state: 'queued' })
+    }
+
+    if (pathname === '/api/queue/cancel' && req.method === 'POST') {
+      const body = await readBody(req)
+      const taskId = typeof body.taskId === 'string' ? body.taskId.trim() : ''
+      if (!taskId) return queueError(res, 400, 'invalid-task-id', '缺少 taskId')
+      const result = engine.cancelTask(taskId)
+      if (result?.ok) return json(res, 200, result)
+      const status = result?.code === 'task-not-found' ? 404 : 409
+      return json(res, status, { ...result, error: result?.message || '无法取消任务' })
+    }
+
+    if (pathname === '/api/tasks' && req.method === 'GET') {
+      const tasks = (engine.listTasks() || []).map(withTaskGuidance)
+      return json(res, 200, { ok: true, tasks, activeCount: tasks.filter(task => !TASK_TERMINAL_STATES.has(task.state)).length })
+    }
+
+    if (pathname.startsWith('/api/tasks/') && req.method === 'GET') {
+      let taskId
+      try { taskId = decodeURIComponent(pathname.slice('/api/tasks/'.length)) } catch { taskId = '' }
+      const task = taskId ? engine.getTask(taskId) : null
+      if (!task) return queueError(res, 404, 'task-not-found', '没有这个整理任务')
+      return json(res, 200, { ok: true, task: withTaskGuidance(task) })
     }
 
     // 重试一条失败记录：用保存的链接重新走一遍处理流程。

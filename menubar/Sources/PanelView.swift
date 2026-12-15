@@ -2,6 +2,7 @@ import SwiftUI
 
 struct PanelView: View {
     @ObservedObject var model: AppModel
+    @StateObject private var taskCenter = TaskCenter.shared
     @Environment(\.colorScheme) private var colorScheme
 
     private var scheme: ColorScheme {
@@ -63,6 +64,12 @@ struct PanelView: View {
             if let error = model.errorText, !error.isEmpty, model.status != nil {
                 errorBanner(error).padding(.top, 8)
             }
+            if let task = primaryTask {
+                taskRow(task).padding(.top, 10)
+            }
+            if let notice = taskCenter.notice {
+                taskNotice(notice).padding(.top, 8)
+            }
 
             if let note = model.note, !note.isEmpty {
                 statusNote(note)
@@ -103,6 +110,23 @@ struct PanelView: View {
         .background(background)
         .foregroundStyle(ink)
         .environment(\.colorScheme, scheme)
+        .onAppear {
+            taskCenter.attach()
+            taskCenter.sync(from: model.status?.tasks ?? [])
+        }
+        .onReceive(model.$status) { status in
+            taskCenter.sync(from: status?.tasks ?? [])
+        }
+    }
+
+    private var primaryTask: ServiceTask? {
+        if let first = taskCenter.activeTasks.first { return first }
+        return model.status?.tasks.first { $0.isActive }
+    }
+
+    private var activeTaskCount: Int {
+        let centerCount = taskCenter.activeTasks.count
+        return centerCount > 0 ? centerCount : (model.status?.tasks.filter { $0.isActive }.count ?? 0)
     }
 
     private var header: some View {
@@ -263,6 +287,71 @@ struct PanelView: View {
         .background(red.opacity(0.09), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 
+    private func taskRow(_ task: ServiceTask) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.triangle.2.circlepath").font(.system(size: 10.5))
+                Text(task.stateLabel).font(.system(size: 11, weight: .semibold))
+                if activeTaskCount > 1 {
+                    Text("等 \(activeTaskCount) 个任务").font(.system(size: 10)).foregroundStyle(secondary)
+                }
+                Spacer(minLength: 4)
+                if task.state == "committing" {
+                    Text("提交中，不可取消").font(.system(size: 10.5)).foregroundStyle(amber)
+                } else {
+                    Button("取消任务") { Task { await taskCenter.cancel(task.taskId) } }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(amber)
+                }
+            }
+            if !task.title.isEmpty {
+                Text(task.title).font(.system(size: 12, weight: .medium)).lineLimit(2)
+            }
+            let stat = taskCenter.statLine(for: task.taskId)
+            if !stat.isEmpty { Text(stat).font(.system(size: 10)).foregroundStyle(secondary) }
+            if let message = taskCenter.actionMessage, !message.isEmpty {
+                Text(message).font(.system(size: 10.5)).foregroundStyle(amber)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(amber.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func taskNotice(_ task: ServiceTask) -> some View {
+        let recovery = task.state == "recovery-required"
+        let tint = recovery ? red : amber
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10.5))
+                Text(task.stateLabel).font(.system(size: 11.5, weight: .semibold))
+                Spacer(minLength: 0)
+                Button("知道了") { taskCenter.dismissNotice() }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10.5, weight: .medium))
+            }
+            if !task.title.isEmpty {
+                Text(task.title).font(.system(size: 12, weight: .medium)).lineLimit(2)
+            }
+            if !task.message.isEmpty {
+                Text(task.message).font(.system(size: 11)).fixedSize(horizontal: false, vertical: true)
+            }
+            if let guidance = task.guidanceText {
+                Text(guidance).font(.system(size: 11)).fixedSize(horizontal: false, vertical: true)
+            }
+            if !task.warnings.isEmpty {
+                Text(task.warnings.joined(separator: "；"))
+                    .font(.system(size: 10.5)).fixedSize(horizontal: false, vertical: true)
+            }
+            Text("此任务不会自动重试。").font(.system(size: 10.5, weight: .semibold))
+        }
+        .foregroundStyle(tint)
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
     @ViewBuilder
     private func statusNote(_ note: String) -> some View {
         let text = Text(note).font(.system(size: 11)).foregroundStyle(secondary)
@@ -369,5 +458,17 @@ struct PanelView: View {
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.unitsStyle = .short
         return formatter.localizedString(for: date, relativeTo: Date())
+    }
+}
+
+private extension TaskCenter {
+    /// 挂在 AppDelegate 既有的 EventStream 事件回调上，不覆盖原有 status/llm/notification 处理。
+    func attach() {
+        guard markAttached() else { return }
+        let previous = EventStream.shared.onEvent
+        EventStream.shared.onEvent = { [weak self] event in
+            previous?(event)
+            self?.ingest(event)
+        }
     }
 }
