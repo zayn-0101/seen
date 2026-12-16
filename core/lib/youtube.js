@@ -586,3 +586,69 @@ export async function fetchYoutubeContent({ url = '', title = '', config = {}, f
   })
   return result.content
 }
+
+const YOUTUBE_PLAYLIST_ID_RE = /^[A-Za-z0-9_-]{1,128}$/
+const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/
+
+/** 仅用于 YouTube 播放列表枚举：只接受白名单 id，返回固定规范化地址。 */
+export function youtubePlaylistUrl(playlistId) {
+  const id = String(playlistId || '')
+  if (!YOUTUBE_PLAYLIST_ID_RE.test(id)) throw new Error('无效的 YouTube 播放列表 id')
+  return 'https://www.youtube.com/playlist?list=' + id
+}
+
+function normalizePlaylistEntry(entry) {
+  if (!entry || typeof entry !== 'object') return { videoId: '', title: '', durationSec: null }
+  let videoId = ''
+  for (const candidate of [entry.videoId, entry.id]) {
+    if (typeof candidate === 'string' && YOUTUBE_VIDEO_ID_RE.test(candidate.trim())) { videoId = candidate.trim(); break }
+  }
+  if (!videoId) {
+    for (const candidate of [entry.webpage_url, entry.url]) {
+      if (typeof candidate === 'string' && candidate) {
+        const id = extractYoutubeId(candidate)
+        if (id && YOUTUBE_VIDEO_ID_RE.test(id)) { videoId = id; break }
+      }
+    }
+  }
+  const rawDuration = entry.duration ?? entry.duration_seconds
+  const duration = rawDuration == null || rawDuration === '' ? NaN : Number(rawDuration)
+  return {
+    videoId,
+    title: entry.title == null ? '' : String(entry.title).trim(),
+    durationSec: Number.isFinite(duration) && duration >= 0 ? duration : null,
+  }
+}
+
+/** 解析 yt-dlp 的 -J 播放列表输出；entries 原序保留，缺失/非法 videoId 令 videoId 为空。 */
+export function parseYoutubePlaylistJson(raw) {
+  let data
+  try { data = JSON.parse(String(raw || '')) } catch { throw new Error('yt-dlp 返回的 YouTube 播放列表数据无法解析') }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('yt-dlp 返回的 YouTube 播放列表数据无法解析')
+  const entries = Array.isArray(data.entries) ? data.entries.map(normalizePlaylistEntry) : []
+  return { title: String(data.title || '').trim(), entries }
+}
+
+/**
+ * 枚举 YouTube 播放列表（只读元数据）。只把规范化后的 playlist URL 以参数数组交给 yt-dlp，
+ * 不接触原始用户输入、不经过 shell。runner 可注入用于测试。
+ */
+export async function fetchYoutubePlaylist(playlistId, { config = {}, signal, runner = runYtDlp } = {}) {
+  const url = youtubePlaylistUrl(playlistId)
+  try {
+    const raw = await runner([
+      '-J',
+      '--flat-playlist',
+      '--ignore-errors',
+      '--no-warnings',
+      '--skip-download',
+      url,
+    ], { config, signal })
+    return parseYoutubePlaylistJson(raw)
+  } catch (error) {
+    if (isCancelledError(error)) throw error
+    const wrapped = new Error('YouTube 播放列表枚举失败：' + String(error?.message || error))
+    wrapped.code = 'collection-fetch-failed'
+    throw wrapped
+  }
+}

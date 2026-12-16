@@ -24,7 +24,7 @@ import {
 } from './state.js'
 import { observeForeground, isBrowserName, DEFAULT_BROWSER_NAMES } from './foreground.js'
 import { probeDarwinPermission } from './foreground-darwin.js'
-import { fetchContent, fetchComments, cleanBiliTitle, extractBvid, extractPage, extractBangumiEpId, isBilibiliVideoUrl, resolveBangumiEpisode } from './bilibili.js'
+import { fetchContent, fetchComments, fetchView, cleanBiliTitle, extractBvid, extractPage, extractBangumiEpId, isBilibiliVideoUrl, resolveBangumiEpisode } from './bilibili.js'
 import { classify, segmentTranscript, summarize, resolveModel, callLlm } from './analyze.js'
 import { getBilibiliCookieHeader } from './session.js'
 import { fetchTranscript } from './transcript.js'
@@ -32,7 +32,8 @@ import { findYtDlp } from './ytdlp.js'
 import { videoIdentity, detectSource, extractDouyinId, extractYoutubeId, isDouyinJingxuanUrl, isYoutubeShortsUrl, sourceLabel } from './source.js'
 import { fetchDouyinContent, fetchDouyinMetadata, fetchDouyinTranscript, findChrome, findFfmpeg } from './douyin.js'
 import { findWhisperCli, findWhisperModel, isCancelledError, toCancelledError } from './whisper.js'
-import { fetchYoutubeContent, fetchYoutubeMetadata, fetchYoutubeTranscript, probeYoutube, youtubeWatchUrl } from './youtube.js'
+import { fetchYoutubeContent, fetchYoutubeMetadata, fetchYoutubeTranscript, probeYoutube, youtubeWatchUrl, fetchYoutubePlaylist } from './youtube.js'
+import { COLLECTION_PAGE_SIZE_DEFAULT, collectionError, parseCollectionInput, buildBilibiliCollection, buildYoutubeCollection, annotateCollectionItems, collectionPageInfo, normalizeCollectionIndexes, createCollectionPreviewStore } from './collection-import.js'
 import { renderVideoNoteV5 } from './render.js'
 import { managedText } from './note-sections.js'
 import { proofreadTranscript, shouldProofread } from './proofread.js'
@@ -148,6 +149,7 @@ function makeLogger(stateDir) {
 export function apply(ctx, rawConfig = {}) {
   const config = resolveConfig(rawConfig)
   if (typeof rawConfig[Symbol.for('seen.test.fault')] === 'function') config.fault = rawConfig[Symbol.for('seen.test.fault')]
+  const collectionDeps = rawConfig[Symbol.for('seen.collection.testDeps')] || {}
 
   let vaultPath
   try {
@@ -3092,6 +3094,127 @@ export function apply(ctx, rawConfig = {}) {
     submit:localEdit=>studyEditQueue.submit({localEdit, action:studyCallContext.getStore()?.action || 'local-edit', args:studyCallContext.getStore()?.args || {}}),
     repair:(row,part)=>part==='summary'?resummarizeNote(row):processQueue.submit({...row,repairPart:part,refresh:true,force:true,previousNotePath:row.notePath})})
   const store = (action, task) => (...args) => readOnly ? task(...args) : storage.run(action, args[0] || {}, () => task(...args))
+
+  const collectionStore = createCollectionPreviewStore({
+    now: typeof collectionDeps.now === 'function' ? collectionDeps.now : undefined,
+  })
+  const collectionSubmitting = new Map()
+
+  function collectionStatusedItems(record) {
+    const history = typeof collectionDeps.getHistory === 'function' ? collectionDeps.getHistory() : getHistory()
+    const removed = Array.isArray(collectionDeps.removed) ? collectionDeps.removed : Object.values(state.removed || {})
+    const listTasks = typeof collectionDeps.listTasks === 'function' ? collectionDeps.listTasks() : processQueue.listTasks()
+    return annotateCollectionItems(record.items, {
+      history,
+      removed,
+      listTasks,
+      keyOf: item => identifyInput({ url: item.url, source: item.source }).key,
+    })
+  }
+
+  function collectionPagePayload(record, info) {
+    const all = collectionStatusedItems(record)
+    const start = (info.page - 1) * info.pageSize
+    return {
+      ok: true,
+      previewId: record.previewId,
+      source: record.source,
+      title: record.title,
+      sourceUrl: record.sourceUrl,
+      total: record.total,
+      page: info.page,
+      pageSize: info.pageSize,
+      totalPages: info.totalPages,
+      hasMore: info.hasMore,
+      expiresAt: record.expiresAt,
+      items: all.slice(start, start + info.pageSize),
+    }
+  }
+
+  async function collectionPreview(input) {
+    try {
+      const parsed = parseCollectionInput(input?.url)
+      if (!parsed.ok) return parsed
+      let built
+      try {
+        if (parsed.source === 'bilibili') {
+          const fetchViewFn = typeof collectionDeps.fetchView === 'function' ? collectionDeps.fetchView : fetchView
+          const view = await fetchViewFn(parsed.bvid, 1, { signal: collectionDeps.signal })
+          built = buildBilibiliCollection(view, { bvid: parsed.bvid, sourceUrl: parsed.sourceUrl })
+        } else {
+          const fetchPlaylist = typeof collectionDeps.fetchYoutubePlaylist === 'function' ? collectionDeps.fetchYoutubePlaylist : fetchYoutubePlaylist
+          const playlist = await fetchPlaylist(parsed.playlistId, { signal: collectionDeps.signal })
+          built = buildYoutubeCollection(playlist, { sourceUrl: parsed.sourceUrl })
+        }
+      } catch {
+        return collectionError('collection-fetch-failed')
+      }
+      if (!built?.ok) return built
+      const record = collectionStore.put({ source: built.source, title: built.title, sourceUrl: built.sourceUrl, items: built.items })
+      const info = collectionPageInfo(record.total, 1, COLLECTION_PAGE_SIZE_DEFAULT)
+      if (!info.ok) return collectionError('collection-internal')
+      return collectionPagePayload(record, info)
+    } catch {
+      return collectionError('collection-internal')
+    }
+  }
+
+  async function collectionPreviewPage(input) {
+    try {
+      const record = collectionStore.get(typeof input?.previewId === 'string' ? input.previewId : '')
+      if (!record) return collectionError('collection-preview-expired')
+      const info = collectionPageInfo(record.total, input?.page, input?.pageSize)
+      if (!info.ok) return info
+      return collectionPagePayload(record, info)
+    } catch {
+      return collectionError('collection-internal')
+    }
+  }
+
+  async function collectionEnqueue(input) {
+    if (readOnly) return collectionError('read-only', readOnlyMessage)
+    try {
+      const record = collectionStore.get(typeof input?.previewId === 'string' ? input.previewId : '')
+      if (!record) return collectionError('collection-preview-expired')
+      const validated = normalizeCollectionIndexes(input?.indexes, record.total)
+      if (!validated.ok) return validated
+      const sorted = validated.indexes
+      const statused = collectionStatusedItems(record)
+      const byIndex = new Map(statused.map(item => [item.index, item]))
+      const reserved = collectionSubmitting.get(record.previewId) || new Set()
+      const blocked = sorted.map(index => byIndex.get(index))
+        .filter(item => item && (item.status !== 'new' || reserved.has(item.index)))
+        .map(item => ({ index: item.index, status: item.status === 'new' ? 'queued' : item.status }))
+      if (blocked.length) return { ...collectionError('collection-entry-unavailable'), blocked }
+      const claimed = new Set(reserved)
+      for (const index of sorted) claimed.add(index)
+      collectionSubmitting.set(record.previewId, claimed)
+      const accepted = []
+      let stopped = null
+      let cursor = 0
+      try {
+        for (; cursor < sorted.length; cursor++) {
+          const index = sorted[cursor]
+          const item = byIndex.get(index)
+          const result = await controller.enqueueTask({ url: item.url, title: item.title, source: item.source })
+          if (result?.code === 'queue-full') { stopped = 'queue-full'; break }
+          if (!result || result.ok === false || !result.taskId) throw new Error('collection enqueue failed')
+          accepted.push({ index, identity: item.identity, title: item.title, taskId: result.taskId })
+        }
+      } finally {
+        const left = collectionSubmitting.get(record.previewId)
+        if (left) {
+          for (const index of sorted) left.delete(index)
+          if (!left.size) collectionSubmitting.delete(record.previewId)
+        }
+      }
+      const remainingIndexes = stopped ? sorted.slice(cursor) : []
+      return { ok: true, acceptedCount: accepted.length, accepted, remainingIndexes, stopped }
+    } catch {
+      return collectionError('collection-internal')
+    }
+  }
+
   const controller = {
     storage: storage.api,
     saveWeeklyReview: store('weekly', ({ label, markdown }) => {
@@ -3147,6 +3270,9 @@ export function apply(ctx, rawConfig = {}) {
     ignorePending: store('ignorePending', ignorePending),
     getConfig: getSafeConfig,
     getEvents: () => recentEvents.slice(-40),
+    collectionPreview,
+    collectionPreviewPage,
+    collectionEnqueue,
     enqueueTask: (input) => readOnly ? { ok: false, message: readOnlyMessage } : processQueue.enqueue(input),
     cancelTask: (taskId) => processQueue.cancel(taskId),
     getTask: (taskId) => processQueue.getTask(taskId),
