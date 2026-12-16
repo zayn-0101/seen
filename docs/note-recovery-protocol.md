@@ -1,6 +1,6 @@
 # E3 · Obsidian 外部重命名/移动安全恢复协议
 
-状态：草案 v15，已按第 1 轮 LV-E3-01～11、第 2 轮 LV-E3-21～31、第 3 轮 LV-E3-32～41、第 4 轮 LV-E3-42～49、第 5 轮 LV-E3-50～58、第 6 轮 LV-E3-59～68、第 7 轮 LV-E3-69～77、第 8 轮 LV-E3-79～84、第 9 轮 LV-E3-85～92、第 10 轮 LV-E3-93～96 修订，待第 11 轮独立只读评审。评审通过前不得实现、不得改动任何持久化字节。
+状态：草案 v16，已按第 1 轮 LV-E3-01～11、第 2 轮 LV-E3-21～31、第 3 轮 LV-E3-32～41、第 4 轮 LV-E3-42～49、第 5 轮 LV-E3-50～58、第 6 轮 LV-E3-59～68、第 7 轮 LV-E3-69～77、第 8 轮 LV-E3-79～84、第 9 轮 LV-E3-85～92、第 10 轮 LV-E3-93～96、第 11 轮 LV-E3-97～101 修订，待第 12 轮独立只读评审。评审通过前不得实现、不得改动任何持久化字节。
 
 ## 0. 范围与非目标
 
@@ -371,10 +371,12 @@
    - **`membership` 必须跑，且用 shell row**：`membership(state, rows, cards)`（`learning-archive.js:223-236`）只需要 `notePath` 与 `cards` 映射，不需要文件。容忍读取用「在场笔记的 `readRow` 结果 + 缺失笔记由 `fields` 重建的 shell row」拼出 `rows`，照常校验每条 session 的 `cardId` 与 `notePath`（含 8.2 的 `pathHistory` 规则）。这一步能抓住「session 指向不存在的卡片」这类真实损坏。
    - **跳过的只有「对全量登记笔记的 `records()` 深比较」，不是整个比对**：全量版本要求所有登记文件在场（`:250-256`）并与重算结果逐项相等，外部移动后必然不等。跳过它，改用下面这条**受限 `records()` 比较**代替；`lastError` 里要写明「缺失文件未纳入一致性比对」，让用户知道结论覆盖的是在场部分。
    - **比较调用必须用「不含 `ids.owned` 的 ids 副本」**（关闭 LV-E3-95）：`restoreEntries` 在 `learning-archive.js:419`/`:429` 会把档案里已有的 `card:` 按 `noteId` 回填进 `ids.owned`，而 `records()` 在 `:269` 又把 `ids.owned` 并回该笔记的 card 键集合。若比较时直接传原 `ids`，「档案多出的 `card:`」永远能被重算出来，`card-mismatch`（`:376`、验收 40 第二条、验收 46）就成了不可达分支。因此比较用的 ids 必须是 `{ ...ids, owned: undefined }`（或等价的不带 owned 的副本）；`ids.owned` 只在真正做 `restoreEntries` 复原时使用。
-   - **在场笔记改用同一套 `records()` 做逐条比较，不另造第二套规则**（关闭 LV-E3-71、LV-E3-80、LV-E3-85）：用**受限 `documents`**（只含在场文件）跑一次 `records()`，把产出与档案 `map` 按 key 逐条比较：`file:` 只比 `type`/`path`/`hash`；`note:`、`card:`、`session:` 用 `isDeepStrictEqual`。这样 `note:` 的 `progress`/`review`/`removedAt`、`card:` 的 `progress`、`session:` 的 `cardId`/`at`/`rating` 全部自动覆盖，不需要手写字段清单。
-     - **`records()` 必须加显式参数，不能靠剪 `state` 过滤**（关闭 LV-E3-85）：`records()` 在 `learning-archive.js:247` 内部自己调 `registeredNotes(state)`，没有 rows 参数；如果为了「只算在场笔记」去删 `state.subjects` 的条目，末尾的 `membership(state, rows, cardPaths)` 会在 `learning-archive.js:227`（`keys.size === rows.length`）、`:228`（`paths.size === rows.length`）、`:229`（`learning.notes` 的键必须都在 rows 里）、`:231`（`state.removed` 的路径必须都在 rows 里）四处失败，`learning.current` 与 `learning.cards` 也会失配；而清空 `learning` 又会把本条要检查的 card/session 一起丢掉。因此实现必须给 `records()` 增加一个选项参数，例如 `records(state, documents, root, ids, { noteRows, membershipRows })`：`noteRows` 只含「`file:` 记录在场的登记笔记」，用于产出 `file:`/`note:`/`card:`；`membershipRows` 用「在场 `readRow` 结果 + 缺失笔记由 `fields` 重建的 shell row」的**完整**集合，只供末尾的 `membership(state, membershipRows, cardPaths)` 使用。两个集合都不改 `state`，只影响本次重算。
-       - **`cardPaths` 必须补种缺失笔记的卡，否则「改名 + 复习过」必失败**（关闭 LV-E3-93）：`records()` 只在 `noteRows` 循环里填 `cardPaths`（`learning-archive.js:270-271`），缺失笔记没有 `text`，它的卡一张也进不去；而 `membership` 在 `:232-233` 要求 `learning.cards` 的每个 id、在 `:234-235` 要求每条 session 的 `cardId` 都在 `cardPaths` 里。复习过任意一张卡必然同时留下 `learning.cards` 键与一条 session，因此最常见的「改名 + 用户复习过」场景按字面实现会直接抛「学习档案内容或归属校验失败」→ `block()`，`recovery` 根本进不去。实现必须给 `records()` 再传 `extraCardPaths`（或等价地给 `membership` 传显式 cards map）：对每条缺失笔记，从档案 `card:` 记录按 `noteId → notePath` 归属，把这些 `cardId` 补进 `cardPaths`。实测（`/tmp/e3-v14-archive.mjs`，真实 `buildBaseline` + `readRecords` + `restoreEntries` + 真实 `grade()`）：不补种 → FAIL；补种 → ok，`entries` 为 `[library,file,note,card,session]` 五条；从未复习过的改名笔记 → ok，四条。
-     - **比较方向必须写死为「只遍历重算产出的键」**（关闭 LV-E3-85 的第二处）：对重算得到的每个 `file:`/`note:`/`card:`，去档案 `map` 找同名键，找不到或值不等即「档案缺少」→ `block()`。档案里**多出来**的键不能一律当「多出」：先按归属判定——若该键属于某条「`file:` 记录缺失」的登记笔记（`file:<旧路径>`、`note:<该笔记的 key>`、`card:<该笔记的卡>`），一律跳过，它们本来就要在提交时由 `remove` 清掉；只有归属一篇**在场**笔记的独有 `card:` 才算 8.4 第 3 条末的 `card-mismatch`。**还有第三桶**（关闭 LV-E3-94）：磁盘上已不存在、也不属于任何登记笔记或字幕的陈旧 `file:` 记录，既不算「档案缺少」也不算「多出」，一律记入预览的 `staleFiles`（§4.2、§8.5），不参与本次比较、不 `block()`；否则 `missing: []` + `staleFiles` 非空的场景（§8.5、验收 36）会被这条判成 `block()`，resync 入口自相矛盾。实测对照（`/tmp/e3-v13-cards3.mjs`）：普通外部改名后，档案独有键恰好是 `file:旧路径` + `note:<key>` + `card:×2`，全部属于缺失笔记；不写死这条跳过规则，最常见的改名场景会被判成 `block()`/`card-mismatch`，验收 20 直接不成立。
+   - **在场笔记改用同一套 `records()` 做逐条比较，不另造第二套规则**（关闭 LV-E3-71、LV-E3-80、LV-E3-85）：用**受限 `documents`**（只含在场文件）跑一次 `records()`，把产出与档案 `map` 按 key 逐条比较：
+        - **比较前必须先按「字幕文件不在盘」把 `transcriptPath` 在内存态置空**（关闭 LV-E3-98）：`records()` 在 `learning-archive.js:254-256` 对 `row.transcriptPath` 非空的行硬要求字幕在场、owner 与文件名都匹配，而容忍读取用的正是 `state` 里的原始行（`transcriptPath` 仍指向已删字幕）。§7 的「字幕缺失合法、置空 `transcriptPath`」是**提交第 3 步**才做的，预览阶段的比较如果不先做同样的内存态置空，删一份字幕就必然抛「学习档案内容或归属校验失败」，验收 21.2「预览→提交必须成功」不可实现（实测：容忍读取 ok → 直接比较 FAIL @ `:256` → 先置空再比较 ok）。置空只发生在本次比较的内存副本上，不改 `state`、不落盘，并计入 `warnings`；提交时按 §7 落盘。`file:` 只比 `type`/`path`/`hash`；`note:`、`card:`、`session:` 用 `isDeepStrictEqual`。这样 `note:` 的 `progress`/`review`/`removedAt`、`card:` 的 `progress`、`session:` 的 `cardId`/`at`/`rating` 全部自动覆盖，不需要手写字段清单。
+     - **`records()` 必须加显式参数，不能靠剪 `state` 过滤**（关闭 LV-E3-85）：`records()` 在 `learning-archive.js:247` 内部自己调 `registeredNotes(state)`，没有 rows 参数；如果为了「只算在场笔记」去删 `state.subjects` 的条目，末尾的 `membership(state, rows, cardPaths)` 会在 `learning-archive.js:227`（`keys.size` 与 `paths.size` 的唯一性）、`:228`（`learning.current` 必须在 rows 里）、`:229`（`learning.notes` 的键必须都在 rows 里）、`:231`（`state.removed` 的路径必须都在 rows 里）四处失败，`learning.current` 与 `learning.cards` 也会失配；而清空 `learning` 又会把本条要检查的 card/session 一起丢掉。因此实现必须给 `records()` 增加一个选项参数，例如 `records(state, documents, root, ids, { noteRows, membershipRows })`：`noteRows` 只含「`file:` 记录在场的登记笔记」，用于产出 `file:`/`note:`/`card:`；`membershipRows` 用「在场 `readRow` 结果 + 缺失笔记由 `fields` 重建的 shell row」的**完整**集合，只供末尾的 `membership(state, membershipRows, cardPaths)` 使用。两个集合都不改 `state`，只影响本次重算。
+       - **`cardPaths` 必须补种缺失笔记的卡，否则「改名 + 复习过」必失败**（关闭 LV-E3-93）：`records()` 只在 `noteRows` 循环里填 `cardPaths`（`learning-archive.js:270-271`），缺失笔记没有 `text`，它的卡一张也进不去；而 `membership` 在 `:232-233` 要求 `learning.cards` 的每个 id、在 `:234-235` 要求每条 session 的 `cardId` 都在 `cardPaths` 里。复习过任意一张卡必然同时留下 `learning.cards` 键与一条 session，因此最常见的「改名 + 用户复习过」场景按字面实现会直接抛「学习档案内容或归属校验失败」→ `block()`，`recovery` 根本进不去。实现必须给 `records()` 再传 `extraCardPaths`（或等价地给 `membership` 传显式 cards map）：**把档案里所有 `card:` 记录都补进 `cardPaths`**，按 `noteId → notePath` 归属，缺失笔记与在场笔记一视同仁（关闭 LV-E3-97）。只补「缺失笔记」是不够的：改题后旧卡按设计继续留在档案里（`learning-archive.js:267-269`），而 `learning.cards` 的键在全仓没有任何删除代码（`core/lib/learning.js:140` 只做 `||=` 新增），所以**在场笔记**的退役已评分卡同样不在「当前正文重算」的集合里；比较又已剥离 `ids.owned`，该 `cardId` 就进不了 `cardPaths`，`membership` 在 `:232-233` 抛「学习档案内容或归属校验失败」——健康库（严格读取正常）的恢复预览会直接失败，验收 49 也就不可实现。补种只写 `cardPaths`、不 `yield` `card:` 记录，因此不会把退役卡重新算成「重算得出」，`card-mismatch` 仍然可达。实测（`/tmp/e3-v14-archive.mjs`，真实 `buildBaseline` + `readRecords` + `restoreEntries` + 真实 `grade()`）：不补种 → FAIL；补种 → ok，`entries` 为 `[library,file,note,card,session]` 五条；从未复习过的改名笔记 → ok，四条。
+     - **比较方向必须写死为「只遍历重算产出的键」**（关闭 LV-E3-85 的第二处）：对重算得到的每个 `file:`/`note:`/`card:`，去档案 `map` 找同名键，找不到或值不等即「档案缺少」→ `block()`。档案里**多出来**的键不能一律当「多出」：先按归属判定——若该键属于某条「`file:` 记录缺失」的登记笔记（`file:<旧路径>`、`note:<该笔记的 key>`、`card:<该笔记的卡>`），一律跳过，它们本来就要在提交时由 `remove` 清掉；只有归属一篇**在场**笔记的独有 `card:` 才算 8.4 第 3 条末的 `card-mismatch`。**还有第三桶**（关闭 LV-E3-94、LV-E3-99）：磁盘上已不存在的 `file:` 记录，包括「不属于任何登记笔记或字幕的陈旧记录」**以及「属于在场笔记、但字幕文件已被删除的那条字幕 `file:`」**，既不算「档案缺少」也不算「多出」，一律记入预览的 `staleFiles`（§4.2、§8.5），不参与本次比较、不 `block()`；字幕那条记录随 §7 的置空在提交时由 `remove` 清掉；否则 `missing: []` + `staleFiles` 非空的场景（§8.5、验收 36）会被这条判成 `block()`，resync 入口自相矛盾。实测对照（`/tmp/e3-v13-cards3.mjs`）：普通外部改名后，档案独有键恰好是 `file:旧路径` + `note:<key>` + `card:×2`，全部属于缺失笔记；不写死这条跳过规则，最常见的改名场景会被判成 `block()`/`card-mismatch`，验收 20 直接不成立。
+     - **`session:` 与 `ignore:` 档案独有键一律 `block()`，不参与上面三类分桶**（关闭 LV-E3-100）：这两类记录由 `state` 推导（`learning-archive.js:279-288`，session 用 ordinal 键），重算不出来就意味着 `state` 落后或丢失，属于真实损坏，不能当作「多出」跳过或降级。
      - 早期草稿在这里写过「`note:` 进度与 `state.learning.cards` 比对」「`card:` 键集合按当前 `state` 重算」——两处都是错的：note 进度在 `state.learning.notes[key]`（`learning-archive.js:425`），card 进度才在 `learning.cards`（`:430`）；而 card 键来自 `readCards(text, row)` ∪ `ids.owned`（`:268-269`），**必须读正文**，与「不依赖文件」矛盾。以上写法全部作废，只保留本条的 `records()` 比较。
      - 唯一的例外是**档案里多出的 `card:`**（重算得不出来）：改题后旧卡按设计继续保留在档案里用于核对历史（`:267-269`），这是合法状态，不 `block()`，而是给预览 `recoverable: false`、`reason: "card-mismatch"`，并在 `issues` 里列出 `cardId`。反过来，重算得出、档案却缺少的 `card:` 或任何 `note:` 不一致，都是真实损坏，`block()`。**不得**因为「`learning.cards` 里没有该 `cardId`」就判成多出：未评分卡没有 progress 是常态。
    - 缺失文件对应的 `file:<path>`、`note:<key>`、`card:<cardId>` 条目必须原样保留在 `map` 里，否则提交时无法为旧路径生成 `remove`，旧条目会永久留在分卷中；新增的未登记文件不进入 `map`，由预览作为候选返回，提交时作为新的 `file:<path>` 写入。
@@ -400,14 +402,14 @@
 
 **方案**：新增只删记录的 resync 提交，不改任何文件、不改 `state.json` 的业务字段。
 
-- 预览额外返回 `staleFiles`（item 结构见 4.2 的 `{ path, hash }`，此处不重复定义）：`file:` 记录中磁盘上已不存在、且不对应任何登记笔记或登记字幕的条目（对应登记笔记/字幕的缺失走 3.1 的 `missing`，不在此列）。
+- 预览额外返回 `staleFiles`（item 结构见 4.2 的 `{ path, hash }`，此处不重复定义）：`file:` 记录中磁盘上已不存在的条目，包含两类——(a) 不对应任何登记笔记或登记字幕的陈旧记录；(b) 属于一篇**在场**笔记、但字幕文件已被删除的那条字幕 `file:`（关闭 LV-E3-99）。只有「整篇登记笔记连文件都不在」的条目才走 3.1 的 `missing`；「笔记在场、只有字幕缺失」不是笔记级缺失，`missing` 表达不了，只能进 `staleFiles`。
 - 提交 `POST /api/notes/recovery/apply`，body `{ previewId, decisions: [], resync: true }`。仅当 `missing` 为空且 `staleFiles` 非空时合法。
 - 该请求**不进入** `relocate` 的笔记/字幕写入路径，只做一件事：构造受限 `documents` → `append(journal, state, documents, "relocate", op)` → `io.commit(data, next, false, candidate)`。**第四参数 `candidate` 必须传**（关闭 LV-E3-86）：省略时 `storage-io.js:167` 会回落到 `data.documents`（`io.scan()` 全量），只要库里还有未登记草稿，`learning-archive.js:443` 在 `recovering=false` 下必抛「学习档案内容或归属校验失败」——而「草稿在场」正是 resync 唯一有意义的场景（验收 45）。`candidate` 用本节「前置条件」同一份受限 `documents` 跑 `readJournal({ ...data, documents, parts: next })` 产出，与 9.2 第 5 步同口径。`records()` 只遍历传入的 `documents`，陈旧 `file:` 记录不会被重算出来，`indexRecords` 比对自然产生 `remove`；`state` 与 `documents` 都不变，因此 `note:` / `card:` / `session:` 记录零变化。
 - **`documents` 必须是受限集合，不能是 `io.scan()` 全量**（关闭 LV-E3-81）：`records()` 在 `learning-archive.js:244-245` 会把传入的**每个**文档写成 `file:` 记录，用全量扫描会把磁盘上多出的未登记草稿一并吸收，既违反 8.4 第 4 条「不把它们登记成笔记」，也会重现本节的死循环。构造规则与 `relocate` 相同：只取「`journal` 现有 `file:` 记录中磁盘仍存在的文档」+「登记笔记与登记字幕的在场文档」，并按 `pathInRoot` 归一；不在 `file:` 记录里、也不是登记笔记/字幕的文件一律不进 `documents`。`io.scan()` 只用于判断哪些 `file:` 记录已失效，不直接当作 `append` 的输入。
 - **前置条件**（关闭 LV-E3-73）：resync 隐含假设 `state.subjects` 仍能重现档案里的 `note:` / `card:` / `session:` 记录。提交前必须先跑一次「按当前 `state` 与**同一份受限 `documents`** 重算 `records()`」；若重算结果与档案的 `note:`/`card:`/`session:` 不一致（例如 `state` 落后于档案、或笔记正文已改），`append` 会抛「学习档案缺失、冲突或校验失败」。此时返回专用 code **409 `recovery-state-mismatch`**（message「本机状态与学习档案不一致，请先恢复备份或重新启动以同步」），零写入；不要把它混进 `recovery-write-failed`。
 - 仍走 5.1 的固定检查顺序（环境 → 幂等 → 指纹 → 前置条件），仍写备份（只含 `state.json` 与档案清单/分卷），仍要求一次覆盖全部 `staleFiles`（不接受只清一部分，避免用户误以为已修好）。
 - 成功响应 `{ ok: true, resync: true, applied: [], removedFiles: <n>, backupPath, warnings, remaining }`；`operationId = digest(previewId + ":resync:" + JSON.stringify(排序后的 staleFiles 路径))`。
-- 若 `staleFiles` 里混有**登记笔记**或**登记字幕**的 `file:` 记录，不能走 resync：它们必须由 `relocate` 的 `missing` 决策处理，预览会把它们归入 `missing` 而不是 `staleFiles`。
+- 若 `staleFiles` 里混有**整篇登记笔记**的 `file:` 记录，不能走 resync：它们必须由 `relocate` 的 `missing` 决策处理，预览会把它们归入 `missing` 而不是 `staleFiles`。相反，「笔记在场、只有字幕缺失」的那条字幕 `file:` 不是笔记级缺失，走 `staleFiles` + resync 清理，并由提交时 §7 的 `transcriptPath` 置空配合（关闭 LV-E3-99）。
 - resync 不改变任何笔记正文、字幕、`noteId`、`pathHistory`、卡片与 session；它只是让档案与磁盘重新对齐。
 
 ## 9. 备份、写入顺序与幂等
@@ -595,7 +597,7 @@
 20. **外部改名后启动（缺旧 + 多新）**：启用学习档案 → 在 Finder/Obsidian 里把一篇已登记笔记改名 → 重启服务，必须得到 `readOnly = true`、`readOnlyReason === "storage-recovery"`、`storage.status().mode === "recovery"`（**不是** `blocked`），`/api/notes/recovery/preview` 返回该缺失行；且提交必须**真的走完**（`disabled()` 豁免 `storage-recovery`、写入者为本机、返回 `applied` 非空），不能只验证「预览可用」（关闭 LV-E3-32、LV-E3-42、LV-E3-44）。
 21. **容忍读取不掩盖损坏**：清单哈希链断裂、分卷缺失、事件字段非法、`map` 键冲突、存在 `storage-edit.json` 意图时，仍然 `block()`，不进入 `recovery` 模式；只有「严格读取失败、容忍读取成功」才进入（关闭 LV-E3-50）。
 21.1 **只有多余文件**：archive 库只往 `笔记/` 加一篇合法 v5 未登记笔记（没有缺失登记）时，必须进入 `recovery` 而非 `blocked`；预览明确返回「没有可恢复项」并说明原因，不把多余文件登记成笔记、不删除、不写档案；用户移走文件并重启后恢复正常。
-21.2 **字幕缺失可提交**：删掉一篇已登记笔记的字幕文件后重启 → `recovery` 模式 → 预览 → 提交必须成功，`state.subjects` 该行 `transcriptPath` 被置空、`warnings` 有字幕缺失提示，`append` 不再抛「学习档案内容或归属校验失败」；若 `资料/字幕/` 下有归属该笔记的未登记字幕，优先接管为新 `transcriptPath`（关闭 LV-E3-51）。
+21.2 **字幕缺失可提交**：删掉一篇已登记笔记的字幕文件后重启 → `recovery` 模式 → **预览本身必须成功**（比较前在内存态把 `transcriptPath` 置空，见 8.4 第 3 条；不得因 `learning-archive.js:254-256` 抛错，关闭 LV-E3-98）→ 提交必须成功，那条字幕 `file:` 记录进 `staleFiles` 并由 resync/提交清理（关闭 LV-E3-99），`state.subjects` 该行 `transcriptPath` 被置空、`warnings` 有字幕缺失提示，`append` 不再抛「学习档案内容或归属校验失败」；若 `资料/字幕/` 下有归属该笔记的未登记字幕，优先接管为新 `transcriptPath`（关闭 LV-E3-51）。
 22. **一次覆盖全部缺失**：两篇笔记都改名时可一次恢复；只提交其中一篇时返回 409 `recovery-incomplete-scan` 且 `blocked` 列出未覆盖路径，零写入（关闭 LV-E3-40）。
 23. **笔记被删除**：把一篇已登记笔记直接删除（没有对应未登记文件）后，预览列出该缺失行；提交返回 `recovery-incomplete-scan`，`blocked` 项 `reason === "deleted"`（不是 `uncovered`），零写入，该笔记的卡片与历史进度不受影响；再把文件放回并重新预览后可正常恢复。**单篇删除（全部缺失都是 deleted）时允许 `decisions: []`**，仍返回 409 `recovery-incomplete-scan` 与 `reason: "deleted"`，而不是 400 `invalid-decision`（关闭 LV-E3-52）。
 24. **环境检查先于幂等**：先成功提交一次，再持锁/撤销写入权/塞入队列后重放同一 `operationId`，必须分别返回 `recovery-locked` / `recovery-writer-required` / `recovery-busy`，不得返回 `repeated`（关闭 LV-E3-35）。
@@ -624,9 +626,10 @@
 44. **提交后仍有未登记文件**（关闭 LV-E3-79）：`笔记/` 下放一篇无关草稿 → 走完恢复提交 → 第 7 步严格重读必然失败，但**必须**再试容忍读取并成功，实例留在 `recovery`、`readOnly` 仍为 true、`recoverable: false` / `reason: "unregistered-only"`，**不得** `block()`、不得报 `recovery-state-save-failed`；移走草稿并重启后严格读取通过、退出 `recovery`。
 45. **resync 不吸收草稿**（关闭 LV-E3-81）：`笔记/` 下有未登记草稿时提交 `resync`，草稿**不得**被写成新的 `file:` 记录；提交前后对比档案，只有目标陈旧记录被 `remove`，草稿路径从未出现。
 46. **card-mismatch 专用码**（关闭 LV-E3-82）：预览返回 `reason: "card-mismatch"` 后强行提交返回 409 `recovery-card-mismatch`、零写入；`issues` 带 `cardId` 与原因。
-47. **改名 + 复习过的卡**（关闭 LV-E3-93）：准备一篇已评分至少一张卡、并因此存在 `learning.cards` 键与 session 的笔记，外部改名后重启，必须进入 `recovery`（不得 `block()`）；预览与提交都要成功，`cardPaths` 由档案 `card:` 记录按 `noteId → notePath` 补种缺失笔记的卡。用真实 `buildBaseline` + `readRecords` + `restoreEntries` + 真实评分构造，不补种必须能复现「学习档案内容或归属校验失败」。
+47. **改名 + 复习过的卡**（关闭 LV-E3-93）：准备一篇已评分至少一张卡、并因此存在 `learning.cards` 键与 session 的笔记，外部改名后重启，必须进入 `recovery`（不得 `block()`）；预览与提交都要成功，`cardPaths` 由档案 `card:` 记录按 `noteId → notePath` 补种缺失笔记的卡。用真实 `buildBaseline` + `readRecords` + `restoreEntries` + 真实评分构造，不补种必须能复现「学习档案内容或归属校验失败」。**补充同源用例（关闭 LV-E3-97）**：在场笔记在改题后仍保留退役旧卡（档案有 `card:`、当前正文不生成、`learning.cards` 有该键），恢复预览必须成功——`cardPaths` 必须补种**全部**档案 `card:` 记录，不能只补缺失笔记；只补缺失笔记时该健康库的预览会直接抛 `membership` 失败。
 48. **陈旧 `file:` 记录**（关闭 LV-E3-94）：档案里存在一条磁盘已删、且不属于任何登记笔记或字幕的 `file:` 记录时，容忍读取必须成功，该记录进预览 `staleFiles`，既不判「档案缺少」也不判「多出」、不 `block()`；随后走 8.5 resync 清理（与验收 36、45 衔接）。
 49. **比较不带 `ids.owned`**（关闭 LV-E3-95）：档案里存在一张当前正文已不生成的 `card:`（改题后的旧卡）时，比较必须能看见它并给出 `recoverable: false` / `reason: "card-mismatch"`（验收 40 第二条、验收 46 可达）；若比较误带 `ids.owned`，该卡会被重算出来、`card-mismatch` 永不触发，此验收必须失败。
+50. **字幕缺失的记录归属**（关闭 LV-E3-99）：删掉在场笔记的字幕文件后，那条字幕 `file:` 必须出现在预览 `staleFiles`（不是 `missing`、不判「档案多出」、不 `block()`），且提交后被 `remove` 清掉、`state.subjects` 该行 `transcriptPath` 置空。
 
 ## 15. 评审记录
 
@@ -646,7 +649,8 @@
 | 第 8 轮 | 2026-12-16 | Lane V | 本文件 v12 @ `db7fa7f` | NEEDS_REVISION | LV-E3-79/80（high）、81/82/83（medium）、84（low）；无 blocker |
 | 第 9 轮 | 2026-12-16 | Lane V | 本文件 v13 @ `9020d87` | NEEDS_REVISION | LV-E3-85（blocker）、86（high）、87/88/89（medium）、90/91/92（low） |
 | 第 10 轮 | 2026-12-16 | Lane V | 本文件 v14 @ `89434ff` | NEEDS_REVISION | LV-E3-93（blocker）、94（high）、95（medium）、96（low） |
-| 第 11 轮 | 待填 | Lane V | 本文件 v15 | 待评审 | — |
+| 第 11 轮 | 2026-12-16 | Lane V | 本文件 v15 @ `25cf1af` | NEEDS_REVISION | LV-E3-97（blocker）、98（high）、99（medium）、100/101（low） |
+| 第 12 轮 | 待填 | Lane V | 本文件 v16 | 待评审 | — |
 
 第 1 轮 11 条已全部处理：
 
@@ -749,6 +753,14 @@
 - LV-E3-95（medium）→ 8.4 新增「比较调用必须用不含 `ids.owned` 的 ids 副本」：`restoreEntries`（`learning-archive.js:419`/`:429`）把档案已有 `card:` 回填进 `owned`，`records()` 在 `:269` 又并回 card 键集合，误带会让 `card-mismatch` 永不可达。补验收 49。
 - LV-E3-96（low）→ 8.4 引用的 `learning-archive.js` 行号按实测改写为 `:227`（唯一性）、`:228`（`current`）、`:229`（`notes`）、`:231`（`removed`）、`:232-233`（cards）、`:234-235`（sessions）。
 
+第 11 轮 5 条处理（v16）：
+
+- LV-E3-97（blocker）→ 8.4 第 3 条的 `cardPaths` 补种范围扩到**档案里所有 `card:` 记录**（缺失与在场一视同仁）：改题后旧卡留在档案、`learning.cards` 键从不删除（`core/lib/learning.js:140` 只 `||=`），剥离 `owned` 后只补缺失笔记会让**健康库**预览在 `membership` 抛错。补种只写 `cardPaths`、不 `yield` `card:`，`card-mismatch` 仍可达。验收 47 补在场笔记用例。
+- LV-E3-98（high）→ 8.4 第 3 条新增「比较前按字幕不在盘把 `transcriptPath` 在内存态置空」：`learning-archive.js:254-256` 硬要求字幕在场，而置空原本是提交第 3 步才做，导致删一份字幕预览必失败。置空只作用于本次比较副本，不改 `state`、不落盘、计入 warnings。验收 21.2 改为「预览本身必须成功」。
+- LV-E3-99（medium）→ 8.4 第三桶扩为「磁盘已不存在的 `file:`」，明确包含「属在场笔记、字幕已删」的字幕记录；8.5 `staleFiles` 定义与「不得走 resync」的表述同步修正；补验收 50。
+- LV-E3-100（low）→ 8.4 补一句：`session:`/`ignore:` 档案独有键一律 `block()`，不参与三类分桶（由 `state` 推导，`learning-archive.js:279-288`）。
+- LV-E3-101（low）→ 8.4 行号改为 `:227`（`keys.size` 与 `paths.size` 唯一性）、`:228`（`learning.current`）。
+
 ## 16. 已定决策
 
 - 采用稳定 `noteId` 作为 `noteKey` 首选；新笔记默认取创建时的 `legacyKey`（被占用才随机），旧笔记首次恢复时固化 `legacyKey`，不做批量迁移。
@@ -756,7 +768,9 @@
 - 学习档案保持 v2：新增可选 `noteId` / `pathHistory` 字段；session 字节不改写，校验按历史白名单；不升版本、不改记录类型。
 - `records()` 的受限比较必须同时补 `cardPaths`：缺失笔记的卡按档案 `card:` 的 `noteId → notePath` 归属补种，否则「改名 + 复习过」必失败；这是「改名后仍可恢复」的前提，不是可选优化。
 - 比较用的 ids 必须是 `{ ...ids, owned: undefined }`；`ids.owned` 只服务于真正的 `restoreEntries` 复原，不参与一致性判定。
-- 陈旧 `file:` 记录（磁盘已删、无归属）归 `staleFiles`，不参与比较、不 `block()`，由 `resync` 清理；三类「多出」分别是：属缺失笔记（跳过）、属在场笔记的 `card:`（`card-mismatch`）、无归属陈旧 `file:`（`staleFiles`）。
+- 陈旧 `file:` 记录（磁盘已删，含「笔记在场、字幕已删」的字幕记录）归 `staleFiles`，不参与比较、不 `block()`，由 `resync` 清理；四类「多出」分别是：属缺失笔记（跳过）、属在场笔记的 `card:`（`card-mismatch`）、磁盘已不存在的 `file:`（`staleFiles`）、`session:`/`ignore:`（`block()`）。
+- `cardPaths` 补种必须覆盖档案里所有 `card:` 记录（含在场笔记的退役已评分卡），不是只补缺失笔记；比较用的 ids 必须剥离 `owned`。两条必须同时成立，缺一就会在健康库上抛 `membership`。
+- 预览比较前必须把「字幕文件不在盘」的 `transcriptPath` 在内存态置空；否则删一份字幕就无法预览，与 §7 的「字幕缺失合法」冲突。
 - 旧格式笔记只预览不提交；提交返回 `recovery-unsupported-note`。
 - 独立备份包含 `资料/学习记录/` 清单与全部分卷。
 - 字幕只同步归属与匹配文件名，`exclusive: true` 不覆盖；不删除旧字幕，不改写用户正文双链。
