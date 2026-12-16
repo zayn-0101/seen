@@ -32,6 +32,12 @@
 - 指纹只依赖双方 `noteId`、`digest(managedText)` 与通过校验并按模型顺序保留的 items，不含 createdAt 或手写区。独立报告写 `<noteRoot>/资料/对照/knowledge-diff-<16位小写hex>.md`（`expectedText:null` 的 create-only 原子写；已存在则读回，按排除 createdAt 的可比内容判 reused 或 409 conflict，不覆盖）。frontmatter 有 type: knowledge-diff、format: 1、createdAt、currentNote、previousNote、knowledgeDiffVersion: 1；正文带双侧 evidence、seconds、explanation、conditions 和「模型归纳，非事实核验」。不写 state、不发 saved、不重建索引、不改任一原笔记。
 - `vault-search.js` 有独立的 `知识对照` kind 并在默认搜索跳过，`/api/search` 永不返回；`storage-preview` 只把合法文件名且 frontmatter `type: knowledge-diff` 的报告列入 `counts.knowledgeDiffs`。`/api/notes/open` 只额外放行该目录下文件名匹配 `knowledge-diff-[0-9a-f]{16}.md` 且 frontmatter type: knowledge-diff 的普通文件，未把 `对照` 加进通用生成页目录。阅读页仅在非只读且有相关笔记时显示「知识对照」折叠面板，点击后才请求，界面固定显示「模型归纳，非事实核验」。
 
+### 合集导入（E5）
+
+- B 站多 P 与 YouTube 合集是手动的先预览后入队流程：`POST /api/collection/preview`（body `{url}`）读平台公开元数据，在进程内保存 10 分钟、最多 20 个的临时预览；`GET /api/collection/preview/:id?page=&pageSize=` 分页读取（默认 20、最大 50）。预览不写 state、不调用模型，也不读取笔记正文、字幕或手写区；B 站带 `?p=N` 的输入不缩小范围，始终按 `fetchView.pages` 原序；YouTube 只接受 `new URL` 校验过的 YouTube 域名与合法 `list`，只把规范 playlist URL 交给 yt-dlp。少于 2 项或超过 200 项的合集分别返回 `not-a-collection` / `collection-too-large`，不截断。
+- 每一项保留原 index、独立身份（`videoIdentity`，B 站 `bilibili:<BV>:p<n>`）、标题、时长、page/part 与规范 URL；重复身份的后项为 `duplicate` 并带 `duplicateOf`，无有效 id 的项为 `unavailable`。每次翻页现算状态：`new`、已收录的 `collected`（只计有 notePath 且不是 failed/incomplete 的活跃历史）、`removed`、队列中非终态的 `queued` 及重复/不可用；只有 `new` 可入队。队列键复用 `identifyInput` / `seenKey`：B 站 P1 是 `bvid:<BV>`，P2 起才带 `:p<n>`。
+- `POST /api/collection/enqueue`（body `{previewId,indexes}`，1–20 个唯一 index）先整批预检：任何一项不是 `new` 就 409 `collection-entry-unavailable` 并列 `blocked`，整批 0 入队；通过后按 index 升序逐个 `enqueueTask`。遇到首个 `queue-full` 立即停，已接受的保留，返回 `{ok:true,acceptedCount,accepted:[{index,identity,title,taskId}],remainingIndexes,stopped}`；剩余只能在用户再次点击「继续导入剩余（M）」时提交，不自动重试或定时补队。任务结果和失败原因沿用 `GET /api/tasks/:id` 与 SSE `task`；「停止继续」只丢本地剩余，不取消已接受的任务。`/api/collection/` 的错误统一为四字段 `{ok:false,code,message,error}`，共享的 400/403/413/415 前置错误也走专用包装；只读模式可预览，enqueue 返回 409 `read-only`。现有 `/api/queue/accept` 与 `/api/scan` 的语义不变。
+
 ## 数据流
 
 ```
@@ -229,6 +235,7 @@
 | note-edits.js | 手写区追加、学科调整与合并、版本恢复、冲突检测和中断恢复 |
 | retrieval.js | 本地选段、字幕证据、问答、对照与深入回顾 |
 | knowledge-diff.js | 保存后主动触发的双源知识对照：冻结规范化、原文证据/秒数回填、指纹、报告渲染 |
+| collection-import.js | 合集导入的纯函数：URL 校验、B 站多 P / YouTube playlist 到条目的原序映射、状态标注、分页与内存预览 |
 | review-schedule.js | 兼容旧整篇复习的到期队列与统计，提供本地日期函数 |
 | tags.js | 标签归一（学科/主题/概念）、主题词表与包含合并、主题标签合并；类型不写标签，按 contentType 派生索引分区 |
 | concept.js | 概念归一、跨笔记关联打分、概念索引 |

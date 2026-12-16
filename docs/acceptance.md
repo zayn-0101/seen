@@ -1113,3 +1113,27 @@
 11. **文档：通过。** 协议评审记录、`docs/contracts.md` E4 实现契约、`docs/architecture.md` 知识对照、README 用户说明与本文已同步。
 
 - 未覆盖：真实 vault/TCC、真实断电、真实平台/在线模型、物理双机、Intel Mac 与人工 GUI 走查。独立最终签收由 Lane V 对上述提交后的最终字节只读复核。
+
+## 2026-12-16 · Track B E5 合集分批导入验收
+
+- 范围：Track B 的 E5（B 站多 P / YouTube 合集分批导入）。基线为已签收的 Track A 与已验收 E4（`ae2d157`，810/810）；在 `evolution/track-b` 实现，未进入 E3/E1/E6/E2，未 push、未公开发版、未升级已安装应用或对真实库写入/迁移。
+- 协议先行：`docs/collection-import-protocol.md` v1（`dfe781f`，sha256 `c23dee4228dfd3c359384c758109bd7e933bac43ccc4a48a05b46c3a6cf3b0f5`）经 Lane V 第 1 轮独立只读评审判 NEEDS_REVISION（E5-01～E5-06）；v2（`85cb5b8`，sha256 `8ef6a6a068de0e33523c34230952e3e4eea2cced80831e286176681f2937e239`）逐项关闭并获第 2 轮独立只读评审 PASS（0 blocker / 0 high / 0 medium）；`a1a00d5` 回填评审记录，最终 sha256 `652ebabfc1874c42698aed4cc707329accc8511f5edbc38e2254e9de227568a5`。
+- 实现：`core/lib/collection-import.js`（URL 校验、B 站多 P/YouTube playlist 原序映射、状态标注、分页与内存预览）、`core/lib/youtube.js` 的 playlist 枚举 helper、`core/lib/index.js` 的 `collectionPreview` / `collectionPreviewPage` / `collectionEnqueue`；`server/index.js` 三条 `/api/collection` 路由与统一四字段错误包装（含共享 400/403/413/415 前置）；`web/index.html` / `web/app.js` / `web/study.js` / `web/style.css` 的手动「合集导入」面板。不新增依赖、不改 schema、不改 `process-queue.js`、`/api/queue/accept` 与 `/api/scan`。
+- 提交：E5.1 核心引擎 `9f86bf0`（t51）；E5.2 HTTP/UI `b6da57a`（t52）；E5.3 验收补测 `e274a0c`（t53，仅新增 `core/test/collection-import-acceptance.test.js`）；协议及评审记录 `dfe781f` / `85cb5b8` / `a1a00d5`；本验收章与 README、architecture、contracts 同提交。
+- 测试：E5 新增 `collection-import.test.js` 20、`collection-import-engine.test.js` 20、`collection-import-http.test.js` 6、`collection-import-ui.test.js` 5、`collection-import-acceptance.test.js` 6，共 57 项；全套由 E4 的 810 增至 **867/867 pass**、0 fail 0 skip（隔离 HOME/TMPDIR/SEEN_*，45.3s）。`npm run check` 通过 **196 个文件**。`(cd menubar && ./build.sh)` exit 0（0.9.1 arm64，隔离 HOME 无固定证书回退 ad-hoc）。
+- 隔离库只读脚本：`storage:preview` 为 archive、0 issue、65 notes / 320 cards / 180 files、`knowledgeDiffs:0`、`rehearsal.ok:true`、`v2Compatible:true`；`self-check` 65 篇 0 错误 0 警告、索引 1054 条双链 12 篇手册；`check-learning --terms` 65 篇 65 份字幕（35 份时间轴）异常 0、20/20 找回、概念术语 514/541。
+
+### E5 协议 §7 验收清单
+
+1. **B 站多 P：通过。** `collection-import.test.js` 覆盖 `fetchView.pages` 原序 index/identity/page/part/title；P1 与 P2/P3 身份彼此独立、`?p=2` 仍预览全组、`buildBiliDisplayTitle` 规则正确。
+2. **YouTube playlist：通过。** 严格 `new URL` 主机名白名单与 `list` 白名单、只把规范化 playlist URL 交给 yt-dlp（参数数组）、entries 原序、无效 videoId → `unavailable`、重复 → `duplicate`+`duplicateOf`、`<2`/`>200` 409。
+3. **分页：通过。** 默认/自定义 pageSize、首末页、越界/非数字、total/totalPages/hasMore 与合页不重不漏；过期 409；最多 20 个内存预览逐出最旧；不写 state、不建任务。
+4. **状态：通过。** `new/collected/removed/queued/duplicate/unavailable` 每次翻页现算；`failed`/`incomplete` 不算 `collected`（可重试为 `new`），无 notePath 不计；终态失败/取消回 new；活跃行优先；同身份重复与不可用不可入队。
+5. **入队守卫：通过。** 空、非整数、重复、越界、>20 → 400 `invalid-index` 且 0 任务；任一选中非 new → 409 `collection-entry-unavailable` 整批 0 入队并带 `blocked`；乱序输入按 index 升序入队；同 preview 并发只接受一次。
+6. **队满与恢复：通过。** 真实收到 `enqueueTask` 的 `queue-full` 即停，已接受保留，当前与之后均在 `remainingIndexes`；可仅用 remaining 重试至全部接受且无重复；`acceptedCount` 0 也是 202 同形；无自动重试/timer/后台补队（`collection-import-acceptance.test.js` 两条 150ms 等待窗口）。
+7. **逐条结果：通过。** `accepted[].taskId` 经 `GET /api/tasks/:id` 可读 task 快照/状态/失败原因；SSE `task` 沿用；无 batch 持久记录。
+8. **只读与错误矩阵：通过。** readOnly preview/page 可读、enqueue 409 `read-only` 四字段；全部错误码按 §5 的 HTTP/code/message 匹配；HTTP 测试覆盖 malformed JSON、>1 MiB 413、错 Content-Type 415、无效 Host/跨站、恶意/畸形 previewId、未知子路由/方法 404 四字段；`collection-import-acceptance.test.js` 补 URL>2048/控制字符 400 与 indexes>20 400；旧 `/api/queue/accept` all-or-nothing、`/api/scan` 同步不回归。
+9. **安全与隐私：通过。** 真实 `apply` 隔离库 + 已收录行 canary：`ctx.llm.stream` 0 次、`vault readFile` 0 次、state 三块不变、`state.json`/轮转日志/`usage.json` 无手写区/个人回顾/正文/API Key/Cookie canary；预览只读公开元数据与内存索引，`state.seen` 不写；`list` id 白名单与 URL 规范化阻断 shell 注入。
+10. **回归与文档：通过。** `npm run check && npm test` 196 文件、867/867；menubar 构建、隔离 `storage:preview`/`self-check`/`check-learning` 全过；protocol 评审记录、`docs/contracts.md` E5 契约、`docs/architecture.md` 合集导入、`README.md` 与本章已同步。
+
+- 未覆盖：真实 vault/TCC、真实断电/写满磁盘、真实平台/在线模型、物理双机、Intel Mac 与人工 GUI 走查。独立最终签收由 Lane V 对上述提交后的最终字节只读复核。
