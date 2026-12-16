@@ -1137,3 +1137,12 @@
 10. **回归与文档：通过。** `npm run check && npm test` 196 文件、867/867；menubar 构建、隔离 `storage:preview`/`self-check`/`check-learning` 全过；protocol 评审记录、`docs/contracts.md` E5 契约、`docs/architecture.md` 合集导入、`README.md` 与本章已同步。
 
 - 未覆盖：真实 vault/TCC、真实断电/写满磁盘、真实平台/在线模型、物理双机、Intel Mac 与人工 GUI 走查。独立最终签收由 Lane V 对上述提交后的最终字节只读复核。
+
+## 2026-12-16 · v0.10.0 正式发布
+
+- 北京时间 15:26 发布 [拾影 v0.10.0](https://github.com/zayn-0101/seen/releases/tag/v0.10.0)。发布时远端 `main` 与标签 `v0.10.0` 均指向 `c6ded44`（合并 Track A 全部 18 个 WP、Track B E4 知识对照、E5 合集分批导入、洁癖文档对齐与 `v0.10.0` 发版提交；E3 保留为纯文档草案 `docs/note-recovery-protocol.md` v16，未进入生产代码）。GitHub 最新发布接口与公开 `releases/latest` 均指向该版本。
+- [安装包](https://github.com/zayn-0101/seen/releases/download/v0.10.0/Seen-v0.10.0.dmg) 共 89,858,017 字节，SHA-256 为 `b3d1c2931c2a35e88c7587390e1943bf4d8c6c0fcb6a0ec15292e6a7760fc131`。通过公开链接下载的镜像与[校验文件](https://github.com/zayn-0101/seen/releases/download/v0.10.0/Seen-v0.10.0.dmg.sha256) 均与本地原件逐字节一致，摘要与 GitHub 附件记录相同。镜像 `hdiutil verify` 通过；只读挂载后核对签名（`Seen Local Signing`，`--deep --strict`）与版本（`0.10.0`），内嵌 102 份源码文件与 `c6ded44` 逐字节一致，应用内 112 份文件与本机安装版逐字节一致。
+- 语法检查覆盖 196 个文件通过。开发环境 Node 22.23.1 与镜像内嵌 Node 24.15.0 各通过 867/867 项测试（0 失败 0 跳过）。隔离预览（`127.0.0.1:4789`）浏览器冒烟巡检覆盖全侧栏视图、合集导入与设置页，0 条 Console 报错、35 个请求 0 失败。
+- 本机通过 `menubar/install-app.sh` 备份旧版至 `~/.seen/install-backups/Seen.app.20261216-152739` 并升级 `/Applications/Seen.app` 至 `0.10.0`（保留 `Seen Local Signing` 证书权限，未重置文稿文件夹授权）。旧版 `0.9.1` 在北京时间 15:28:00 联网检查正确发现新版 `0.10.0`；优雅退出旧进程并启动新版 `0.10.0` 后，服务 4 秒内就绪，轮询、文稿库权限、Magpie 模型连接与学习档案写入均正常；北京时间 15:28:25 新版联网复查确认当前与最新版本均为 `0.10.0`。升级前后只读 `npm run storage:preview` 均为 `archive` 模式、66 篇笔记 / 324 张卡片 / 182 份文件 / 0 issue、`rehearsal.ok: true`、`v2Compatible: true`，未触发数据迁移。
+- 通用主程序与两份内嵌 Node（arm64 / x64）的架构及最低系统 macOS 13.5 均已核对。使用本地证书签名，未经 Apple 公证；链接器提示 Swift 兼容静态库缺少 `x86_64` 切片，已在 Apple Silicon 上验证，未在 Intel Mac 上实测。
+
