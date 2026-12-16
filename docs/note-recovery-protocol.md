@@ -1,6 +1,6 @@
 # E3 · Obsidian 外部重命名/移动安全恢复协议
 
-状态：草案 v8，已按第 1 轮 LV-E3-01～LV-E3-11、第 2 轮 LV-E3-21～LV-E3-31、第 3 轮 LV-E3-32～LV-E3-41 修订，待第 4 轮独立只读评审。评审通过前不得实现、不得改动任何持久化字节。
+状态：草案 v9，已按第 1 轮 LV-E3-01～LV-E3-11、第 2 轮 LV-E3-21～LV-E3-31、第 3 轮 LV-E3-32～LV-E3-41、第 4 轮 LV-E3-42～LV-E3-49 修订，待第 5 轮独立只读评审。评审通过前不得实现、不得改动任何持久化字节。
 
 ## 0. 范围与非目标
 
@@ -22,7 +22,7 @@
 - 不把旧格式（无 `seen-meta` 或 `format < 5`）的笔记升级；这类笔记只能预览，提交返回 `recovery-unsupported-note`。
 - 不恢复跨笔记库移动；`vaultPath` 变化不属于本协议。
 - 不替代换机接管、回退演练或版本恢复。
-- **不处理「笔记被删除」**：如果某篇已登记笔记在笔记库里彻底不存在、也没有任何未登记文件对应它，本协议无法提交（第 5 节要求一次覆盖全部缺失）。此时只能先由用户从 Obsidian 回收站、备份或历史版本里把文件放回笔记库，再重新预览。本协议不提供「标记为丢失」的删除语义，也不会因此清掉该笔记的卡片与历史进度。
+- **不处理「笔记被删除」**：如果某篇已登记笔记在笔记库里彻底不存在、也没有任何未登记文件对应它，本协议不能把它「恢复」回去。预览会把它列为缺失行，提交时按第 6 节第 6 步标记 `reason: "deleted"` 并整体拒绝（零写入）；用户需要先从 Obsidian 回收站、备份或历史版本把文件放回笔记库，再重新预览。本协议不提供「标记为丢失」的删除语义，也不会因此清掉该笔记的卡片与历史进度。
 
 ## 1. 必须保持的不变量
 
@@ -244,14 +244,15 @@
 3. 档案 `digest(operationId)` 幂等命中 → 直接返回 5.1 的 `repeated` 形状；
 4. `previewId` 存在且未过期；
 5. 当前状态指纹与预览时一致；
-6. `decisions` 覆盖全部缺失行（第 5 节）；否则 `recovery-incomplete-scan`；
-7. 每条 decision 的 `nextPath` 必须真实存在；不存在（笔记被删除）时 `recovery-incomplete-scan` 的 `blocked` 项带 `reason: "deleted"`，提示先从回收站或备份恢复文件；
-8. 每条 decision 的 `previousPath` 仍缺失、`nextPath` 仍未登记；
-9. 候选仍满足预览时的身份约束；`conflict` 一律拒绝；
-10. 目标路径通过相对路径、`..`、绝对路径、盘符、URL scheme、控制字符、符号链接校验；
-11. 目标路径的 `seen-meta` 可解析且 `format === 5`；否则 `recovery-unsupported-note`；
-12. 按 2.4 身份接管矩阵判定，组合 B 的 `N` 必须等于 `L`，组合 D 必须 `R === N`；
-13. 字幕候选唯一且归属可核对；否则 `recovery-transcript-conflict`；跨卷返回 `recovery-transcript-cross-device`。
+6. **先判定「被删除」**（关闭 LV-E3-43）：重新扫描后，如果某条缺失登记在预览的未登记候选里已经没有任何现存文件可对应（候选文件在预览后被删掉，或本来就没有），该行标记为 `deleted`。`deleted` **优先于** `uncovered`：它是不可恢复项，不是用户漏选。存在任何 `deleted` 行时，提交直接返回 `recovery-incomplete-scan`，`blocked` 项 `reason: "deleted"`，提示先从回收站、备份或历史版本把文件放回笔记库再重新预览；零写入。这样 `deleted` 不会因为「必须先覆盖全部缺失」而永远不可达。
+7. `decisions` 覆盖剩余全部缺失行（第 5 节）；否则 `recovery-incomplete-scan`，`blocked` 项 `reason: "uncovered"`；
+8. 每条 decision 的 `nextPath` 必须真实存在；预览后消失的按第 6 步 `deleted` 处理；
+9. 每条 decision 的 `previousPath` 仍缺失、`nextPath` 仍未登记；
+10. 候选仍满足预览时的身份约束；`conflict` 一律拒绝；
+11. 目标路径通过相对路径、`..`、绝对路径、盘符、URL scheme、控制字符、符号链接校验；
+12. 目标路径的 `seen-meta` 可解析且 `format === 5`；否则 `recovery-unsupported-note`；
+13. 按 2.4 身份接管矩阵判定，组合 B 的 `N` 必须等于 `L`，组合 D 必须 `R === N`；
+14. 字幕候选唯一且归属可核对；否则 `recovery-transcript-conflict`；跨卷返回 `recovery-transcript-cross-device`。
 
 ## 7. 同步映射
 
@@ -319,6 +320,8 @@
 ### 8.3 写入与写入权
 
 - `relocate` 是新的 action，但只产生现有 v2 记录类型的 `put`/`remove`：`note:<key>` 的 `noteId` / `pathHistory` / `notePath`，`card:<cardId>` 的 `notePath`，`library:` 的 `current`，以及 `file:<path>` 的旧路径 `remove` 与新路径 `put`。
+- **`recovery` 模式必须豁免 `disabled()`**（关闭 LV-E3-44）：`index.js:247-248` 的 `disabled()` 为 `… || (readOnly && readOnlyReason !== 'storage-archive')`，而 `recovery` 模式的 `readOnlyReason` 是 `storage-recovery`，按字面实现会恒为 true，`storage-session.js:216` 直接 `taskReadOnly()`，10.2 第 3 条允许的唯一写动作永远被拒。实现时把该表达式改为豁免 `storage-recovery`（或给 `relocate` 单独守卫），并只在 `relocate` 的串行段内放行；其他写动作在 `recovery` 模式下仍必须被拒。
+- `storage-guard.js:13-20` 的 `storageReasons` 必须新增 `'storage-recovery': '检测到笔记被移动或重命名，可在数据与恢复中确认'`，否则 `index.js:196` 会回退成「另一个实例持有锁」，误导用户（关闭 LV-E3-44）。
 - 写入只经 `storage-session.js` 的 `relocate` 专用短提交段（不得复用要求 `parts` 不变的 `save()`）；`reader` 或无写入权时提交返回 `recovery-writer-required`；真正的 `blocked`（见 8.4 的区分）返回 `recovery-read-only`。
 - 空设备恢复只依赖档案：`noteId` 与 `pathHistory` 来自 note 记录，卡片归属按 8.2 解析，不需要旧 `state.json`。
 
@@ -329,9 +332,12 @@
 **方案**：新增一个显式的第三种模式 `recovery`，与 `blocked` 严格区分。
 
 1. `open()` 先走现有严格路径；失败时再尝试一次**容忍读取**（`readJournal(..., { tolerateMissingNotes: true })`）。
-2. 容忍读取与严格读取共用同一套清单/分卷/事件校验：版本、字段集合、`seq`/`head` 哈希链、分卷大小、`operation` 唯一性、记录键唯一性全部照旧；**只额外允许「已登记笔记或字幕文件在磁盘上不存在」**这一种差异。
-3. 容忍读取仍然从事件里解析出 `map` 与 `ids`（`noteIds` / `cardIds` / `owned`），**不**调用 `readRow`、`matchesNote`、`membership`，也**不**做 `records()` 深比较，**不**返回可 adopt 的 `state`。缺失文件对应的 `file:<path>`、`note:<key>`、`card:<cardId>` 条目必须原样保留在 `map` 里，否则提交时无法为旧路径生成 `remove`，旧条目会永久留在分卷中。
-4. 只有「容忍读取成功、且确实存在缺失的登记文件、且没有 `storage-edit.json` 编辑意图、且不是 `pending` 续写」时，才进入 `mode = "recovery"`：`readOnly = true`、`readOnlyReason = "storage-recovery"`，并记录 `lastError` 说明缺失了几篇。
+2. 容忍读取与严格读取共用同一套清单/分卷/事件校验：版本、字段集合、`seq`/`head` 哈希链、分卷大小、`operation` 唯一性、记录键唯一性全部照旧；只额外允许**外部移动必然同时产生的两类差异**（关闭 LV-E3-42）：
+   - (a) **已登记笔记或字幕文件在磁盘上不存在**（旧路径消失）；
+   - (b) **受管目录里出现未登记的文件**（新路径出现在 `笔记/` 或 `资料/字幕/` 下）。
+   只放宽 (a) 不够：`learning-archive.js:443` 在 `recovering=false` 时拒绝任何不在 `file:` 记录里的受管目录文件；实测「旧+新」两份文档在严格读取下抛「学习档案内容或归属校验失败」，只放开缺失仍会失败。必须同时放宽这两类，外部改名后 `open()` 才可能进入 `recovery` 模式。
+3. 容忍读取仍然从事件里解析出 `map` 与 `ids`（`noteIds` / `cardIds` / `owned`），**不**调用 `readRow`、`matchesNote`、`membership`，也**不**做 `records()` 深比较，**不**返回可 adopt 的 `state`。缺失文件对应的 `file:<path>`、`note:<key>`、`card:<cardId>` 条目必须原样保留在 `map` 里，否则提交时无法为旧路径生成 `remove`，旧条目会永久留在分卷中；新增的未登记文件不进入 `map`，由预览作为候选返回，提交时作为新的 `file:<path>` 写入。
+4. 只有「容忍读取成功、且确实存在缺失的登记文件、且没有 `storage-edit.json` 编辑意图、且不是 `pending` 续写」时，才进入 `mode = "recovery"`：`readOnly = true`、`readOnlyReason = "storage-recovery"`，并记录 `lastError` 说明缺失了几篇。只多出新文件、没有缺失登记时**不**进入 `recovery`（那是普通陌生文件，按现有未登记保护处理）。
 5. 其余任何失败（清单损坏、哈希链断裂、分卷缺卷、事件非法、`map` 键冲突、存在编辑意图）仍然 `block()`，行为与现在一致——容忍读取不得把真实损坏伪装成可恢复。
 6. `recovery` 模式下：除 `/api/notes/recovery/*` 外所有写路由保持只读；不 adopt、不 `persistState`、不重建派生页、不跑自动收录；预览可读 `state.json`（它仍指向旧路径，正好是缺失登记的来源）。
 7. `recovery` 模式不改变 `state.json` 与档案的任何字节，直到 apply 成功。
@@ -353,6 +359,7 @@
 
 ### 9.2 写入顺序与失败语义（关闭 LV-E3-04）
 
+0. **`pathHistory` 体积预检**（关闭 LV-E3-46）：进入事务之前，按当前已知的 `pathHistory` 与本次要追加的 `previousPath`，用与 `learning-journal.js` 相同的 `JSON.stringify` 方式估算 note 记录的字节数；超过 262144 时直接返回 `archive-record-too-large`（409，字段同 F02），**零写入**——此时还没有改笔记、没有改字幕、没有改名。只有通过这一步才继续；
 1. 备份；
 2. 进入写入事务：legacy 直接执行；archive 走 `storage-session.js` 新增的专用 `relocate` 分支（见下）；
 3. 在事务内给受影响笔记补 `noteId`（只改 `seen-meta`）、同步字幕 frontmatter、必要时 `safeRename({ exclusive: true })`，并更新 `state` 行与 `state.learning` 映射，返回 draft；
@@ -377,6 +384,7 @@
 
 - 第 1 步失败：`recovery-backup-failed`，零写入。
 - 事务内改文件失败或内存严格自检失败：`recovery-write-failed`，档案与 state 未前进；已写入的 `noteId` 幂等，重启进入 `recovery` 模式，下一次预览落到 2.4 的 B/C 组合继续。
+- **`archive-record-too-large` 不 block、零写入、可重入**（关闭 LV-E3-46）：即使它在事务内（`append` → `changes` 的 `learning-journal.js:179-184`）才抛出，也按「未提交」处理——`io.endEdit()` 后原样重抛，不 `block()`（与 `storage-session.js` 对 `archive-record-too-large` 的既有处理一致），已写入的 `noteId` 与字幕改名幂等保留；实例仍为 `recovery` 模式，下一次预览按 2.4 的 B/C 组合继续。映射见第 12 节。
 - 事务提交失败：`recovery-state-save-failed`。档案与 state 的权威顺序是**档案清单优先**（与 `storage-session.js` 一致）：若档案已提交而 `persistState` 失败，实例进入 blocked；恢复方式是重启，由 `storage.open()` 的 adopt 用档案覆盖本机状态，然后重新预览（此时该行已不再 missing）。协议不得建议“直接重试同一提交”。
 - 第 6 步失败：恢复已提交，只在 `warnings` 提示，不撤销。
 
@@ -398,9 +406,9 @@
 
 允许提交的状态只有：
 
-1. `legacy` 模式，且唯一的只读原因是 `storage-unregistered`（没有学习档案、没有其他保护项）；
+1. `legacy` 模式，且没有其他保护项：只读原因为 `storage-unregistered`，或为空字符串（关闭 LV-E3-48）。`storage-guard.js:54-67` 在「全部登记路径都在」「仅剩字幕」或「登记笔记被移到 `笔记/` 之外」时返回 `''`，这类库同样可能有缺失登记，必须允许提交；只要出现 `storage-conflict` / `storage-symlink` / `storage-unavailable` / `state-unreadable` 等任何其他保护项，仍按 10.2 下方表格拒绝。
 2. 学习档案 `writer` 模式，且没有 pending/批次/队列；
-3. `recovery` 模式（`readOnlyReason === "storage-recovery"`）：这是外部改名后的**常规路径**。提交不需要先解除只读，但必须持有实例锁且 vault 可访问；`relocate` 是该模式下唯一允许的写动作。
+3. `recovery` 模式（`readOnlyReason === "storage-recovery"`）：这是外部改名后的**常规路径**。提交不需要先解除只读，但必须持有实例锁、vault 可访问，且**本机必须是学习档案的写入者**（`writer`）；否则返回 `recovery-writer-required`（关闭 LV-E3-49，与 8.3、9.2 的 writer 要求一致）。`relocate` 是该模式下唯一允许的写动作。
 
 以下情况拒绝，且每类只有一个固定 code（关闭 LV-E3-41，正文与矩阵必须一致）：
 
@@ -428,7 +436,7 @@
 
 ## 12. 错误矩阵
 
-所有 `/api/notes/recovery/*` 错误统一为 `{ ok: false, code, message, error }`，且 `error === message`。
+所有 `/api/notes/recovery/*` 错误统一为 `{ ok: false, code, message, error }`，且 `error === message`。**HTTP 边界必须补齐 `error`**（关闭 LV-E3-47）：`learning-archive.js:28-36` 的 `archiveRecordTooLargeError` 只带 `message`，没有 `error` 字段；复用时在响应层追加 `error: message`，同时保留 F02 的 `recordType` / `phase` / `limitBytes` / `requiredBytes` / `retryable` 字段，不修改档案层错误对象。
 
 | HTTP | code | message |
 |---|---|---|
@@ -461,9 +469,9 @@
 | 500 | recovery-write-failed | 恢复写入失败，请查看备份和日志 |
 | 500 | recovery-state-save-failed | 恢复状态保存失败，请重启后重新扫描 |
 
-`recovery-incomplete-scan` 额外带 `blocked: [{ previousPath, reason }]`（按路径升序），`reason` 取 `"uncovered"`（未选择）或 `"deleted"`（对应文件不存在，需先从回收站/备份恢复），与 E5 的 `blocked` 同构。
+`recovery-incomplete-scan` 额外带 `blocked: [{ previousPath, reason }]`（按路径升序），`reason` 取 `"uncovered"`（用户未选择）或 `"deleted"`（对应文件已不存在，需先从回收站/备份恢复）。`deleted` 优先于 `uncovered`（见第 6 节第 6 步）；只要存在 `deleted` 项，即使其余缺失行都已选择，也整体拒绝。与 E5 的 `blocked` 同构。
 
-`archive-record-too-large` 不是恢复专用 code：直接复用 `core/lib/learning-archive.js` 的既有错误对象与 `docs/contracts.md` 的 F02 结构（`{ ok: false, code: "archive-record-too-large", recordType, phase, limitBytes: 262144, requiredBytes, retryable: false }`，HTTP 409），不另造一套字段。
+`archive-record-too-large` 不是恢复专用 code：直接复用 `core/lib/learning-archive.js` 的既有错误对象与 `docs/contracts.md` 的 F02 结构（`{ ok: false, code: "archive-record-too-large", recordType, phase, limitBytes: 262144, requiredBytes, retryable: false }`，HTTP 409），不另造一套字段，仅在 HTTP 边界补 `error === message`。它**不进入 blocked**：预检命中时零写入；事务内命中时按 9.2 失败语义 `endEdit` 后原样重抛，实例保持 `recovery` 模式。
 
 ## 13. UI 最低语义
 
@@ -471,7 +479,7 @@
 - 只有用户点击「扫描缺失笔记」才请求预览；不自动轮询、不自动提交。
 - 显示缺失登记、未登记文件、建议候选与置信度；`conflict` 标红且不可选。
 - 每条缺失必须由用户选择目标并勾选「我确认这是同一篇笔记」；不能一键全部恢复。
-- 提交前必须覆盖全部缺失行（第 5 节）；仍有未选中的缺失时按钮禁用并提示「还有 N 篇未选择，需要一次全部恢复」。
+- 提交前必须覆盖全部缺失行（第 5 节）；仍有未选中的缺失时按钮禁用并提示「还有 N 篇未选择，需要一次全部恢复」。若某行被判定为 `deleted`（找不到任何现存文件），该行标红且不可选，提示「这篇笔记已被删除，请先从回收站或备份放回笔记库」；存在 `deleted` 行时提交按钮整体禁用。
 - 提交前显示备份位置；成功后显示已恢复条数、备份路径和剩余条数。
 - 只读、忙、写入权不足时显示具体原因，不显示误导性的成功提示。
 
@@ -496,15 +504,18 @@
 17. 同一篇笔记连续移动 21 次以上：`pathHistory` 保留「当前路径 + 所有被 session 引用过的路径」，第 1 次的 session 仍通过 `membership`，档案可正常读取与恢复；未被 session 引用且不等于当前路径的旧路径可被裁掉（关闭 LV-E3-21、LV-E3-34）。
 18. `relocate` 不产生 `storage-edit.json`；在 `io.commit` 之前中断后重启，`open()` 进入 `recovery` 模式而**不是** `blocked`，`readOnlyReason === "storage-recovery"`，预览可用，重新预览落到矩阵 B/C 并完成（关闭 LV-E3-23、LV-E3-32）。
 19. 档案里已存在 `digest(operationId)` 时重复提交返回 `repeated`；换 `previewId` 重放同一 decisions 返回 `recovery-not-missing`（关闭 LV-E3-24、LV-E3-27）。
-20. **外部改名后启动**：启用学习档案 → 在 Finder/Obsidian 里把一篇已登记笔记改名 → 重启服务，必须得到 `readOnly = true`、`readOnlyReason === "storage-recovery"`、`storage.status().mode === "recovery"`（**不是** `blocked`），且 `/api/notes/recovery/preview` 返回该缺失行（关闭 LV-E3-32）。
-21. **容忍读取不掩盖损坏**：清单哈希链断裂、分卷缺失、事件字段非法、`map` 键冲突、存在 `storage-edit.json` 意图时，仍然 `block()`，不进入 `recovery` 模式。
+20. **外部改名后启动（缺旧 + 多新）**：启用学习档案 → 在 Finder/Obsidian 里把一篇已登记笔记改名 → 重启服务，必须得到 `readOnly = true`、`readOnlyReason === "storage-recovery"`、`storage.status().mode === "recovery"`（**不是** `blocked`），`/api/notes/recovery/preview` 返回该缺失行；且提交必须**真的走完**（`disabled()` 豁免 `storage-recovery`、写入者为本机、返回 `applied` 非空），不能只验证「预览可用」（关闭 LV-E3-32、LV-E3-42、LV-E3-44）。
+21. **容忍读取不掩盖损坏**：清单哈希链断裂、分卷缺失、事件字段非法、`map` 键冲突、存在 `storage-edit.json` 意图时，仍然 `block()`，不进入 `recovery` 模式；只有「缺旧 + 多新」才进入。
 22. **一次覆盖全部缺失**：两篇笔记都改名时可一次恢复；只提交其中一篇时返回 409 `recovery-incomplete-scan` 且 `blocked` 列出未覆盖路径，零写入（关闭 LV-E3-40）。
-23. **笔记被删除**：把一篇已登记笔记直接删除（没有对应未登记文件）后，预览能列出该缺失行但没有可提交的 `nextPath`；提交返回 `recovery-incomplete-scan`，`blocked` 项 `reason === "deleted"`，零写入，该笔记的卡片与历史进度不受影响。
+23. **笔记被删除**：把一篇已登记笔记直接删除（没有对应未登记文件）后，预览列出该缺失行；提交返回 `recovery-incomplete-scan`，`blocked` 项 `reason === "deleted"`（不是 `uncovered`），零写入，该笔记的卡片与历史进度不受影响；再把文件放回并重新预览后可正常恢复。
 24. **环境检查先于幂等**：先成功提交一次，再持锁/撤销写入权/塞入队列后重放同一 `operationId`，必须分别返回 `recovery-locked` / `recovery-writer-required` / `recovery-busy`，不得返回 `repeated`（关闭 LV-E3-35）。
 25. **提交自检**：构造一份恢复后仍不自洽的档案（例如漏掉某篇缺失行），提交返回 `recovery-write-failed` 且档案零写入。
 26. **noteId 一遍写入**：新笔记生成后 `seen-meta.noteId` 与 `state` 行一致；目标路径发生重名消解（` (tag)`）时 `noteId` 仍等于按计划路径算出的 `legacyKey`，且不需要二次改写笔记（关闭 LV-E3-36）。
 27. **旧笔记 noteId 被占用**：`legacyKey` 已被另一篇逻辑笔记或档案 `note:<key>` 占用时返回 `recovery-note-id-conflict`，不得回退随机值（关闭 LV-E3-38、LV-E3-39）。
 28. **错误码唯一**：锁、TCC、只读、写入权、队列分别只对应 `recovery-locked`、`recovery-vault-blocked`、`recovery-read-only`、`recovery-writer-required`、`recovery-busy`；跨盘字幕返回 `recovery-transcript-cross-device`，与 `recovery-transcript-conflict` 不同码（关闭 LV-E3-37、LV-E3-41）。
+29. **`pathHistory` 超限**：构造一条 `pathHistory` 并集超过 262144 字节的笔记，提交返回 `archive-record-too-large`（HTTP 409，带 `recordType`/`phase`/`limitBytes`/`requiredBytes`/`retryable` 与 `error === message`），**零写入**（笔记未补 `noteId`、字幕未改名），实例不进入 `blocked`，下一次预览仍可用（关闭 LV-E3-46）。
+30. **legacy 无保护项也可提交**：`storageReason` 返回 `''` 的 legacy 库（全部登记路径都在、或登记笔记被移到 `笔记/` 之外）同样允许预览与提交；出现 `storage-conflict`/`storage-symlink`/`storage-unavailable` 时仍按 10.2 拒绝（关闭 LV-E3-48）。
+31. **recovery 模式要求写入者**：`recovery` 模式下若本机不是学习档案 `writer`（`reader` 或已交接），提交返回 `recovery-writer-required`，不得写入（关闭 LV-E3-49）。
 
 ## 15. 评审记录
 
@@ -517,7 +528,8 @@
 | — | 2026-12-16 | 自查 | 本文件 v5 @ `3ed18eb` | 未出 verdict，被 v6 取代 | 普通 `save()` 在 `:202-203` 要求扫描结果与清单完全相等，恢复必然不相等；改为专用 `relocate` 分支 |
 | 第 2 轮 | 2026-12-16 | Lane V | 本文件 v6 @ `3d9faaf` | NEEDS_REVISION | LV-E3-21～22（high）、23～26（medium）、27～31（low）；无 blocker |
 | 第 3 轮 | 2026-12-16 | Lane V | 本文件 v7 @ `41f90f7` | NEEDS_REVISION | LV-E3-32（blocker）、33/40（high）、34～38/41（medium）、39（low） |
-| 第 4 轮 | 待填 | Lane V | 本文件 v8 | 待评审 | — |
+| 第 4 轮 | 2026-12-16 | Lane V | 本文件 v8 @ `f5e159b` | NEEDS_REVISION | LV-E3-42（blocker）、43/44（high）、46（medium）、47～49（low） |
+| 第 5 轮 | 待填 | Lane V | 本文件 v9 | 待评审 | — |
 
 第 1 轮 11 条已全部处理：
 
@@ -546,6 +558,16 @@
 - LV-E3-39 → 2.2 明确旧笔记被占用即冲突，不回退随机值。
 - LV-E3-41 → 10.2 改为一张「情况 → 唯一 code」表，正文与矩阵一致。
 
+第 4 轮 7 条处理（v9）：
+
+- LV-E3-42（blocker）→ 8.4 容忍读取同时放宽两类差异：「登记笔记/字幕缺失」与「受管目录出现未登记文件」。只放宽前者不够：`learning-archive.js:443` 在 `recovering=false` 时拒绝任何不在 `file:` 记录里的受管文件，实测「旧+新」在严格读取下仍抛「学习档案内容或归属校验失败」。只多出新文件、没有缺失登记时仍不进 `recovery`。
+- LV-E3-43（high）→ 6 第 6 步先判 `deleted`（重扫后该缺失行已无任何现存候选），`deleted` 优先于 `uncovered`，存在即整体拒绝、零写入；否则 `deleted` 会被「必须先覆盖全部缺失」挡成不可达。验收 23 同步。
+- LV-E3-44（high）→ 8.3 明确 `recovery` 模式必须豁免 `index.js:247-248` 的 `disabled()`（否则恒为只读、`storage-session.js:216` 直接 `taskReadOnly()`，唯一写动作永远被拒），并要求 `storage-guard.js` 的 `storageReasons` 补 `storage-recovery` 文案，避免回退成「另一个实例持有锁」。验收 20 改为必须走到提交成功。
+- LV-E3-46（medium）→ 9.2 增加第 0 步 `pathHistory` 体积预检（超 262144 直接 409、零写入），并在失败语义里写明事务内 `archive-record-too-large` 不 `block()`、`endEdit` 后原样重抛、已写 `noteId` 幂等保留；12 节同步。
+- LV-E3-47（low）→ 12 节要求 HTTP 边界补 `error: message`，同时保留 F02 的 `recordType`/`phase`/`limitBytes`/`requiredBytes`/`retryable`。
+- LV-E3-48（low）→ 10.2 第 1 条放宽为「legacy 且无其他保护项」，覆盖 `storageReason` 返回 `''` 的库（`storage-guard.js:54-67`）。
+- LV-E3-49（low）→ 10.2 第 3 条补「本机必须是学习档案写入者」，否则 `recovery-writer-required`，与 8.3、9.2 一致。
+
 ## 16. 已定决策
 
 - 采用稳定 `noteId` 作为 `noteKey` 首选；新笔记默认取创建时的 `legacyKey`（被占用才随机），旧笔记首次恢复时固化 `legacyKey`，不做批量迁移。
@@ -556,6 +578,8 @@
 - 字幕只同步归属与匹配文件名，`exclusive: true` 不覆盖；不删除旧字幕，不改写用户正文双链。
 - 旧版本读取含 `noteId` 的新档案必须 fail-closed，且与是否改名无关；`legacyKey` 只保证 `state.json` 侧 `noteKey`/`cardId` 稳定；发布说明需提示先升级再读、降级前先备份。
 - `pathHistory` 保留「当前路径 + 所有被 session 引用过的路径」，被引用元素永不删除，其余可裁；单条超限走既有 `archive-record-too-large`。`relocate` 不写 `storage-edit.json`，崩溃后进入 `recovery` 模式重新预览接管。
-- 外部改名后的常规启动状态是 `recovery` 模式（只读、可预览、可提交恢复），不是 `blocked`；`blocked` 只留给真正的档案损坏。
+- 外部改名后的常规启动状态是 `recovery` 模式（只读、可预览、可提交恢复），不是 `blocked`；`blocked` 只留给真正的档案损坏。容忍读取必须同时放行「缺旧路径」与「多新路径」，并在 `recovery` 模式下豁免 `disabled()`、补 `storage-recovery` 文案，否则入口可预览却提交不了。
+- 被删除的笔记是不可恢复项：`blocked[].reason = "deleted"` 优先于 `"uncovered"`，存在即整体拒绝、零写入，要求用户先从回收站/备份放回文件。
+- `pathHistory` 体积在进事务前预检；`archive-record-too-large` 零写入、不 block、可重入。
 - 一次提交必须覆盖全部缺失笔记，不分批。
 - `noteId` 在渲染前按计划路径算出，一遍写入，不因重名消解而改变。
