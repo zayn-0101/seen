@@ -1,6 +1,6 @@
 # E3 · Obsidian 外部重命名/移动安全恢复协议（v3 草案）
 
-状态：草案 v3，已按第 1 轮评审 LV-E3-01～LV-E3-11 修订，并修正 v2 自查发现的 session 校验弱化问题，待第 2 轮独立只读评审。评审通过前不得实现、不得改动任何持久化字节。
+状态：草案 v4，已按第 1 轮评审 LV-E3-01～LV-E3-11 修订，并修正 v2 自查发现的 session 校验弱化问题与 noteId 生成规则，待第 2 轮独立只读评审。评审通过前不得实现、不得改动任何持久化字节。
 
 ## 0. 范围与非目标
 
@@ -40,9 +40,14 @@
 
 ### 2.1 新笔记
 
-- 首次生成笔记时生成一次：`randomBytes(32).toString("hex")`，不得由 `bvid`、标题或路径推导。
+- 首次生成笔记时确定一次，取值规则：
+  1. 先算 `legacyKey = digest(JSON.stringify([videoIdentity(row), notePath]))`；
+  2. 若该值已出现在 `state.subjects`、`state.removed` 或当前学习档案的 note 记录键中，改用 `randomBytes(32).toString("hex")`；
+  3. 否则直接使用该 `legacyKey`。
 - 同时写入两处：文末 `seen-meta` 的 `noteId`，以及 `state.json` 中该视频行的 `noteId`。
 - 后续重写、重整理、改题、移动都沿用同一个 `noteId`，不得重新生成。
+
+优先用 `legacyKey` 的理由：旧版本仍按 `digest([videoIdentity, notePath])` 计算 `noteKey`，只要笔记还没被重命名，旧版本就能正常读取新笔记的进度与卡片；改用随机值会让旧版本在升级后立刻读不到任何新笔记，属于可避免的降级损伤。只有在 `legacyKey` 已被占用时才回退随机值，避免两篇不同逻辑笔记撞键。
 
 ### 2.2 旧笔记
 
@@ -404,7 +409,7 @@
 
 ## 14. 验收清单
 
-1. 新笔记生成后 `seen-meta.noteId` 与 `state` 行一致；重写/重整理不改变 `noteId`。
+1. 新笔记生成后 `seen-meta.noteId` 与 `state` 行一致，且默认等于创建时的 `legacyKey`；`legacyKey` 已占用时改为随机值；重写/重整理不改变 `noteId`。
 2. 旧笔记恢复时 `noteId = legacyKey`；恢复前后 `noteKey`、`cardId`、版本目录键完全不变。
 3. `noteId + 来源` 命中只作为 high 建议；缺少 `confirmed: true` 时提交 400。
 4. 同源多篇、复制副本、标题相同、摘要不同时只能 manual，不能自动建议为 high/likely。
@@ -414,7 +419,7 @@
 8. 恢复后 `membership` 通过：历史 session 路径属于 `pathHistory`；把任意 session 的 `notePath` 改成既非当前路径也不在历史中的值仍被拒绝（保持 `core/test/storage.test.js:185` 语义）。
 9. 恢复后重启：不重复恢复、不重复计分、索引与手册重建；再次预览 remaining 为 0。
 10. 空设备只复制 vault：从学习档案恢复后 `noteId`、`pathHistory`、卡片归属、历史 session 校验与当前路径一致。
-11. 学习档案保持 v2 版本号与记录类型；含 `noteId` / `pathHistory` 的记录可被新代码读写；模拟旧代码读到新记录时安全失败、不改写。
+11. 学习档案保持 v2 版本号与记录类型；含 `noteId` / `pathHistory` 的记录可被新代码读写。旧版本代码在笔记未重命名前能正常读取新笔记（因为 `noteId === legacyKey`）；重命名后旧版本必须安全失败、不改写。
 12. 备份存在且包含 state、受影响笔记/字幕、档案清单与全部分卷；备份失败时没有任何写入。
 13. 第 2/3 步失败后重试落到矩阵 B/C 并成功；第 4 步失败进入 blocked，重启 adopt 后可重新扫描并完成，不重复计分。
 14. 预览/提交响应、日志、`usage.json` 不含手写区、个人回顾、Cookie、API Key。
@@ -427,7 +432,8 @@
 |---|---|---|---|---|---|
 | 第 1 轮 | 2026-12-16 | Lane V | 本文件 v1 @ `d3de2c7` | NEEDS_REVISION | LV-E3-01～03（blocker）、04～08（high）、09～11（low/medium） |
 | — | 2026-12-16 | 自查 | 本文件 v2 @ `0e32a3b` | 未出 verdict，被 v3 取代 | v2 的 8.2 会弱化 `storage.test.js:185`，改为 `pathHistory` 白名单 |
-| 第 2 轮 | 待填 | Lane V | 本文件 v3 | 待评审 | — |
+| — | 2026-12-16 | 自查 | 本文件 v3 @ `1a4a898` | 未出 verdict，被 v4 取代 | v3 的 2.1 用随机 noteId，会让旧版本升级后立刻读不到新笔记；改为默认 `legacyKey` |
+| 第 2 轮 | 待填 | Lane V | 本文件 v4 | 待评审 | — |
 
 第 1 轮 11 条已全部处理：
 
@@ -445,7 +451,7 @@
 
 ## 16. 已定决策
 
-- 采用稳定 `noteId` 作为 `noteKey` 首选；旧笔记首次恢复时固化 `legacyKey`，不做批量迁移。
+- 采用稳定 `noteId` 作为 `noteKey` 首选；新笔记默认取创建时的 `legacyKey`（被占用才随机），旧笔记首次恢复时固化 `legacyKey`，不做批量迁移。
 - 预览只读，提交必须逐条显式确认；不提供一键恢复。
 - 学习档案保持 v2：新增可选 `noteId` / `pathHistory` 字段；session 字节不改写，校验按历史白名单；不升版本、不改记录类型。
 - 旧格式笔记只预览不提交；提交返回 `recovery-unsupported-note`。
