@@ -1,6 +1,6 @@
 # E3 · Obsidian 外部重命名/移动安全恢复协议（v3 草案）
 
-状态：草案 v5，已按第 1 轮评审 LV-E3-01～LV-E3-11 修订，并修正自查发现的 session 校验弱化、noteId 生成规则与写入事务顺序，待第 2 轮独立只读评审。评审通过前不得实现、不得改动任何持久化字节。
+状态：草案 v6，已按第 1 轮评审 LV-E3-01～LV-E3-11 修订，并修正自查发现的 session 校验弱化、noteId 生成规则、写入事务顺序与 `save()` 守卫冲突，待第 2 轮独立只读评审。评审通过前不得实现、不得改动任何持久化字节。
 
 ## 0. 范围与非目标
 
@@ -197,7 +197,7 @@
 
 `operationId = digest(previewId + ":" + JSON.stringify(规范化 decisions))`，其中规范化 decisions 为按 `previousPath` 升序排列的 `[previousPath, nextPath]` 数组。
 
-- `relocate` 必须把该 `operationId` 传给 `storageSession.run`，并在 `learning-journal.js` 的 `requestFor` 中增加 `relocate` 分支，返回 `hash(["relocate", operationId])`。
+- `relocate` 必须把该 `operationId` 传给 `storage-session.js` 的 `relocate` 专用路径，并在 `learning-journal.js` 的 `requestFor` 中增加 `relocate` 分支，返回 `hash(["relocate", operationId])`。
 - 同一 `previewId` + 同一 decisions 重复提交：档案里已存在该 `operationId` 时返回 `{ ok: true, repeated: true, applied: [] }`，不重复写。
 - 同一 `previewId` + 不同 decisions：`operationId` 不同，但预览已被消费，返回 `recovery-preview-expired`，要求重新扫描。
 - 两个并发请求：先到者持有实例锁并提交；后到者要么命中 `repeated`，要么因指纹变化返回 `recovery-conflict`。
@@ -295,8 +295,8 @@
 
 ### 8.3 写入与写入权
 
-- `relocate` 是新的 action，但只产生现有 v2 记录类型的 `put`：`note:<key>` 的 `noteId` / `pathHistory` / `notePath`，`card:<cardId>` 的 `notePath`，`library:` 的 `current`。
-- 写入仍只经 `storageSession.run` 的短提交段；`reader`、`blocked` 或无写入权时提交返回 `recovery-writer-required` 或 `recovery-read-only`。
+- `relocate` 是新的 action，但只产生现有 v2 记录类型的 `put`/`remove`：`note:<key>` 的 `noteId` / `pathHistory` / `notePath`，`card:<cardId>` 的 `notePath`，`library:` 的 `current`，以及 `file:<path>` 的旧路径 `remove` 与新路径 `put`。
+- 写入只经 `storage-session.js` 的 `relocate` 专用短提交段（不得复用要求 `parts` 不变的 `save()`）；`reader`、`blocked` 或无写入权时提交返回 `recovery-writer-required` 或 `recovery-read-only`。
 - 空设备恢复只依赖档案：`noteId` 与 `pathHistory` 来自 note 记录，卡片归属按 8.2 解析，不需要旧 `state.json`。
 
 ## 9. 备份、写入顺序与幂等
@@ -316,12 +316,21 @@
 ### 9.2 写入顺序与失败语义（关闭 LV-E3-04）
 
 1. 备份；
-2. 进入写入事务：legacy 直接执行；archive 必须包在 `storageSession.run("relocate", …)` 的 `task` 内；
+2. 进入写入事务：legacy 直接执行；archive 走 `storage-session.js` 新增的专用 `relocate` 分支（见下）；
 3. 在事务内给受影响笔记补 `noteId`（只改 `seen-meta`）、同步字幕 frontmatter、必要时 `safeRename({ exclusive: true })`，并更新 `state` 行与 `state.learning` 映射，返回 draft；
-4. 同一事务提交：archive 由 `save()` 的 `io.scan()` → `append()` → `io.commit()` → `persistState()` 生成 file/note/card 记录差异；legacy 走 `saveState`；
+4. 同一事务提交：archive 由 `io.scan()` → `append()` → `io.commit()` → `persistState()` 生成 file/note/card 记录差异；legacy 走 `saveState`；
 5. 重建索引与派生页。
 
-**不得在调用 `storageSession.run` 之前修改任何会进入档案的 vault 文件**（笔记、字幕）。`storage-session.js` 在 `run` 开头执行 `io.verify(journal)`，逐文件比对 `journal.parts` 与当前正文；提前改笔记会让它抛「清单或写入位置已变化，已暂停写入」。
+**不能复用 `save()`**。`storage-session.js:202-203` 在普通保存里要求 `io.scan()` 得到的 `parts` 与 `journal.parts` 完全相等，否则抛「学习档案已变化，已暂停写入」；而恢复的目的正是让笔记路径与文件哈希改变。因此 `storage-session.js` 必须新增 `relocate` 专用路径：
+
+1. `serial` 串行段内检查 writer 与 `disabled()`，执行 `io.verify(journal)`（此时尚未改动任何文件）；
+2. `operation("relocate", args)` 幂等检查，命中同一 `operationId` 返回 `{ ok: true, repeated: true }`；
+3. 执行 `task(draft)`：改笔记/字幕、改 `state`、写入 `draft`；
+4. `io.scan()` → `append(journal, updated, data.documents, "relocate", op)` → `io.commit(data, next)`；
+5. `Object.assign(state, draft)` → `persistState()` → `io.finish()`；
+6. `io.commit` 之前失败不改档案；`io.commit` 之后 `persistState()` 失败按第 4 步失败语义 `block()`。
+
+同样**不得在进入该事务之前修改任何会进入档案的 vault 文件**（笔记、字幕）：`run`/`relocate` 开头都会 `io.verify(journal)`，提前改会让它抛「清单或写入位置已变化，已暂停写入」。
 
 失败语义固定为：
 
@@ -437,7 +446,8 @@
 | — | 2026-12-16 | 自查 | 本文件 v2 @ `0e32a3b` | 未出 verdict，被 v3 取代 | v2 的 8.2 会弱化 `storage.test.js:185`，改为 `pathHistory` 白名单 |
 | — | 2026-12-16 | 自查 | 本文件 v3 @ `1a4a898` | 未出 verdict，被 v4 取代 | v3 的 2.1 用随机 noteId，会让旧版本升级后立刻读不到新笔记；改为默认 `legacyKey` |
 | — | 2026-12-16 | 自查 | 本文件 v4 @ `9c791c9` | 未出 verdict，被 v5 取代 | v4 的 9.2 先改笔记再进 `storageSession.run`，会被 `io.verify(journal)` 拒绝；改为文件改动必须在事务 `task` 内 |
-| 第 2 轮 | 待填 | Lane V | 本文件 v5 | 待评审 | — |
+| — | 2026-12-16 | 自查 | 本文件 v5 @ `3ed18eb` | 未出 verdict，被 v6 取代 | 普通 `save()` 在 `:202-203` 要求扫描结果与清单完全相等，恢复必然不相等；改为专用 `relocate` 分支 |
+| 第 2 轮 | 待填 | Lane V | 本文件 v6 | 待评审 | — |
 
 第 1 轮 11 条已全部处理：
 
