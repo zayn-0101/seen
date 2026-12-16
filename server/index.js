@@ -511,6 +511,7 @@ async function snapshot() {
     appearance: ui.appearance,
     appearanceRevision,
     appVersion: APP_VERSION,
+    storage: engine.storage.status(),
     status: { ...data.status, lastForeground },
     update: updateInfo.available ? { ...updateInfo, current: APP_VERSION } : null,
     llm: {
@@ -790,14 +791,14 @@ const studyReads = new Map([
 ])
 const studyWrites = new Map([
   ['/api/today/feedback','feedback'], ['/api/notes/reflection','reflection'], ['/api/notes/subject','subject'],
-  ['/api/notes/remove','remove'], ['/api/notes/restore','restore'], ['/api/notes/restore-version','restore-version'],
+  ['/api/notes/remove','remove'], ['/api/notes/delete','delete'], ['/api/notes/restore','restore'], ['/api/notes/restore-version','restore-version'],
   ['/api/maintenance/repair','repair'], ['/api/preferences','preferences'], ['/api/notes/alias','alias'], ['/api/notes/subject-merge','subject-merge'],
   ['/api/recaps','save-recap'], ['/api/notes/comparison','comparison'],
   ['/api/retest/add','retest-add'], ['/api/retest/answer','retest-answer'], ['/api/retest/clear','retest-clear']
 ])
 
 let storagePreview = null
-const READ_ONLY_POSTS = new Set(['/api/storage/prepare', '/api/storage/confirm', '/api/ask', '/api/check', '/api/llm/models', '/api/llm/test', '/api/vault/probe', '/api/notes/open', '/api/queue/accept', '/api/queue/cancel'])
+const READ_ONLY_POSTS = new Set(['/api/storage/prepare', '/api/storage/confirm', '/api/storage/reconcile-deleted', '/api/ask', '/api/check', '/api/llm/models', '/api/llm/test', '/api/vault/probe', '/api/notes/open', '/api/queue/accept', '/api/queue/cancel'])
 
 async function serveStatic(res, { pathname, searchParams }) {
   const safe = pathname === '/' ? '/index.html' : pathname
@@ -951,7 +952,10 @@ const server = createServer(async (req, res) => {
         return json(res,200,{ok:true,...result})
       } catch(error) {
         if (isArchiveRecordTooLarge(error)) return json(res, 409, error.toJSON())
-        return json(res,error.statusCode || 409,{error:error.message})
+        const extra = {}
+        if (error?.code) extra.code = error.code
+        if (Number.isFinite(error?.sessionCount)) extra.sessionCount = error.sessionCount
+        return json(res,error.statusCode || 409,{...extra,error:error.message})
       }
     }
 
@@ -961,11 +965,25 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { ...await storagePreview, device: engine.storage.status() })
     }
 
-    if (req.method === 'POST' && ['/api/storage/prepare', '/api/storage/confirm'].includes(pathname)) {
+    if (pathname === '/api/storage/missing-notes' && req.method === 'GET') {
+      if (url.search) return json(res, 400, { error: '只读检查不接受参数' })
+      try {
+        return json(res, 200, await engine.storage.missingNotes())
+      } catch (error) {
+        return json(res, 409, { ok: false, error: error.message || '暂时无法检查缺失笔记' })
+      }
+    }
+
+    if (req.method === 'POST' && ['/api/storage/prepare', '/api/storage/confirm', '/api/storage/reconcile-deleted'].includes(pathname)) {
       if (!req.headers.origin || url.search) return json(res, 403, { error: '请从本机设置页操作' })
       const body = await readBody(req)
       try {
         if (pathname === '/api/storage/prepare') return json(res, 200, await engine.storage.prepare(body.action))
+        if (pathname === '/api/storage/reconcile-deleted') {
+          if (body.confirmed !== true) return json(res, 400, { error: '需要明确确认' })
+          if (!Array.isArray(body.notePaths) || !body.notePaths.length) return json(res, 400, { error: '缺少要清理的笔记列表' })
+          return json(res, 200, await engine.storage.reconcileDeleted(body.notePaths))
+        }
         if (body.confirmed !== true) return json(res, 400, { error: '需要明确确认' })
         const { backup, ...result } = await engine.storage.confirm(body.token)
         return json(res, 200, { ...result, backup: basename(backup) })

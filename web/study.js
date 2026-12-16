@@ -293,13 +293,46 @@ export function mount({
     $('readerControls').replaceChildren(readAgain, openOriginal(notePath, 'reader-open'))
     const showManual = refresh === 'saved' || (refresh === 'reload' && reader.querySelector('.reader-manual')?.open)
     reader.replaceChildren(label(item.subject + '　' + day(item.createdAt)), title(data.readingTitle || item.title))
+    const removeNote = async () => {
+      if (!confirm('移出后将暂停推荐和复习，保留原文件，可随时恢复。')) return
+      await post('notes/remove', { notePath })
+      dialog.close()
+      await load()
+      await route()
+    }
+    const deleteNote = async () => {
+      if (!confirm('彻底删除这篇笔记？\n会先备份到本机 backups/deleted/，再删除 Obsidian 中的原笔记与归属字幕，并从拾影移除记录（同时设为不再自动收录）。')) return
+      try {
+        await post('notes/delete', { notePath, hash: data.hash })
+        dialog.close()
+        await load()
+        await route()
+      } catch (error) {
+        if (error?.data?.code === 'note-has-sessions') {
+          if (confirm(error.message + '\n\n是否改为「移出知识库」？')) {
+            await post('notes/remove', { notePath })
+            dialog.close()
+            await load()
+            await route()
+          }
+          return
+        }
+        throw error
+      }
+    }
     const actions = row(link('打开原片', item.url))
     const star = button(item.star ? '取消想记住' : '想记住', async () => {
       await post('today/feedback', { notePath, action: item.star ? 'unstar' : 'star' })
       item.star = !item.star
       star.textContent = item.star ? '取消想记住' : '想记住'
     })
-    if (!readOnly()) actions.append(star)
+    if (!readOnly()) {
+      actions.append(
+        star,
+        button('移出知识库', removeNote, 'quiet'),
+        button('彻底删除', deleteNote, 'quiet danger')
+      )
+    }
     reader.append(actions, reflection(notePath, async () => {
       if (req === seq && dialog.open) await open(notePath, q, 'saved')
     }))
@@ -444,13 +477,8 @@ export function mount({
     }
     if (!readOnly()) {
       const manageActions = [
-        button('移出知识库', async () => {
-          if (!confirm('移出后将暂停推荐和复习，保留原文件，可随时恢复。')) return
-          await post('notes/remove', { notePath })
-          dialog.close()
-          await load()
-          await route()
-        }, 'quiet danger')
+        button('移出知识库', removeNote, 'quiet'),
+        button('彻底删除', deleteNote, 'quiet danger'),
       ]
       if (hasTranscript) {
         manageActions.unshift(button('用存档重新整理', async (b) => {

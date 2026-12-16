@@ -179,6 +179,13 @@ async function api(path, options = {}) {
 }
 
 function readOnlyDetail(status = {}) {
+  const missingCount = Number(state.snapshot?.storage?.missingNotesCount) || 0
+  if (status.readOnlyReason === 'storage-archive' && missingCount > 0) {
+    return {
+      label: '检测到 ' + missingCount + ' 篇笔记已删除 · 点此核对',
+      title: '检测到你在 Obsidian 中删除了 ' + missingCount + ' 篇笔记，请打开「设置 → 数据与恢复」确认清理并恢复写入',
+    }
+  }
   if (status.readOnlyReason?.startsWith('storage-')) {
     return { label: '只读 · 请核对笔记库', title: status.readOnlyMessage || '请打开设置中的「数据与恢复」' }
   }
@@ -242,6 +249,7 @@ function renderToggle() {
   if (readonly) {
     pill.textContent = readonlyInfo.label
     pill.title = readonlyInfo.title
+    pill.onclick = status.readOnlyReason?.startsWith('storage-') || status.readOnlyReason === 'state-unreadable' ? openSettings : null
   }
   const pollState = $('pollState')
   pollState.textContent = readonly ? '只读' : manual ? '仅手动' : status.polling ? '轮询中' : '已停止'
@@ -913,8 +921,9 @@ function renderHistory(history) {
   }
 }
 
-/** 知识库的一张笔记卡片。 */
+/** 知识库的一张笔记卡片（带快捷移出与彻底删除入口）。 */
 function historyItem(row) {
+  const wrap = el('div', 'history-row')
   const button = el('button', 'history-item')
   button.type = 'button'
   const quality = row.status==='failed'?' · 待重试':row.quality===1?' · 待补材料':Number(row.quality) > 0 ? ' · 准备度 ' + Number(row.quality) + '/5' : ''
@@ -925,7 +934,59 @@ function historyItem(row) {
   button.addEventListener('click', () => {
     document.dispatchEvent(new CustomEvent('seen:open',{detail:row.notePath}))
   })
-  return button
+  wrap.append(button)
+  if (!state.snapshot?.status?.readOnly && row.notePath) {
+    const actions = el('div', 'history-actions')
+    const removeBtn = el('button', 'h-act', '移出')
+    removeBtn.type = 'button'
+    removeBtn.setAttribute('aria-label', '移出知识库：' + (row.title || row.notePath))
+    removeBtn.addEventListener('click', async (event) => {
+      event.stopPropagation()
+      if (!confirm('移出「' + (row.title || '这篇笔记') + '」？\n移出后将暂停推荐和复习，保留原文件，可随时恢复。')) return
+      removeBtn.disabled = true
+      try {
+        await api('/api/notes/remove', { method: 'POST', body: JSON.stringify({ notePath: row.notePath }) })
+        showToast('已移出知识库')
+        await refreshSavedLibrary()
+      } catch (error) {
+        showToast(error.message || '移出失败', true)
+      } finally {
+        removeBtn.disabled = false
+      }
+    })
+    const deleteBtn = el('button', 'h-act danger', '删除')
+    deleteBtn.type = 'button'
+    deleteBtn.setAttribute('aria-label', '彻底删除：' + (row.title || row.notePath))
+    deleteBtn.addEventListener('click', async (event) => {
+      event.stopPropagation()
+      if (!confirm('彻底删除「' + (row.title || '这篇笔记') + '」？\n会先备份到本机 backups/deleted/，再删除 Obsidian 中的原笔记与归属字幕，并从拾影移除记录（同时设为不再自动收录）。')) return
+      deleteBtn.disabled = true
+      try {
+        await api('/api/notes/delete', { method: 'POST', body: JSON.stringify({ notePath: row.notePath }) })
+        showToast('已备份并彻底删除')
+        await refreshSavedLibrary()
+      } catch (error) {
+        if (error?.data?.code === 'note-has-sessions') {
+          if (confirm(error.message + '\n\n是否改为「移出知识库」？')) {
+            try {
+              await api('/api/notes/remove', { method: 'POST', body: JSON.stringify({ notePath: row.notePath }) })
+              showToast('已改为移出知识库')
+              await refreshSavedLibrary()
+            } catch (removeErr) {
+              showToast(removeErr.message || '移出失败', true)
+            }
+          }
+          return
+        }
+        showToast(error.message || '删除失败', true)
+      } finally {
+        deleteBtn.disabled = false
+      }
+    })
+    actions.append(removeBtn, deleteBtn)
+    wrap.append(actions)
+  }
+  return wrap
 }
 
 function skipReasonText(reason) {

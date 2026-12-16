@@ -1,4 +1,6 @@
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { mkdir, writeFile } from 'node:fs/promises'
 import { spaceCjk } from './text.js'
 import { noteLink } from './review.js'
 import { dateKey } from './review-schedule.js'
@@ -9,10 +11,74 @@ import { conceptKey, hydrateConceptDetails } from './concept.js'
 import { reflection, restoreContent, changeSubject, editing, tagLine, mergeSubjects } from './note-edits.js'
 import { extractManualSection, renderVideoNoteV5, autoBlock } from './render.js'
 import { parseNoteMarkdown } from './note-check.js'
-import { writeWeeklyReview } from './obsidian.js'
+import { deleteVaultFile, readVaultText, writeWeeklyReview } from './obsidian.js'
+import { transcriptNoteOwner } from './transcript-note.js'
+import { seenKey } from './state.js'
 import { summarize, classify } from './analyze.js'
 import { groundSummary } from './grounding.js'
 import { sharedHanziRun } from './subject.js'
+
+const ARCHIVE_IGNORE_KEY = /^(?:(?:bvid|youtube|douyin|video):[\w-]+(?::p\d+)?|url:[a-f0-9]{16})$/
+
+/** 把一篇待彻底删除的笔记及其归属字幕原样备份到本机 backups/deleted/（0700/0600）。 */
+export async function backupDeletedBundle(stateDir, { row, noteText = null, transcriptPath = '', transcriptText = null, reason = 'user-delete' }) {
+  const dir = join(stateDir, '..', 'backups', 'deleted', Date.now() + '-' + randomUUID().slice(0, 8))
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  await writeFile(join(dir, 'meta.json'), JSON.stringify({
+    deletedAt: Date.now(),
+    reason,
+    notePath: row?.notePath || '',
+    transcriptPath: transcriptPath || '',
+    row,
+  }, null, 2), { mode: 0o600 })
+  if (typeof noteText === 'string') await writeFile(join(dir, 'note.md'), noteText, { mode: 0o600 })
+  if (typeof transcriptText === 'string') await writeFile(join(dir, 'transcript.md'), transcriptText, { mode: 0o600 })
+  return dir
+}
+
+/** 从内存 state 中彻底清除某篇笔记的登记、卡片、重温、移出与去重引用，并按需标记忽略防止重抓。 */
+export function purgeNoteFromState(state, row, { cardIds = new Set(), markIgnored = true } = {}) {
+  const notePath = row.notePath
+  const key = noteKey(row)
+  const group = state.subjects?.[row.subject]
+  if (group && Array.isArray(group.videos)) {
+    group.videos = group.videos.filter((item) => item.notePath !== notePath)
+    group.updatedAt = Date.now()
+  }
+  if (state.removed && Object.hasOwn(state.removed, notePath)) delete state.removed[notePath]
+  if (state.kept && Object.hasOwn(state.kept, notePath)) delete state.kept[notePath]
+  if (state.learning) {
+    if (state.learning.current === notePath) state.learning.current = ''
+    if (state.learning.notes && Object.hasOwn(state.learning.notes, key)) delete state.learning.notes[key]
+    if (state.learning.cards) {
+      for (const [id, info] of Object.entries(state.learning.cards)) {
+        if (cardIds.has(id) || info?.notePath === notePath) delete state.learning.cards[id]
+      }
+    }
+  }
+  if (state.subjectMerge && Array.isArray(state.subjectMerge.ids)) {
+    state.subjectMerge.ids = state.subjectMerge.ids.filter((id) => id !== key)
+    if (!state.subjectMerge.ids.length) state.subjectMerge = null
+  }
+  const survivingSameKey = Object.entries(state.subjects || {}).flatMap(([subject, g]) =>
+    (g.videos || []).map((v) => ({ ...v, subject }))
+  ).find((v) => v.notePath !== notePath && !state.removed?.[v.notePath] && seenKey(v) === seenKey(row))
+  if (state.seen) {
+    for (const [seenId, info] of Object.entries(state.seen)) {
+      if (info?.notePath === notePath) delete state.seen[seenId]
+    }
+    const primarySeenKey = seenKey(row)
+    if (survivingSameKey && primarySeenKey) {
+      state.seen[primarySeenKey] = { notePath: survivingSameKey.notePath, isCourse: true, at: survivingSameKey.createdAt || Date.now() }
+    } else if (markIgnored && primarySeenKey && ARCHIVE_IGNORE_KEY.test(primarySeenKey)) {
+      const entry = { at: Date.now(), source: row.source || 'bilibili', ignored: true, reason: 'user-ignored', isCourse: false }
+      if (row.videoId) entry.videoId = row.videoId
+      if (row.bvid) entry.bvid = row.bvid
+      if (Number.isSafeInteger(row.page) && row.page >= 1) entry.page = row.page
+      state.seen[primarySeenKey] = entry
+    }
+  }
+}
 
 const { archiveFor, locate } = retrieval
 
@@ -501,6 +567,67 @@ export function createStudy({
       )
     }
     const { notePath } = args
+    if (action === 'delete') {
+      const allRegistered = Object.entries(state.subjects || {}).flatMap(([subject, group]) =>
+        (group.videos || []).map((v) => ({ ...v, subject }))
+      )
+      const row = allRegistered.find((item) => item.notePath === notePath) || state.removed?.[notePath]
+      if (!row) throw new Error('没有找到这篇笔记')
+      let noteText = null
+      try {
+        noteText = await readRegistered(vaultPath, row, { strict: true })
+        if (args.hash && digest(noteText) !== args.hash) throw new Error('笔记已经变动，请重新查看')
+      } catch (error) {
+        if (error?.vaultBlocked) throw error
+        if (error?.message === '笔记已经变动，请重新查看') throw error
+        const probe = await readVaultText({ vaultPath, relPath: row.notePath, strictUtf8: true })
+        if (probe.ok) throw error
+        if (probe.code !== 'not-found') throw error
+      }
+      const cardIds = new Set(noteText ? readCards(noteText, row).map((c) => c.cardId) : [])
+      for (const [id, info] of Object.entries(state.learning?.cards || {})) {
+        if (info?.notePath === notePath) cardIds.add(id)
+      }
+      const sessionCount = (state.learning?.sessions || []).filter((s) => s.notePath === notePath || cardIds.has(s.cardId)).length
+      if (sessionCount > 0) {
+        const error = new Error('这篇笔记已有 ' + sessionCount + ' 条复习答题历史，学习档案 v2 为保护历史记录不允许彻底删除，建议改用「移出知识库」')
+        error.code = 'note-has-sessions'
+        error.statusCode = 409
+        error.sessionCount = sessionCount
+        throw error
+      }
+      let ownedTranscriptPath = ''
+      let ownedTranscriptText = null
+      if (row.transcriptPath) {
+        const tRead = await readVaultText({ vaultPath, relPath: row.transcriptPath, strictUtf8: true })
+        if (tRead.ok && transcriptNoteOwner(tRead.text) === row.notePath) {
+          ownedTranscriptPath = row.transcriptPath
+          ownedTranscriptText = tRead.text
+        }
+      }
+      const backupDir = await backupDeletedBundle(config.stateDir, {
+        row,
+        noteText,
+        transcriptPath: ownedTranscriptPath,
+        transcriptText: ownedTranscriptText,
+        reason: 'user-delete',
+      })
+      if (noteText !== null) {
+        await deleteVaultFile({ vaultPath, relPath: row.notePath, expectedText: noteText })
+      }
+      if (ownedTranscriptPath) {
+        await deleteVaultFile({ vaultPath, relPath: ownedTranscriptPath, expectedText: ownedTranscriptText })
+      }
+      purgeNoteFromState(state, row, { cardIds, markIgnored: true })
+      persistState()
+      await rebuild()
+      return {
+        ok: true,
+        deleted: notePath,
+        backup: basename(backupDir),
+        transcriptDeleted: Boolean(ownedTranscriptPath),
+      }
+    }
     if (action === 'restore' || action === 'remove') {
       const removed = { ...state.removed }
       if (action === 'remove') {

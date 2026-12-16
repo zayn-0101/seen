@@ -547,6 +547,25 @@ export function writeVaultText({ vaultPath, relPath, content, expectedText } = {
   })
 }
 
+/** 安全删除 vault 内的单个文件（拒绝符号链接与越界路径；可选 expectedText 防止误删并发修改稿）。 */
+export function deleteVaultFile({ vaultPath, relPath, expectedText } = {}) {
+  const rel = toPosix(String(relPath ?? '')).replace(/^\/+/, '')
+  if (!rel) return Promise.resolve({ ok: false, error: '缺少文件路径' })
+  return runVaultTask(async () => {
+    try {
+      if (expectedText != null) {
+        const current = await safeReadFile({ vaultPath, relPath: rel, strictUtf8: true })
+        if (current !== expectedText) throw new Error('正文已改变，请刷新后重试')
+      }
+      await safeUnlink({ vaultPath, relPath: rel })
+      return { ok: true, relPath: rel, deleted: true }
+    } catch (error) {
+      if (error?.code === 'ENOENT' && expectedText == null) return { ok: true, relPath: rel, deleted: false, missing: true }
+      throw error
+    }
+  })
+}
+
 /** 只改 frontmatter 的 tags 行（保留其它字段与正文）。 */
 export function updateNoteTags({ vaultPath, notePath, tags, backup, expectedText } = {}) {
   const relPath = toPosix(String(notePath ?? ''))

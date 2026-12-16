@@ -1236,3 +1236,15 @@ Lane B 的 `analyze.js` 用 `parseClock` 语义替代现有 `clockToSeconds` 的
 
 ### 页面
 - `web` 的「收录与处理」有手动「合集导入」入口：只有用户点击才 preview，分页显示标题/total/index/状态/时长；只允许勾选 `new`、超过 20 条阻止；点击「导入所选」才 enqueue。显示 accepted 的 `taskId` 状态入口与 `remainingIndexes` 的「继续导入剩余（M）」按钮；队满显示「队列已满，已入队 N 条，可稍后继续」；「停止继续」只丢本地剩余列表、不发请求、不取消已接受任务。不自动轮询、不自动提交下一批。既有的 `/api/queue/accept` 与 `/api/scan` 语义不变。
+
+---
+
+## v0.10.1 笔记安全彻底删除与外部删除温和清理契约（2026-12-16）
+
+- `core/lib/obsidian.js` 导出 `deleteVaultFile({ vaultPath, relPath, expectedText })`：经 `runVaultTask` 串行队列与超时熔断执行，可选 `expectedText` 精确比对后 `safeUnlink`（拒绝符号链接与越界路径）。
+- `POST /api/notes/delete`（`study.write('delete', { notePath, hash? })`）：
+  - 支持删除活跃笔记与已移出笔记；先统计关联 `learning.sessions`。若 `sessionCount > 0`，拒绝并返回 HTTP 409 `{ code: 'note-has-sessions', sessionCount, error }`，不触碰磁盘与档案（兼容学习档案 v2 不允许删除 `session:` 条目的硬约束）。
+  - 否则先将 `meta.json`、`note.md` 及归属校验通过的 `transcript.md` 备份到 `<stateDir>/../backups/deleted/<ts>-<id>/`（目录 `0700`、文件 `0600`），调用 `deleteVaultFile` 删除原笔记与归属字幕，清理 `state` 全部引用（`subjects`/`removed`/`kept`/`learning`/`subjectMerge`/`seen`），若无其他存活同源笔记且平台键满足档案白名单则记为 `user-ignored`，落盘并重建派生页、提交学习档案变更。
+- `GET /api/storage/missing-notes`（`storage.missingNotes()`）：只读检查已登记笔记是否缺失，返回 `{ mode, canReconcile, reason, hasUnregisteredNotes, unregisteredNotesCount, missing: [{ notePath, title, subject, createdAt, removed, transcriptPath, transcriptExists, sessionCount, canClean }] }`；不降低学习档案 v2 的完整性校验。`storage.status()` 同步暴露 `missingNotesCount`、`cleanableMissingCount`、`hasUnregisteredNotes`。
+- `POST /api/storage/reconcile-deleted`（`storage.reconcileDeleted(notePaths)`）：列入 `READ_ONLY_POSTS`，校验本机 `Origin` 与 `confirmed === true`；仅在当前设备是写入者、无 pending 事务、在场笔记无其他冲突、笔记目录无未登记新文件（防误把外部重命名当删除）、全部缺失笔记均 `canClean` 且一次性确认覆盖全部缺失笔记时执行：备份并删除孤立归属字幕、以 `buildReconcileArchiveState` 构建清理后状态、重建派生页、`io.commit` 提交 v2 档案并立即解除只读恢复 `writer` 模式。
+- 网页入口：阅读弹窗顶部操作栏与「整理与管理」、知识库卡片行内操作栏（「移出」「删除」）及「已移出」列表（「彻底删除」）；遇到 409 `note-has-sessions` 时一键引导改用「移出知识库」。顶部只读提示胶囊检测到缺失笔记时显示「检测到 N 篇笔记已删除 · 点此核对」，点击直达「设置 → 数据与恢复」的核对清理卡片。

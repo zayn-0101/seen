@@ -3,8 +3,9 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { archiveRecordTooLargeError, buildBaseline, decode, encode, indexRecords, progressChanges, readRecords, records, restoreEntries } from './learning-archive.js'
 import { ARCHIVE_DIR } from './storage-guard.js'
-import { digest } from './note-versions.js'
+import { digest, matchesNote, noteKey } from './note-versions.js'
 import { dateKey } from './review-schedule.js'
+import { seenKey } from './state.js'
 
 const LIMIT = 256 * 1024
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/
@@ -42,7 +43,7 @@ function ordered(map) {
   return entries
 }
 
-export function readJournal({ parts, documents, noteRoot }, recovering = false) {
+function replayJournal({ parts, noteRoot }) {
   const prefix = folder(noteRoot)
   const path = manifestPath(noteRoot)
   const manifest = decode(parts.get(path), '清单')
@@ -88,8 +89,144 @@ export function readJournal({ parts, documents, noteRoot }, recovering = false) 
     }
   }
   ensure(seq === manifest.lastSeq && head === manifest.head)
-  const restored = restoreEntries({ documents, noteRoot, libraryId, entries: ordered(map), live: true, recovering })
-  return { ...restored, operations, manifest, map, parts, noteRoot, history }
+  return { libraryId, manifest, operations, map, parts, noteRoot, history, entries: ordered(map) }
+}
+
+export function readJournal({ parts, documents, noteRoot }, recovering = false) {
+  const replay = replayJournal({ parts, noteRoot })
+  const restored = restoreEntries({ documents, noteRoot, libraryId: replay.libraryId, entries: replay.entries, live: true, recovering })
+  return { ...restored, operations: replay.operations, manifest: replay.manifest, map: replay.map, parts: replay.parts, noteRoot, history: replay.history }
+}
+
+const ARCHIVE_IGNORE_KEY = /^(?:(?:bvid|youtube|douyin|video):[\w-]+(?::p\d+)?|url:[a-f0-9]{16})$/
+
+/**
+ * 严格校验学习档案本身完好后，盘点磁盘上已缺失的已登记笔记，供用户确认温和清理。
+ * 档案损坏、在场笔记身份冲突时返回 canReconcile=false，绝不放宽校验。
+ */
+export function inspectArchiveMissingNotes({ parts, documents, noteRoot }) {
+  let replay
+  try {
+    replay = replayJournal({ parts, noteRoot })
+  } catch (error) {
+    return { ok: false, canReconcile: false, reason: 'archive-invalid', message: error?.message || '学习档案校验失败', missing: [] }
+  }
+  const { entries } = replay
+  const cardsByNoteId = new Map()
+  const sessions = []
+  const noteEntries = []
+  const filePaths = new Set()
+  for (const entry of entries) {
+    if (entry.type === 'file') filePaths.add(entry.path)
+    else if (entry.type === 'note') noteEntries.push(entry)
+    else if (entry.type === 'card') {
+      const list = cardsByNoteId.get(entry.noteId) || []
+      list.push(entry.key)
+      cardsByNoteId.set(entry.noteId, list)
+    } else if (entry.type === 'session') sessions.push(entry.fields)
+  }
+  const registeredPaths = new Set(noteEntries.map(e => e.fields.notePath))
+  const unregisteredNotes = [...documents.keys()].filter(p => p.startsWith(noteRoot + '/笔记/') && !registeredPaths.has(p))
+  const missing = []
+  let presentValid = true
+  for (const entry of noteEntries) {
+    const { notePath, subject, createdAt, transcriptPath = '' } = entry.fields
+    const text = documents.get(notePath)
+    if (text === undefined) {
+      const cardKeys = new Set(cardsByNoteId.get(entry.id) || [])
+      const sessionCount = sessions.filter(s => s.notePath === notePath || cardKeys.has(s.cardId)).length
+      const base = notePath.split('/').pop() || notePath
+      missing.push({
+        notePath,
+        title: base.replace(/\.md$/i, ''),
+        subject: subject || '',
+        createdAt: createdAt || 0,
+        removed: entry.removedAt !== null,
+        transcriptPath,
+        transcriptExists: Boolean(transcriptPath && documents.has(transcriptPath)),
+        sessionCount,
+        canClean: sessionCount === 0,
+      })
+    } else if (!matchesNote(text, entry.fields, { strict: true })) {
+      presentValid = false
+    }
+  }
+  return {
+    ok: true,
+    replay,
+    entries,
+    missing,
+    presentValid,
+    hasUnregisteredNotes: unregisteredNotes.length > 0,
+    unregisteredNotesCount: unregisteredNotes.length,
+    canReconcile: presentValid && missing.some(m => m.canClean),
+    reason: !presentValid ? 'present-note-conflict' : missing.length ? 'missing-notes' : 'none',
+  }
+}
+
+/**
+ * 基于已校验的档案条目，移除用户明确确认已删除且无答题历史的缺失笔记，还原存活笔记的合法 state 与身份表。
+ */
+export function buildReconcileArchiveState({ replay, entries, documents, noteRoot, selectedPaths, deletedTranscriptPaths = [] }) {
+  const selected = new Set(selectedPaths)
+  const droppedFiles = new Set([...selected, ...deletedTranscriptPaths])
+  const deletedNoteIds = new Set()
+  const deletedNoteKeys = new Set()
+  const deletedRows = []
+  const survivingSeenKeys = new Set()
+  for (const entry of entries) {
+    if (entry.type !== 'note') continue
+    if (selected.has(entry.fields.notePath)) {
+      deletedNoteIds.add(entry.id)
+      deletedNoteKeys.add(entry.key)
+      deletedRows.push(entry.fields)
+    } else if (entry.removedAt === null) {
+      const key = seenKey(entry.fields)
+      if (key) survivingSeenKeys.add(key)
+    }
+  }
+  const existingIgnores = new Set(entries.filter(e => e.type === 'ignore').map(e => e.key))
+  const filtered = []
+  for (const entry of entries) {
+    if (entry.type === 'library') {
+      const daily = { ...entry.daily }
+      if (daily.current && selected.has(daily.current)) daily.current = ''
+      let merge = entry.merge ? { ...entry.merge } : null
+      if (merge && Array.isArray(merge.ids)) {
+        merge.ids = merge.ids.filter(id => !deletedNoteKeys.has(id))
+        if (!merge.ids.length) merge = null
+      }
+      filtered.push({ ...entry, daily, merge })
+    } else if (entry.type === 'file') {
+      if (droppedFiles.has(entry.path) || !documents.has(entry.path)) continue
+      filtered.push(entry)
+    } else if (entry.type === 'note') {
+      if (selected.has(entry.fields.notePath)) continue
+      filtered.push(entry)
+    } else if (entry.type === 'card') {
+      if (deletedNoteIds.has(entry.noteId)) continue
+      filtered.push(entry)
+    } else {
+      filtered.push(entry)
+    }
+  }
+  const now = Date.now()
+  for (const row of deletedRows) {
+    const key = seenKey(row)
+    if (!key || survivingSeenKeys.has(key) || existingIgnores.has(key) || !ARCHIVE_IGNORE_KEY.test(key)) continue
+    existingIgnores.add(key)
+    const fields = { at: now, source: row.source || 'bilibili' }
+    if (row.videoId) fields.videoId = row.videoId
+    if (row.bvid) fields.bvid = row.bvid
+    if (Number.isSafeInteger(row.page) && row.page >= 1) fields.page = row.page
+    filtered.push({ type: 'ignore', key, fields })
+  }
+  const restored = restoreEntries({ documents, noteRoot, libraryId: replay.libraryId, entries: filtered, live: true, recovering: true })
+  return {
+    ...restored,
+    baseJournal: { ...replay, noteRoot, noteIds: restored.noteIds, cardIds: restored.cardIds, owned: restored.owned },
+    deletedRows,
+  }
 }
 
 const requestFor = (action, args = {}) => {
@@ -102,6 +239,8 @@ const requestFor = (action, args = {}) => {
     case 'reflection': return hash(['reflection', at('notePath'), at('beforeHash'), at('digest')])
     case 'card-edit': return hash(['card-edit', at('noteId'), at('cardId'), at('revision'), at('digest')])
     case 'capture': return hash(['capture', at('videoIdentity'), at('targetNotePath'), at('intent')])
+    case 'delete': return hash(['delete', at('notePath')])
+    case 'reconcile-deleted': return hash(['reconcile-deleted', Array.isArray(args.notePaths) ? [...args.notePaths].sort() : null])
     default: return hash([action, args.notePath, args.cardId, args.revision, args.rating, args.action])
   }
 }

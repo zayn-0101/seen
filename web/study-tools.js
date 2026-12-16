@@ -370,11 +370,21 @@ export function toolsView({
       box.append(label(data.removed.length ? '保留了原笔记和学习记录。' : '目前没有移出的笔记。'))
       for (const r of data.removed) {
         const item = row(el('strong', '', r.title))
-        if (!readOnly) item.append(button('恢复收录', async () => {
-          await post('notes/restore', { notePath: r.notePath })
-          await load()
-          await route()
-        }))
+        if (!readOnly) {
+          item.append(
+            button('恢复收录', async () => {
+              await post('notes/restore', { notePath: r.notePath })
+              await load()
+              await route()
+            }),
+            button('彻底删除', async () => {
+              if (!confirm('彻底删除「' + r.title + '」？\n会先备份到本机 backups/deleted/，再删除 Obsidian 中的原笔记与归属字幕，并从拾影移除记录。')) return
+              await post('notes/delete', { notePath: r.notePath })
+              await load()
+              await route()
+            }, 'quiet danger')
+          )
+        }
         box.append(item)
       }
       return

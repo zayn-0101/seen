@@ -67,7 +67,74 @@ export function setupStorage({ $, api, el, closeSettingsDialog }) {
     return panel
   }
 
-  function renderStorageReport({ mode, counts, issues, rehearsal, device }) {
+  function missingNotesPanel(missingReport) {
+    const items = Array.isArray(missingReport?.missing) ? missingReport.missing : []
+    if (!items.length) return null
+    const panel = el('div', 'storage-confirm storage-missing')
+    panel.append(el('strong', '', '检测到 ' + items.length + ' 篇已登记笔记在 Obsidian 中不存在'))
+    panel.append(el('p', 'storage-note', '如果你是在 Obsidian 或访达中主动删除了这些笔记，可在下方一键同步清理拾影登记并恢复写入；如果属于误删或重命名，请先从 Obsidian 回收站还原原文件后再点「重新检查」。'))
+    const ul = el('ul', 'storage-missing-list')
+    for (const item of items) {
+      const li = el('li', '')
+      const status = item.canClean ? '可清理' : '含 ' + item.sessionCount + ' 条答题历史，档案 v2 不允许清除'
+      const sub = item.subject ? ' · ' + item.subject : ''
+      const trans = item.transcriptExists ? '（含对应字幕）' : ''
+      li.append(el('span', 'storage-missing-title', (item.title || item.notePath) + sub + trans), el('span', 'storage-missing-badge' + (item.canClean ? '' : ' warn'), status))
+      ul.append(li)
+    }
+    panel.append(ul)
+    if (missingReport.hasUnregisteredNotes) {
+      panel.append(el('p', 'storage-note', '注意：笔记目录同时存在未登记文件（可能是你在 Obsidian 中重命名了文件而非删除）。请先核对文件名，暂不支持自动清理。'))
+      return panel
+    }
+    const allCleanable = items.every((item) => item.canClean)
+    if (!allCleanable) {
+      panel.append(el('p', 'storage-note', '其中包含已有复习答题历史的笔记。学习档案 v2 为保护历史记录不允许自动清除，请先从 Obsidian 回收站或备份中还原对应文件后再检查。'))
+      return panel
+    }
+    if (!missingReport.canReconcile) {
+      panel.append(el('p', 'storage-note', '当前设备无法直接执行清理（原因：' + (missingReport.reason || '只读或存在其他冲突') + '）。'))
+      return panel
+    }
+    const agree = el('label', 'storage-agree')
+    const check = el('input')
+    check.type = 'checkbox'
+    agree.append(check, el('span', '', '我确认这 ' + items.length + ' 篇笔记已在 Obsidian 中删除，同意清理拾影登记和对应字幕（清理前会先备份残留字幕）'))
+    const submit = el('button', 'button primary', '确认已删除，同步清理记录')
+    submit.type = 'button'
+    submit.disabled = true
+    const message = el('p', 'storage-note')
+    check.onchange = () => { submit.disabled = !check.checked }
+    submit.onclick = async () => {
+      if (!check.checked || submit.disabled) return
+      submit.disabled = check.disabled = $('checkStorage').disabled = true
+      message.textContent = '正在备份残留字幕、同步清理学习档案并重建索引…'
+      try {
+        const res = await post('reconcile-deleted', {
+          notePaths: items.map((item) => item.notePath),
+          confirmed: true,
+        })
+        panel.replaceChildren(
+          el('strong', '', '已清理 ' + (res.cleaned?.length || items.length) + ' 篇已删笔记的登记，笔记库已恢复可写'),
+          el('p', 'storage-note', '后续自动收录不会再重复抓取这些视频。')
+        )
+        const refresh = el('button', 'button primary', '刷新页面')
+        refresh.type = 'button'
+        refresh.onclick = () => location.reload()
+        panel.append(refresh)
+      } catch (error) {
+        message.textContent = error.message || '清理失败'
+        submit.disabled = false
+        check.disabled = false
+      } finally {
+        $('checkStorage').disabled = false
+      }
+    }
+    panel.append(agree, submit, message)
+    return panel
+  }
+
+  function renderStorageReport({ mode, counts, issues, rehearsal, device }, missingReport = null) {
     const result = $('storageResult')
     const stored = mode === 'archive'
     const summary = rehearsal.ok ? (stored ? '学习档案校验通过' : '恢复预演通过')
@@ -85,6 +152,8 @@ export function setupStorage({ $, api, el, closeSettingsDialog }) {
       banner.append(el('p', '', item.message + (item.count > 1 ? '（' + item.count + ' 处）' : '')))
     }
     result.replaceChildren(banner)
+    const missingBox = missingNotesPanel(missingReport)
+    if (missingBox) result.append(missingBox)
     if (stored && device?.code) {
       banner.append(el('p', '', '记录 ' + device.lastSeq + ' · 校验码 ' + device.code + ' · ' +
         new Date(device.updatedAt).toLocaleString('zh-CN')))
@@ -144,8 +213,11 @@ export function setupStorage({ $, api, el, closeSettingsDialog }) {
     $('checkStorage').disabled = true
     $('storageResult').textContent = '正在核对笔记、字幕和学习记录…'
     try {
-      const report = await api('/api/storage/preview')
-      if (storageRequest === request) renderStorageReport(report)
+      const [report, missingReport] = await Promise.all([
+        api('/api/storage/preview'),
+        api('/api/storage/missing-notes').catch(() => null),
+      ])
+      if (storageRequest === request) renderStorageReport(report, missingReport)
     } catch {
       if (storageRequest === request) $('storageResult').textContent = '暂时无法检查，请确认本地服务已连接后重试。'
     } finally {
