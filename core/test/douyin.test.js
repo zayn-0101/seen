@@ -201,6 +201,14 @@ test('W2.4 Douyin validates the Whisper model before downloading audio', async t
   const detail = douyinMetadataDetail(id)
   const config = { ...writeDouyinMetadataFixture(dir, detail), ...writeDouyinCounterTools(dir) }
   config.whisperModel = join(dir, 'missing-model.bin')
+  // 隔离模型目录：否则 findWhisperModel 会回退到本机 ~/.seen/models 里真实装着的模型，
+  // 这条「没有模型」的断言在开发机上必失败。
+  const previousModelDir = process.env.SEEN_WHISPER_MODEL_DIR
+  process.env.SEEN_WHISPER_MODEL_DIR = join(dir, 'models')
+  t.after(() => {
+    if (previousModelDir === undefined) delete process.env.SEEN_WHISPER_MODEL_DIR
+    else process.env.SEEN_WHISPER_MODEL_DIR = previousModelDir
+  })
   const metadata = await fetchDouyinMetadata({ url: 'https://www.douyin.com/jingxuan?modal_id=' + id, config })
   await assert.rejects(fetchDouyinTranscript(metadata, { config, mode: 'allow' }), /还没有转写模型/)
   assert.equal(readFileSync(config.ffmpegFlag, 'utf8'), '')

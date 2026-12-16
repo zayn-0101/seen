@@ -20,7 +20,26 @@ import { dirname, join } from 'node:path'
 import { downloadCandidates } from './download.js'
 
 const BIN_DIR = join(homedir(), '.seen', 'bin')
-const MODEL_DIR = join(homedir(), '.seen', 'models')
+const DEFAULT_MODEL_DIR = join(homedir(), '.seen', 'models')
+
+/**
+ * Whisper 模型目录。SEEN_WHISPER_MODEL_DIR 优先，用于隔离测试或自定义安装位置。
+ * 显式指定时只查该目录，不再回退到 ~/.seen/models 与 ~/.cache/whisper，
+ * 否则本机装了模型会让「没有模型」的测试失效。
+ */
+export function whisperModelDir(env = process.env) {
+  const configured = env.SEEN_WHISPER_MODEL_DIR ? expandHome(env.SEEN_WHISPER_MODEL_DIR) : null
+  return configured || DEFAULT_MODEL_DIR
+}
+
+function whisperModelDirs(env = process.env) {
+  if (env.SEEN_WHISPER_MODEL_DIR) return [whisperModelDir(env)]
+  return [
+    DEFAULT_MODEL_DIR,
+    join(process.cwd(), 'models'),
+    join(homedir(), '.cache', 'whisper'),
+  ]
+}
 const WHISPER_TIMEOUT_MS = 30 * 60 * 1000
 const VERIFY_TIMEOUT_MS = 20000
 const BINARY_DOWNLOAD_TIMEOUT_MS = 300000
@@ -220,22 +239,23 @@ export function findFfmpeg(config = {}) {
 }
 
 /** 默认 Whisper 模型路径。 */
-export function whisperModelPath(model = DEFAULT_MODEL) {
-  return join(MODEL_DIR, 'ggml-' + model + '.bin')
+export function whisperModelPath(model = DEFAULT_MODEL, env = process.env) {
+  return join(whisperModelDir(env), 'ggml-' + model + '.bin')
 }
 
 /** 查找 whisper 模型；配置 whisperModel 优先。返回绝对路径或 null。 */
 export function findWhisperModel(config = {}) {
+  const dirs = whisperModelDirs()
+  const inDirs = dirs.flatMap(dir => [
+    // 用户手动装了更准的模型时优先用；模型越大越准，同名冲突按准确率排序。
+    join(dir, 'ggml-large-v3-turbo.bin'),
+    join(dir, 'ggml-medium.bin'),
+    join(dir, 'ggml-small.bin'),
+    join(dir, 'ggml-base.bin'),
+  ])
   return firstFile([
     config.whisperModel ? expandHome(config.whisperModel) : null,
-    // 用户手动装了更准的模型时优先用；模型越大越准，同名冲突按准确率排序。
-    join(MODEL_DIR, 'ggml-large-v3-turbo.bin'),
-    join(MODEL_DIR, 'ggml-medium.bin'),
-    join(MODEL_DIR, 'ggml-small.bin'),
-    join(MODEL_DIR, 'ggml-base.bin'),
-    join(process.cwd(), 'models', 'ggml-small.bin'),
-    join(process.cwd(), 'models', 'ggml-base.bin'),
-    join(homedir(), '.cache', 'whisper', 'ggml-small.bin'),
+    ...inDirs,
   ])
 }
 
@@ -475,7 +495,7 @@ export async function ensureFfmpeg(config = {}, { onProgress, signal } = {}) {
 
 let modelTask = null
 
-/** 下载 Whisper 模型到 ~/.seen/models；HF_ENDPOINT → huggingface → hf-mirror 依次尝试。 */
+/** 下载 Whisper 模型到模型目录（默认 ~/.seen/models）；HF_ENDPOINT → huggingface → hf-mirror 依次尝试。 */
 export async function installWhisperModel({ model = DEFAULT_MODEL, force = false, onProgress, target: targetOverride = '', signal } = {}) {
   throwIfCancelled(signal)
   const target = targetOverride ? String(targetOverride) : whisperModelPath(model)
