@@ -1146,3 +1146,11 @@
 - 本机通过 `menubar/install-app.sh` 备份旧版至 `~/.seen/install-backups/Seen.app.20261216-152739` 并升级 `/Applications/Seen.app` 至 `0.10.0`（保留 `Seen Local Signing` 证书权限，未重置文稿文件夹授权）。旧版 `0.9.1` 在北京时间 15:28:00 联网检查正确发现新版 `0.10.0`；优雅退出旧进程并启动新版 `0.10.0` 后，服务 4 秒内就绪，轮询、文稿库权限、Magpie 模型连接与学习档案写入均正常；北京时间 15:28:25 新版联网复查确认当前与最新版本均为 `0.10.0`。升级前后只读 `npm run storage:preview` 均为 `archive` 模式、66 篇笔记 / 324 张卡片 / 182 份文件 / 0 issue、`rehearsal.ok: true`、`v2Compatible: true`，未触发数据迁移。
 - 通用主程序与两份内嵌 Node（arm64 / x64）的架构及最低系统 macOS 13.5 均已核对。使用本地证书签名，未经 Apple 公证；链接器提示 Swift 兼容静态库缺少 `x86_64` 切片，已在 Apple Silicon 上验证，未在 Intel Mac 上实测。
 
+## 2026-12-16 · v0.10.1 正式发布
+
+- 北京时间 16:13 发布 [拾影 v0.10.1](https://github.com/zayn-0101/seen/releases/tag/v0.10.1)。发布时远端 `main` 与标签 `v0.10.1` 均指向 `ff25518`（包含快捷移出/彻底删除交互入口、`POST /api/notes/delete` 安全备份删除与学习档案 v2 答卡历史 409 保护、`GET /api/storage/missing-notes` 与 `POST /api/storage/reconcile-deleted` Obsidian 外部删除温和检测与一键清理，以及 7 项 `core/test/note-delete.test.js` 单元测试与 HTTP 集成测试）。GitHub 最新发布接口与公开 `releases/latest` 均指向该版本。
+- [安装包](https://github.com/zayn-0101/seen/releases/download/v0.10.1/Seen-v0.10.1.dmg) 共 89,877,007 字节，SHA-256 为 `1e6becda60f7d860f5f33dc939f9e125dd8859c69bc296b9bd3569f552ab59ac`。通过公开链接重新下载的镜像与[校验文件](https://github.com/zayn-0101/seen/releases/download/v0.10.1/Seen-v0.10.1.dmg.sha256) 均与本地原件逐字节一致，摘要与 GitHub 附件记录相同。镜像 `hdiutil verify` 通过；只读挂载后核对签名（`Seen Local Signing`，`--deep --strict`）与版本（`0.10.1`），内嵌 102 份源码文件与 `ff25518` 逐字节一致，应用内 112 份文件与本机安装版逐字节一致。
+- 语法检查覆盖 197 个文件通过。开发环境 Node 22.23.1 与镜像内嵌 Node 24.15.0 各通过 **874/874** 项测试（0 失败 0 跳过）。
+- 本机通过 `menubar/install-app.sh` 备份旧版 `0.10.0` 至 `~/.seen/install-backups/Seen.app.20261216-161443` 并升级 `/Applications/Seen.app` 至 `0.10.1`（保留 `Seen Local Signing` 证书权限，未重置文稿文件夹授权）。旧版 `0.10.0` 在北京时间 16:14:09 联网检查正确发现新版 `0.10.1`；优雅退出旧进程并启动新版 `0.10.1` 后，服务约 2.5 秒就绪，文稿库权限、Magpie 模型连接与学习档案 `writer` 状态均正常；北京时间 16:14:47 新版联网复查确认当前与最新版本均为 `0.10.1`。升级前后只读 `npm run storage:preview` 均为 `archive` 模式、66 篇笔记 / 324 张卡片 / 182 份文件 / 0 issue、`rehearsal.ok: true`、`v2Compatible: true`，未触发数据迁移。
+- 通用主程序与两份内嵌 Node（arm64 / x64）的架构及最低系统 macOS 13.5 均已核对。使用本地证书签名，未经 Apple 公证；链接器提示 Swift 兼容静态库缺少 `x86_64` 切片，已在 Apple Silicon 上验证，未在 Intel Mac 上实测。
+
