@@ -1,6 +1,6 @@
 # E3 · Obsidian 外部重命名/移动安全恢复协议（v3 草案）
 
-状态：草案 v4，已按第 1 轮评审 LV-E3-01～LV-E3-11 修订，并修正 v2 自查发现的 session 校验弱化问题与 noteId 生成规则，待第 2 轮独立只读评审。评审通过前不得实现、不得改动任何持久化字节。
+状态：草案 v5，已按第 1 轮评审 LV-E3-01～LV-E3-11 修订，并修正自查发现的 session 校验弱化、noteId 生成规则与写入事务顺序，待第 2 轮独立只读评审。评审通过前不得实现、不得改动任何持久化字节。
 
 ## 0. 范围与非目标
 
@@ -250,7 +250,8 @@
 | `state.learning.sessions` | **不改写**：`cardId` / `notePath` / `at` / `rating` 全部保持原字节 |
 | 字幕 frontmatter | `notePath` 更新为 `newPath`；文件名与笔记名不一致时用 `safeRename({ exclusive: true })` 移到匹配名 |
 | 笔记 `seen-meta` | 按 2.4 补 `noteId`，不碰正文与手写区 |
-| 学习档案 note 记录 | 键（`noteKey`）不变；`fields` 增加 `noteId` 与 `pathHistory`，其余字段不变 |
+| 学习档案 note 记录 | 键（`noteKey`）不变；`fields` 增加 `noteId` 与 `pathHistory`，`notePath` 更新为 `newPath` |
+| 学习档案 file 记录 | 由同一次 `io.scan()` 比对自然生成：旧路径 `remove`，新路径 `put`（哈希为新内容）；不得手工改写 |
 | 学习档案 card 记录 | 键（`cardId`）不变；`progress.notePath` 更新为 `newPath` |
 | 学习档案 session 记录 | **不写、不删、不改** |
 | 版本目录 | `noteKey` 不变，因此不迁移、不重命名 |
@@ -315,16 +316,18 @@
 ### 9.2 写入顺序与失败语义（关闭 LV-E3-04）
 
 1. 备份；
-2. 给受影响笔记补 `noteId`（只改 `seen-meta`）；
-3. 同步字幕 frontmatter，必要时 `safeRename({ exclusive: true })`；
-4. 提交状态/学习档案（legacy 走 `saveState`，archive 走 `storageSession.run("relocate", …)`）；
+2. 进入写入事务：legacy 直接执行；archive 必须包在 `storageSession.run("relocate", …)` 的 `task` 内；
+3. 在事务内给受影响笔记补 `noteId`（只改 `seen-meta`）、同步字幕 frontmatter、必要时 `safeRename({ exclusive: true })`，并更新 `state` 行与 `state.learning` 映射，返回 draft；
+4. 同一事务提交：archive 由 `save()` 的 `io.scan()` → `append()` → `io.commit()` → `persistState()` 生成 file/note/card 记录差异；legacy 走 `saveState`；
 5. 重建索引与派生页。
+
+**不得在调用 `storageSession.run` 之前修改任何会进入档案的 vault 文件**（笔记、字幕）。`storage-session.js` 在 `run` 开头执行 `io.verify(journal)`，逐文件比对 `journal.parts` 与当前正文；提前改笔记会让它抛「清单或写入位置已变化，已暂停写入」。
 
 失败语义固定为：
 
 - 第 1 步失败：`recovery-backup-failed`，零写入。
-- 第 2/3 步失败：`recovery-write-failed`，状态未变；已写入的 `noteId` 幂等，下一次预览落到 2.4 的 B/C 组合继续。
-- 第 4 步失败：`recovery-state-save-failed`。档案与 state 的权威顺序是**档案清单优先**（与 `storage-session.js` 一致）：若档案已提交而 `persistState` 失败，实例进入 blocked；恢复方式是重启，由 `storage.open()` 的 adopt 用档案覆盖本机状态，然后重新预览（此时该行已不再 missing）。协议不得建议“直接重试同一提交”。
+- 事务内改文件失败：`recovery-write-failed`，档案与 state 未前进；已写入的 `noteId` 幂等，下一次预览落到 2.4 的 B/C 组合继续。
+- 事务提交失败：`recovery-state-save-failed`。档案与 state 的权威顺序是**档案清单优先**（与 `storage-session.js` 一致）：若档案已提交而 `persistState` 失败，实例进入 blocked；恢复方式是重启，由 `storage.open()` 的 adopt 用档案覆盖本机状态，然后重新预览（此时该行已不再 missing）。协议不得建议“直接重试同一提交”。
 - 第 5 步失败：恢复已提交，只在 `warnings` 提示，不撤销。
 
 ### 9.3 幂等
@@ -433,7 +436,8 @@
 | 第 1 轮 | 2026-12-16 | Lane V | 本文件 v1 @ `d3de2c7` | NEEDS_REVISION | LV-E3-01～03（blocker）、04～08（high）、09～11（low/medium） |
 | — | 2026-12-16 | 自查 | 本文件 v2 @ `0e32a3b` | 未出 verdict，被 v3 取代 | v2 的 8.2 会弱化 `storage.test.js:185`，改为 `pathHistory` 白名单 |
 | — | 2026-12-16 | 自查 | 本文件 v3 @ `1a4a898` | 未出 verdict，被 v4 取代 | v3 的 2.1 用随机 noteId，会让旧版本升级后立刻读不到新笔记；改为默认 `legacyKey` |
-| 第 2 轮 | 待填 | Lane V | 本文件 v4 | 待评审 | — |
+| — | 2026-12-16 | 自查 | 本文件 v4 @ `9c791c9` | 未出 verdict，被 v5 取代 | v4 的 9.2 先改笔记再进 `storageSession.run`，会被 `io.verify(journal)` 拒绝；改为文件改动必须在事务 `task` 内 |
+| 第 2 轮 | 待填 | Lane V | 本文件 v5 | 待评审 | — |
 
 第 1 轮 11 条已全部处理：
 
