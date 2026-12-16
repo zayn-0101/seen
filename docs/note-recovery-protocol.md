@@ -1,6 +1,6 @@
-# E3 · Obsidian 外部重命名/移动安全恢复协议（v3 草案）
+# E3 · Obsidian 外部重命名/移动安全恢复协议
 
-状态：草案 v6，已按第 1 轮评审 LV-E3-01～LV-E3-11 修订，并修正自查发现的 session 校验弱化、noteId 生成规则、写入事务顺序与 `save()` 守卫冲突，待第 2 轮独立只读评审。评审通过前不得实现、不得改动任何持久化字节。
+状态：草案 v7，已按第 1 轮评审 LV-E3-01～LV-E3-11 与第 2 轮评审 LV-E3-21～LV-E3-31 修订，待第 3 轮独立只读评审。评审通过前不得实现、不得改动任何持久化字节。
 
 ## 0. 范围与非目标
 
@@ -41,13 +41,13 @@
 ### 2.1 新笔记
 
 - 首次生成笔记时确定一次，取值规则：
-  1. 先算 `legacyKey = digest(JSON.stringify([videoIdentity(row), notePath]))`；
-  2. 若该值已出现在 `state.subjects`、`state.removed` 或当前学习档案的 note 记录键中，改用 `randomBytes(32).toString("hex")`；
+  1. 先算 `legacyKey = digest(JSON.stringify([videoIdentity(row), finalNotePath]))`，其中 `finalNotePath` 必须是 `writeVideoNote` 完成重名冲突消解后返回的最终 `relPath`（`core/lib/obsidian.js:342-360` 可能追加 ` (tag)` / ` (tag-index)`），不得使用调用前的计划路径；
+  2. 若该值已被**另一篇逻辑笔记**占用（判定见 2.4 末尾），改用 `randomBytes(32).toString("hex")`；
   3. 否则直接使用该 `legacyKey`。
-- 同时写入两处：文末 `seen-meta` 的 `noteId`，以及 `state.json` 中该视频行的 `noteId`。
+- 写入顺序固定：先按 2.1 算出 `noteId`，把它写进本次渲染的 `seen-meta` 再落盘，随后在同一事务内把同一个值写入 `state.json` 行；不允许先落盘再二次改写笔记来补 `noteId`。若渲染时拿不到最终路径（例如 `writeVideoNote` 尚未返回），必须先完成落盘再在同一次提交里补写一次 `seen-meta`，并把该次补写计入备份范围。
 - 后续重写、重整理、改题、移动都沿用同一个 `noteId`，不得重新生成。
 
-优先用 `legacyKey` 的理由：旧版本仍按 `digest([videoIdentity, notePath])` 计算 `noteKey`，只要笔记还没被重命名，旧版本就能正常读取新笔记的进度与卡片；改用随机值会让旧版本在升级后立刻读不到任何新笔记，属于可避免的降级损伤。只有在 `legacyKey` 已被占用时才回退随机值，避免两篇不同逻辑笔记撞键。
+优先用 `legacyKey` 的理由：`state.json` 侧旧代码仍按 `digest([videoIdentity, notePath])` 计算 `noteKey`，笔记未被重命名时新旧版本得到同一个键，卡片与版本目录不漂移。注意这个收益**只覆盖 `state.json`**：学习档案里出现 `noteId` 字段后，旧版本一律 fail-closed（见 8.1），与是否改名无关。
 
 ### 2.2 旧笔记
 
@@ -78,11 +78,14 @@
 
 `noteId` 唯一性只约束**不同逻辑笔记**：允许登记行与它自己的 `state.removed` 副本、以及本次配对的目标笔记共享同一 `noteId`；只有多个独立文件或多个独立登记行主张同一 `noteId` 时才报 `recovery-note-id-conflict`（关闭 LV-E3-07）。
 
+判定「同一逻辑笔记」的规则（关闭 LV-E3-25）：`state.removed` 的副本由 `study.js:504-514` 用 `{...row, removedAt}` 整行复制而来，因此它的 `videoIdentity` 与 `notePath` 必然与登记行相同。占用检查必须先按 `videoIdentity + notePath` 把这类自身副本剔除，再判断是否与其他逻辑笔记冲突；不得把自身 `state.removed` 副本当作占用而回退随机值或报冲突。
+
 ### 2.5 路径历史 `pathHistory`（v3 新增，修正 v2 的弱化风险）
 
 学习档案的历史 session 必须保留当时的 `notePath`，不能改写；但校验又必须能区分“合法的旧路径”和“写错的路径”。因此 note 记录新增可选字段 `pathHistory`：
 
-- 类型为字符串数组，元素必须是笔记根下的安全相对路径（与 `notePath` 同规则），去重、按时间顺序追加，上限 20 条；
+- 类型为字符串数组，元素必须是笔记根下的安全相对路径（与 `notePath` 同规则），去重、按时间顺序追加；
+- **不淘汰**（关闭 LV-E3-21）：历史 session 永不改写，任何被 session 引用过的旧路径都必须长期可校验；因此 `pathHistory` 不设淘汰上限，也不允许为了控制长度删除旧元素。条数超过 50 时仅在预览 `warnings` 追加「这篇笔记的移动历史较长」提示，不影响校验与提交；
 - 新笔记初始为空数组或不写该字段；
 - 每次确认恢复时，把 `previousPath` 追加到 `pathHistory`（若已存在则移到末尾），并随 note 记录一起提交；
 - 旧记录没有该字段时按空数组处理。
@@ -198,7 +201,10 @@
 `operationId = digest(previewId + ":" + JSON.stringify(规范化 decisions))`，其中规范化 decisions 为按 `previousPath` 升序排列的 `[previousPath, nextPath]` 数组。
 
 - `relocate` 必须把该 `operationId` 传给 `storage-session.js` 的 `relocate` 专用路径，并在 `learning-journal.js` 的 `requestFor` 中增加 `relocate` 分支，返回 `hash(["relocate", operationId])`。
+- 注意 `operation()` 会对传入值再做一次 `digest`（`learning-journal.js:117`），因此「档案里已存在该 `operationId`」必须按 `digest(operationId)` 查 `journal.operations`，不能按原字符串查（关闭 LV-E3-27）。
 - 同一 `previewId` + 同一 decisions 重复提交：档案里已存在该 `operationId` 时返回 `{ ok: true, repeated: true, applied: [] }`，不重复写。
+- **幂等查询必须先于第 6 节的预检**（关闭 LV-E3-24）：第 6 节第 5 条要求 `previousPath` 仍缺失，而首次成功后它已不再缺失，按原顺序会先返回 `recovery-not-missing`，使 `repeated` 永远不可达。固定顺序为：解析 `previewId`/`decisions` → 计算 `operationId` → 查档案 `operation` → 命中即 `repeated` → 未命中才执行第 6 节全部预检。
+- 因此「重放旧 decisions」有两种结果，互斥且可判定：档案已有该 `operationId` 返回 `repeated`；档案没有（例如换了 `previewId` 重新预览）返回 `recovery-not-missing`。
 - 同一 `previewId` + 不同 decisions：`operationId` 不同，但预览已被消费，返回 `recovery-preview-expired`，要求重新扫描。
 - 两个并发请求：先到者持有实例锁并提交；后到者要么命中 `repeated`，要么因指纹变化返回 `recovery-conflict`。
 
@@ -245,7 +251,7 @@
 | `state.seen` | 所有 `entry.notePath === oldPath` 的条目更新为 `newPath` |
 | `state.kept` | 键从 `oldPath` 移到 `newPath` |
 | `state.learning.current` | 等于 `oldPath` 时更新为 `newPath`；不再存在时清空 |
-| `state.learning.notes` | 键不变（`noteKey` 稳定）；条目内 `notePath` 更新 |
+| `state.learning.notes` | 键与内容均不变：`noteFields`（`learning-archive.js:19`）不含 `notePath`，此行为空操作（关闭 LV-E3-30） |
 | `state.learning.cards` | 所有 `notePath === oldPath` 的卡片条目更新为 `newPath`；`cardId` 不变 |
 | `state.learning.sessions` | **不改写**：`cardId` / `notePath` / `at` / `rating` 全部保持原字节 |
 | 字幕 frontmatter | `notePath` 更新为 `newPath`；文件名与笔记名不一致时用 `safeRename({ exclusive: true })` 移到匹配名 |
@@ -276,7 +282,11 @@
 
 契约补充在实现阶段写入 `docs/contracts.md` 的 F06（E3 追加条款），内容为：`noteId` 与 `pathHistory` 为可选字段；session 的 `notePath` 为历史值，永不改写；校验按 8.2；旧版本读取含 `noteId` 的新档案时必须以校验失败安全退出，不得静默改写或降级。
 
-旧版本（不认识 `noteId`）读到新笔记档案时，`noteKey` 会与记录键不符并抛「学习档案内容或归属校验失败」，属于 fail-closed，不会破坏数据；文档需提示“先升级再读取”。
+**旧版本一律 fail-closed，与是否改名无关**（关闭 LV-E3-22）。已实测：note 记录一旦含 `noteId`，旧代码的 `select(entry.fields, rowFields)`（`learning-archive.js:351`，`rowFields` 在 `:18`）会把未知字段丢弃，再与 `records()` 重算结果深比较（`:446-457`）必然不等，立即抛「学习档案内容或归属校验失败」。因此：
+
+- 不存在「旧版本在笔记未重命名前能读新档案」这种情况，2.1 的 `legacyKey` 收益只在 `state.json` 侧（`noteKey`/`cardId`/版本目录键稳定），不得用来承诺档案层兼容；
+- 反过来，旧版本若强行重写档案会丢掉 `noteId`，新代码再按新路径重算 `legacyKey` 就会键不匹配，属于数据损坏；
+- 发布说明必须写明：含 `noteId` 的档案只能由新版本读取，降级前先备份，禁止旧版本写入。
 
 ### 8.2 session 校验与统计（关闭 LV-E3-01，且不弱化既有测试）
 
@@ -329,8 +339,9 @@
 4. `io.scan()` → `append(journal, updated, data.documents, "relocate", op)` → `io.commit(data, next)`；
 5. `Object.assign(state, draft)` → `persistState()` → `io.finish()`；
 6. `io.commit` 之前失败不改档案；`io.commit` 之后 `persistState()` 失败按第 4 步失败语义 `block()`。
+7. **`relocate` 不得调用 `io.beginEdit`**（关闭 LV-E3-23）。`run()` 在 `storage-session.js:227` 为非草稿动作写 `storage-edit.json` 意图，重启时 `open()` 在 `:94-106` 会用 `save(edit.action, {}, edit.op)` 重放；`save()` 在 `:202-203` 要求 `io.scan()` 的 `parts` 与 `journal.parts` 完全相等，而恢复后 `documents` 已是新路径与新哈希，重放必然抛错并 `block()`，实例永久只读。因此 `relocate` 不写编辑意图；若在 `io.commit` 之前崩溃，文件可能已改而档案未前进，重启后按 2.4 的 B/C 组合重新预览接管即可。
 
-同样**不得在进入该事务之前修改任何会进入档案的 vault 文件**（笔记、字幕）：`run`/`relocate` 开头都会 `io.verify(journal)`，提前改会让它抛「清单或写入位置已变化，已暂停写入」。
+**不得在进入该事务之前修改任何会进入档案的 vault 文件**（笔记、字幕）。真实理由不是 `io.verify`（`storage-io.js:98-107` 只清点 `资料/学习记录` 的清单与分卷，不读笔记），而是 `io.scan()` 之后 `append()` 需要看到**最终**文件路径与哈希：提前改文件不会报错，但会让本次提交用旧内容生成 `file:` 记录，导致档案与磁盘不一致（关闭 LV-E3-28）。
 
 失败语义固定为：
 
@@ -404,6 +415,7 @@
 | 409 | recovery-ambiguous | 存在多个可能的对应笔记，请手动选择 |
 | 409 | recovery-unsupported-note | 这篇笔记不是当前版式，暂不能写入稳定身份 |
 | 409 | recovery-transcript-conflict | 字幕归属无法确认 |
+| 409 | recovery-transcript-conflict（跨盘） | 字幕与笔记不在同一卷，无法安全改名；保留字幕原名，只同步归属 |
 | 413 | request-too-large | 请求体过大 |
 | 415 | unsupported-media-type | 请求必须使用 application/json |
 | 500 | recovery-backup-failed | 恢复备份失败，未写入任何更改 |
@@ -431,12 +443,15 @@
 8. 恢复后 `membership` 通过：历史 session 路径属于 `pathHistory`；把任意 session 的 `notePath` 改成既非当前路径也不在历史中的值仍被拒绝（保持 `core/test/storage.test.js:185` 语义）。
 9. 恢复后重启：不重复恢复、不重复计分、索引与手册重建；再次预览 remaining 为 0。
 10. 空设备只复制 vault：从学习档案恢复后 `noteId`、`pathHistory`、卡片归属、历史 session 校验与当前路径一致。
-11. 学习档案保持 v2 版本号与记录类型；含 `noteId` / `pathHistory` 的记录可被新代码读写。旧版本代码在笔记未重命名前能正常读取新笔记（因为 `noteId === legacyKey`）；重命名后旧版本必须安全失败、不改写。
+11. 学习档案保持 v2 版本号与记录类型；含 `noteId` / `pathHistory` 的记录可被新代码读写。旧版本代码读取含 `noteId` 的档案必须 fail-closed（抛「学习档案内容或归属校验失败」且不写盘），与是否改名无关；`legacyKey` 的兼容收益只验证 `state.json` 侧 `noteKey`/`cardId`/版本目录键不变。
 12. 备份存在且包含 state、受影响笔记/字幕、档案清单与全部分卷；备份失败时没有任何写入。
 13. 第 2/3 步失败后重试落到矩阵 B/C 并成功；第 4 步失败进入 blocked，重启 adopt 后可重新扫描并完成，不重复计分。
 14. 预览/提交响应、日志、`usage.json` 不含手写区、个人回顾、Cookie、API Key。
 15. 恶意路径、符号链接、超出 preview 的 decision、重复目标全部拒绝；旧 `/api/notes/open`、`/api/queue/*`、`/api/scan` 不回归。
 16. `npm run check && npm test`、menubar 构建、隔离 `storage:preview` / `self-check` / `check-learning` 全过。
+17. 同一篇笔记连续移动 21 次以上：`pathHistory` 保留全部历史路径，第 1 次的 session 仍通过 `membership`，档案可正常读取与恢复（关闭 LV-E3-21）。
+18. `relocate` 不产生 `storage-edit.json`；在 `io.commit` 之前中断后重启，`open()` 不进入 blocked，重新预览落到矩阵 B/C 并完成（关闭 LV-E3-23）。
+19. 档案里已存在 `digest(operationId)` 时重复提交返回 `repeated`；换 `previewId` 重放同一 decisions 返回 `recovery-not-missing`（关闭 LV-E3-24、LV-E3-27）。
 
 ## 15. 评审记录
 
@@ -447,7 +462,8 @@
 | — | 2026-12-16 | 自查 | 本文件 v3 @ `1a4a898` | 未出 verdict，被 v4 取代 | v3 的 2.1 用随机 noteId，会让旧版本升级后立刻读不到新笔记；改为默认 `legacyKey` |
 | — | 2026-12-16 | 自查 | 本文件 v4 @ `9c791c9` | 未出 verdict，被 v5 取代 | v4 的 9.2 先改笔记再进 `storageSession.run`，会被 `io.verify(journal)` 拒绝；改为文件改动必须在事务 `task` 内 |
 | — | 2026-12-16 | 自查 | 本文件 v5 @ `3ed18eb` | 未出 verdict，被 v6 取代 | 普通 `save()` 在 `:202-203` 要求扫描结果与清单完全相等，恢复必然不相等；改为专用 `relocate` 分支 |
-| 第 2 轮 | 待填 | Lane V | 本文件 v6 | 待评审 | — |
+| 第 2 轮 | 2026-12-16 | Lane V | 本文件 v6 @ `3d9faaf` | NEEDS_REVISION | LV-E3-21～22（high）、23～26（medium）、27～31（low）；无 blocker |
+| 第 3 轮 | 待填 | Lane V | 本文件 v7 | 待评审 | — |
 
 第 1 轮 11 条已全部处理：
 
@@ -471,4 +487,5 @@
 - 旧格式笔记只预览不提交；提交返回 `recovery-unsupported-note`。
 - 独立备份包含 `资料/学习记录/` 清单与全部分卷。
 - 字幕只同步归属与匹配文件名，`exclusive: true` 不覆盖；不删除旧字幕，不改写用户正文双链。
-- 旧版本读取含 `noteId` 的新档案必须 fail-closed；发布说明需提示先升级。
+- 旧版本读取含 `noteId` 的新档案必须 fail-closed，且与是否改名无关；`legacyKey` 只保证 `state.json` 侧 `noteKey`/`cardId` 稳定；发布说明需提示先升级再读、降级前先备份。
+- `pathHistory` 不淘汰，不设硬上限；`relocate` 不写 `storage-edit.json`，崩溃后重新预览接管。
