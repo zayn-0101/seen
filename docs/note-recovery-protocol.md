@@ -1,6 +1,6 @@
-# E3 · Obsidian 外部重命名/移动安全恢复协议（v2 草案）
+# E3 · Obsidian 外部重命名/移动安全恢复协议（v3 草案）
 
-状态：草案 v2，已按第 1 轮评审 LV-E3-01～LV-E3-11 修订，待第 2 轮独立只读评审。评审通过前不得实现、不得改动任何持久化字节。
+状态：草案 v3，已按第 1 轮评审 LV-E3-01～LV-E3-11 修订，并修正 v2 自查发现的 session 校验弱化问题，待第 2 轮独立只读评审。评审通过前不得实现、不得改动任何持久化字节。
 
 ## 0. 范围与非目标
 
@@ -11,7 +11,7 @@
 - 必须由用户主动触发，先只读预览，再逐条显式确认；不得在启动、轮询或后台任务中自动改路径。
 - 严禁仅凭 `bvid` / `videoId` / 标题自动改路径；同源多篇、复制副本、标题相同都必须进入人工选择。
 - 匹配优先级固定为：`noteId + 来源身份` → `唯一来源 + 分P + 摘要` → `人工选择`。前两级只是预览建议，提交仍必须逐条确认。
-- 确认后同步笔记路径、笔记内稳定身份、字幕归属、学习档案、卡片/历史 session 引用、索引和派生页。
+- 确认后同步笔记路径、笔记内稳定身份、字幕归属、学习档案、卡片引用、索引和派生页。
 - 预览不写盘、不调用模型、不把笔记正文或手写区放进响应或日志。
 - 不做批量自动迁移；不清理旧版本、旧字幕或旧文件。
 
@@ -26,13 +26,13 @@
 ## 1. 必须保持的不变量
 
 1. **用户原文不被覆盖**：只允许在 `seen-meta` 中补 `noteId`，以及同步字幕 frontmatter 的 `notePath`。正文、手写区、个人回顾必须逐字节不变；写入前后比较手写区，任何差异都中止。
-2. **历史事件不被改写**：卡片评分与复习 session 的 `at` / `rating` / `cardId` 内容不变；恢复只更新可派生的路径引用，不重排、不重算、不补写事件。
+2. **历史事件不被改写**：卡片评分与复习 session 的 `cardId` / `notePath` / `at` / `rating` 字节不变；不重排、不重算、不补写事件、不改写历史路径。
 3. **身份稳定**：有合法 `noteId` 的笔记在移动前后得到同一个 `noteKey`、同一组 `cardId`、同一个版本目录键。
 4. **无自动选择**：即使预览命中 `noteId + 来源身份`，提交请求仍必须携带该条 decision 和 `confirmed: true`。
 5. **先备份后写入**：备份失败时不写任何笔记、字幕、状态或档案。
 6. **预览结果可失效**：预览后状态或文件发生变化，提交必须拒绝并要求重新预览。
 7. **单实例、单写入者**：恢复不绕过实例锁、学习档案写入权或 TCC 访问保护。
-8. **不升档案版本**：本协议不修改 `清单.md` 的版本号，不新增记录类型；只允许新增一个可选字段（见第 8 节）。
+8. **不升档案版本**：本协议不修改 `清单.md` 的版本号，不新增记录类型；只允许在 note 记录中新增两个可选字段（见第 8 节）。
 
 ## 2. 稳定身份 `noteId`
 
@@ -72,6 +72,17 @@
 组合 B/C 正是“上一次提交只完成了一半”的可重入路径：无论先写笔记还是先写状态，下一次预览都会落到 B 或 C 并继续，不会因为“双方必须都为空”而卡死。
 
 `noteId` 唯一性只约束**不同逻辑笔记**：允许登记行与它自己的 `state.removed` 副本、以及本次配对的目标笔记共享同一 `noteId`；只有多个独立文件或多个独立登记行主张同一 `noteId` 时才报 `recovery-note-id-conflict`（关闭 LV-E3-07）。
+
+### 2.5 路径历史 `pathHistory`（v3 新增，修正 v2 的弱化风险）
+
+学习档案的历史 session 必须保留当时的 `notePath`，不能改写；但校验又必须能区分“合法的旧路径”和“写错的路径”。因此 note 记录新增可选字段 `pathHistory`：
+
+- 类型为字符串数组，元素必须是笔记根下的安全相对路径（与 `notePath` 同规则），去重、按时间顺序追加，上限 20 条；
+- 新笔记初始为空数组或不写该字段；
+- 每次确认恢复时，把 `previousPath` 追加到 `pathHistory`（若已存在则移到末尾），并随 note 记录一起提交；
+- 旧记录没有该字段时按空数组处理。
+
+`pathHistory` 是**校验白名单**，不是显示数据：它只用于证明某条历史 session 的旧路径确实属于这篇笔记，不参与搜索、索引或 UI。
 
 ## 3. 候选发现
 
@@ -224,16 +235,19 @@
 
 | 位置 | 变更 |
 |---|---|
-| `state.subjects[subject].videos[]` | `notePath = newPath`；写入 `noteId`；`transcriptPath` 如字幕同步则更新 |
-| `state.removed` | 键从 `oldPath` 移到 `newPath`；对象内 `notePath` 与 `transcriptPath` 同步更新，无字幕时 `transcriptPath` 置空 |
+| `state.subjects[subject].videos[]` | `notePath = newPath`；写入 `noteId`；`pathHistory` 追加 `oldPath`；`transcriptPath` 如字幕同步则更新 |
+| `state.removed` | 键从 `oldPath` 移到 `newPath`；对象内 `notePath`、`pathHistory`、`transcriptPath` 同步更新，无字幕时 `transcriptPath` 置空 |
 | `state.seen` | 所有 `entry.notePath === oldPath` 的条目更新为 `newPath` |
 | `state.kept` | 键从 `oldPath` 移到 `newPath` |
 | `state.learning.current` | 等于 `oldPath` 时更新为 `newPath`；不再存在时清空 |
 | `state.learning.notes` | 键不变（`noteKey` 稳定）；条目内 `notePath` 更新 |
 | `state.learning.cards` | 所有 `notePath === oldPath` 的卡片条目更新为 `newPath`；`cardId` 不变 |
-| `state.learning.sessions` | **不改写历史记录**；读取与恢复时按 8.2 从 `cardId` 派生当前路径 |
+| `state.learning.sessions` | **不改写**：`cardId` / `notePath` / `at` / `rating` 全部保持原字节 |
 | 字幕 frontmatter | `notePath` 更新为 `newPath`；文件名与笔记名不一致时用 `safeRename({ exclusive: true })` 移到匹配名 |
 | 笔记 `seen-meta` | 按 2.4 补 `noteId`，不碰正文与手写区 |
+| 学习档案 note 记录 | 键（`noteKey`）不变；`fields` 增加 `noteId` 与 `pathHistory`，其余字段不变 |
+| 学习档案 card 记录 | 键（`cardId`）不变；`progress.notePath` 更新为 `newPath` |
+| 学习档案 session 记录 | **不写、不删、不改** |
 | 版本目录 | `noteKey` 不变，因此不迁移、不重命名 |
 | 生成页/索引 | 提交成功后调用 `rebuildKnowledgePages` 重建 |
 
@@ -247,32 +261,37 @@
 
 ## 8. 学习档案兼容（保持 v2，不升版本）
 
-### 8.1 为什么不升 v3（关闭 LV-E3-08）
+### 8.1 为什么只加可选字段（关闭 LV-E3-08）
 
 `docs/contracts.md` 的 F02 冻结了“保留 v2 格式不升版本”，`docs/obsidian-storage-plan.md:84` 也要求旧文件首次迁移逐字节不变。因此本协议**不升 `清单.md` 版本、不新增记录类型**，只做两处 v2 内允许的扩展：
 
-1. `rowFields` 增加可选 `noteId`（64 位小写 hex），`validateField` 增加对应校验；旧记录没有该字段仍可读取。
-2. session 记录不再被当作路径事实：读取与恢复时由 `cardId` 派生当前 `notePath`，存档里的旧路径保持原样、永不改写。
+1. `rowFields` 增加可选 `noteId`（64 位小写 hex）与 `pathHistory`（安全相对路径数组，≤20，去重）；`validateField` 增加对应校验；旧记录没有这两个字段仍可读取。
+2. session 记录保持原字节，只把“校验依据”从“必须等于当前路径”改为“等于当前路径，或属于该笔记的 `pathHistory`”。
 
-实现阶段需在 `docs/contracts.md` 追加 F06（E3 条款），内容为：`noteId` 为可选字段；session 的 `notePath` 为历史值，恢复时以 `cardId -> noteId -> 当前 row.notePath` 派生；旧版本读取含 `noteId` 的新档案时必须以校验失败安全退出，不得静默改写或降级。
+契约补充在实现阶段写入 `docs/contracts.md` 的 F06（E3 追加条款），内容为：`noteId` 与 `pathHistory` 为可选字段；session 的 `notePath` 为历史值，永不改写；校验按 8.2；旧版本读取含 `noteId` 的新档案时必须以校验失败安全退出，不得静默改写或降级。
 
 旧版本（不认识 `noteId`）读到新笔记档案时，`noteKey` 会与记录键不符并抛「学习档案内容或归属校验失败」，属于 fail-closed，不会破坏数据；文档需提示“先升级再读取”。
 
-### 8.2 session 路径派生（关闭 LV-E3-01）
+### 8.2 session 校验与统计（关闭 LV-E3-01，且不弱化既有测试）
 
-- 存档中的 `session:<ordinal>` 记录保持 `{ cardId, notePath, at, rating }` 原样，永不 replace、永不 remove。
-- `restoreEntries` 重建 `state.learning.sessions` 时，`notePath` 取 `cards.get(cardId)`（即当前 row 的路径）；取不到时保留存档值。
-- `membership` 对 session 只校验 `cards.has(cardId)`，不再要求 `session.notePath === 当前路径`。
-- 深比较前，把存档 session 的 `notePath` 归一为 `cards.get(cardId)`，再与 `records(state, …)` 比较；这样移动后不会因为历史路径而失败。
-- `storage-preview` 的归属矛盾判定同步改为按 `cardId` 判定，不再因历史路径报警。
+**不采用**“session 只校验 `cards.has(cardId)`”或“恢复时把 session.notePath 改写成当前路径”的方案：前者会让 `core/test/storage.test.js:185`（把 `sessions[0].notePath` 改成「别的笔记」应被拒绝）失效，属于弱化测试；后者会改写历史事件字节，违反不变量 2。
 
-因此：移动后不产生任何档案写入即可恢复读取；`learning.js` 的周/月统计仍按当前路径归属，不会丢统计。
+固定方案：
+
+- 存档中的 `session:<ordinal>` 记录保持 `{ cardId, notePath, at, rating }` 原样，永不 replace、永不 remove、永不派生改写。
+- `membership` 对每条 session：先要求 `cards.has(session.cardId)`；再要求 `session.notePath === cards.get(session.cardId)` **或** `session.notePath` 属于该卡片所属笔记的 `pathHistory`。
+- `pathHistory` 从当前 `rows` 的 note 字段读取，因此空设备只复制 vault 时同样可用。
+- `storage.test.js:185` 的「别的笔记」既不是当前路径也不在历史中，仍然失败。
+- `learning.js` 的周/月/年统计（`recap` 的 `attempts` 过滤）改为：优先用 `learning.cards[cardId].notePath` 解析当前归属，缺失时回退 `session.notePath`；不再直接用 session 路径与历史行全等匹配。
+- `storage-preview` 的归属矛盾判定同样改为按 `cardId` + `pathHistory` 判定；合法历史路径不再报 orphan。
+
+因此移动后：存档零写入即可继续读取；`state.learning.sessions` 保留历史路径；统计、预览、空设备恢复都按卡片归属解析，不丢数据、不误报。
 
 ### 8.3 写入与写入权
 
-- `relocate` 是新的 action，但只产生现有 v2 记录类型的 `put`（`note:<key>` 的 `noteId` 字段、`card:<cardId>` 的 `notePath`、`library:` 的 `current`）。
+- `relocate` 是新的 action，但只产生现有 v2 记录类型的 `put`：`note:<key>` 的 `noteId` / `pathHistory` / `notePath`，`card:<cardId>` 的 `notePath`，`library:` 的 `current`。
 - 写入仍只经 `storageSession.run` 的短提交段；`reader`、`blocked` 或无写入权时提交返回 `recovery-writer-required` 或 `recovery-read-only`。
-- 空设备恢复只依赖档案：`noteId` 来自 `note` 记录，卡片与 session 归属按 8.2 派生，不需要旧 `state.json`。
+- 空设备恢复只依赖档案：`noteId` 与 `pathHistory` 来自 note 记录，卡片归属按 8.2 解析，不需要旧 `state.json`。
 
 ## 9. 备份、写入顺序与幂等
 
@@ -391,33 +410,35 @@
 4. 同源多篇、复制副本、标题相同、摘要不同时只能 manual，不能自动建议为 high/likely。
 5. 身份接管矩阵 A/B/C/D 各有测试；B 的 `N !== L` 与 D 的 `R !== N` 返回 `recovery-note-id-conflict`；removed 副本不触发重复冲突。
 6. 预览在 `storage-unregistered` 只读状态可用，且不写 state、不写档案、不写日志内容、不调用模型。
-7. 提交后 `state.subjects`、`removed`（含 `transcriptPath`）、`seen`、`kept`、`learning.current`、`learning.notes/cards`、字幕 frontmatter 全部同步；session 存档字节不变，`at`/`rating`/`cardId` 不变。
-8. 提交后重启：不重复恢复、不重复计分、索引与手册重建；再次预览 remaining 为 0。
-9. 空设备只复制 vault：从学习档案恢复后 `noteId`、卡片归属、session 归属（派生路径）与当前路径一致。
-10. 学习档案保持 v2 版本号与记录类型；含 `noteId` 的记录可被新代码读写；模拟旧代码读到新记录时安全失败、不改写。
-11. 备份存在且包含 state、受影响笔记/字幕、档案清单与全部分卷；备份失败时没有任何写入。
-12. 第 2/3 步失败后重试落到矩阵 B/C 并成功；第 4 步失败进入 blocked，重启 adopt 后可重新扫描并完成，不重复计分。
-13. 预览/提交响应、日志、`usage.json` 不含手写区、个人回顾、Cookie、API Key。
-14. 恶意路径、符号链接、超出 preview 的 decision、重复目标全部拒绝；旧 `/api/notes/open`、`/api/queue/*`、`/api/scan` 不回归。
-15. `npm run check && npm test`、menubar 构建、隔离 `storage:preview` / `self-check` / `check-learning` 全过。
+7. 提交后 `state.subjects`、`removed`（含 `transcriptPath`）、`seen`、`kept`、`learning.current`、`learning.notes/cards`、字幕 frontmatter 全部同步；session 存档字节不变，`at`/`rating`/`cardId`/`notePath` 不变。
+8. 恢复后 `membership` 通过：历史 session 路径属于 `pathHistory`；把任意 session 的 `notePath` 改成既非当前路径也不在历史中的值仍被拒绝（保持 `core/test/storage.test.js:185` 语义）。
+9. 恢复后重启：不重复恢复、不重复计分、索引与手册重建；再次预览 remaining 为 0。
+10. 空设备只复制 vault：从学习档案恢复后 `noteId`、`pathHistory`、卡片归属、历史 session 校验与当前路径一致。
+11. 学习档案保持 v2 版本号与记录类型；含 `noteId` / `pathHistory` 的记录可被新代码读写；模拟旧代码读到新记录时安全失败、不改写。
+12. 备份存在且包含 state、受影响笔记/字幕、档案清单与全部分卷；备份失败时没有任何写入。
+13. 第 2/3 步失败后重试落到矩阵 B/C 并成功；第 4 步失败进入 blocked，重启 adopt 后可重新扫描并完成，不重复计分。
+14. 预览/提交响应、日志、`usage.json` 不含手写区、个人回顾、Cookie、API Key。
+15. 恶意路径、符号链接、超出 preview 的 decision、重复目标全部拒绝；旧 `/api/notes/open`、`/api/queue/*`、`/api/scan` 不回归。
+16. `npm run check && npm test`、menubar 构建、隔离 `storage:preview` / `self-check` / `check-learning` 全过。
 
 ## 15. 评审记录
 
 | 轮次 | 日期 | 评审人 | 对象 | 结论 | 阻断项 |
 |---|---|---|---|---|---|
 | 第 1 轮 | 2026-12-16 | Lane V | 本文件 v1 @ `d3de2c7` | NEEDS_REVISION | LV-E3-01～03（blocker）、04～08（high）、09～11（low/medium） |
-| 第 2 轮 | 待填 | Lane V | 本文件 v2 | 待评审 | — |
+| — | 2026-12-16 | 自查 | 本文件 v2 @ `0e32a3b` | 未出 verdict，被 v3 取代 | v2 的 8.2 会弱化 `storage.test.js:185`，改为 `pathHistory` 白名单 |
+| 第 2 轮 | 待填 | Lane V | 本文件 v3 | 待评审 | — |
 
 第 1 轮 11 条已全部处理：
 
-- LV-E3-01 → 8.2 改为 session 路径派生，不改写存档。
+- LV-E3-01 → 8.2 改为 `pathHistory` 白名单校验，session 原字节保留，不改写也不放宽为仅 `cardId`。
 - LV-E3-02 → 2.4 身份接管矩阵 A/B/C/D，补可重入路径。
 - LV-E3-03 → 7 同步表补 `learning.current`。
 - LV-E3-04 → 9.2 明确档案优先、失败后重启 adopt，禁止直接重试。
 - LV-E3-05 → 7 与 9.2 要求 `safeRename({ exclusive: true })`。
 - LV-E3-06 → 7 同步 `removed.transcriptPath`。
 - LV-E3-07 → 2.4 唯一性只约束不同逻辑笔记。
-- LV-E3-08 → 8.1 不升版本，仅加可选字段，并追加 F06 契约条款。
+- LV-E3-08 → 8.1 不升版本，仅加 `noteId` / `pathHistory` 两个可选字段，并追加 F06 契约条款。
 - LV-E3-09 → 5.1 定义 `operationId` 与 `requestFor("relocate")`。
 - LV-E3-10 → 3.2 改为 `resolveVaultPath`。
 - LV-E3-11 → 删除开放问题；旧格式不支持、备份含学习记录、不升 v3 均已定稿。
@@ -426,7 +447,7 @@
 
 - 采用稳定 `noteId` 作为 `noteKey` 首选；旧笔记首次恢复时固化 `legacyKey`，不做批量迁移。
 - 预览只读，提交必须逐条显式确认；不提供一键恢复。
-- 学习档案保持 v2：新增可选 `noteId` 字段，session 路径在读取时派生，不升版本、不改记录类型。
+- 学习档案保持 v2：新增可选 `noteId` / `pathHistory` 字段；session 字节不改写，校验按历史白名单；不升版本、不改记录类型。
 - 旧格式笔记只预览不提交；提交返回 `recovery-unsupported-note`。
 - 独立备份包含 `资料/学习记录/` 清单与全部分卷。
 - 字幕只同步归属与匹配文件名，`exclusive: true` 不覆盖；不删除旧字幕，不改写用户正文双链。
