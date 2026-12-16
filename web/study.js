@@ -1017,3 +1017,264 @@ export function mount({
   // 首次读取卡片前先完成本轮临时复测清理，避免刷新瞬间显示上一轮的题。
   return initialRetestClear.then(() => route())
 }
+
+export const COLLECTION_IMPORT_STATUS_TEXT = Object.freeze({
+  new: '待导入',
+  collected: '已收录',
+  removed: '已移出',
+  queued: '队列中',
+  duplicate: '重复',
+  unavailable: '不可用',
+})
+
+export function collectionImportStatusText(status) {
+  return COLLECTION_IMPORT_STATUS_TEXT[status] || String(status || '未知')
+}
+
+export function collectionImportDuration(seconds) {
+  if (seconds === null || seconds === undefined || seconds === '') return '—'
+  const total = Number(seconds)
+  if (!Number.isFinite(total) || total < 0) return '—'
+  const whole = Math.floor(total)
+  return String(Math.floor(whole / 60)).padStart(2, '0') + ':' + String(whole % 60).padStart(2, '0')
+}
+
+const COLLECTION_TASK_STATE_TEXT = {
+  queued: '排队中',
+  preparing: '准备中',
+  'ready-to-commit': '待提交',
+  committing: '提交中',
+  committed: '已完成',
+  unchanged: '无变化',
+  cancelled: '已取消',
+  failed: '失败',
+  partial: '部分完成 · 请核对',
+  'recovery-required': '需要恢复 · 请勿重试',
+}
+
+export function mountCollectionImport({ api, el, showToast = () => {}, state = {} } = {}) {
+  const root = document.getElementById('collectionImport')
+  if (!root) return { refresh() {} }
+  const readOnly = () => Boolean(state.snapshot?.status?.readOnly)
+  const messageOf = (error) => String(error?.message || error || '合集导入暂时不可用，请稍后重试')
+  let preview = null
+  let selected = new Set()
+  let accepted = []
+  let remaining = []
+  let taskStates = new Map()
+  let busy = false
+  let notice = ''
+  let noticeIsError = false
+  let stopped = null
+
+  function buttonNode(text, className, handler) {
+    const node = el('button', 'button text-button ' + className, text)
+    node.type = 'button'
+    node.addEventListener('click', handler)
+    return node
+  }
+
+  async function previewCollection() {
+    if (busy || readOnly()) return
+    const input = document.getElementById('manualUrl')
+    const url = String(input?.value || '').trim()
+    busy = true
+    notice = '正在读取合集信息…'
+    noticeIsError = false
+    render()
+    try {
+      const data = await api('/api/collection/preview', { method: 'POST', body: JSON.stringify({ url }) })
+      preview = data
+      selected = new Set()
+      accepted = []
+      remaining = []
+      taskStates = new Map()
+      stopped = null
+      notice = ''
+    } catch (error) {
+      preview = null
+      notice = messageOf(error)
+      noticeIsError = true
+    } finally {
+      busy = false
+      render()
+    }
+  }
+
+  async function loadPage(page) {
+    if (busy || !preview) return
+    busy = true
+    notice = '正在读取第 ' + page + ' 页…'
+    noticeIsError = false
+    render()
+    try {
+      const query = '?page=' + encodeURIComponent(String(page)) + '&pageSize=' + encodeURIComponent(String(preview.pageSize || 20))
+      preview = await api('/api/collection/preview/' + encodeURIComponent(preview.previewId) + query)
+      notice = ''
+    } catch (error) {
+      notice = messageOf(error)
+      noticeIsError = true
+    } finally {
+      busy = false
+      render()
+    }
+  }
+
+  async function enqueueIndexes(indexes) {
+    if (busy || !preview) return
+    if (indexes.length > 20) {
+      notice = '本批最多导入 20 条，请减少选择。'
+      noticeIsError = true
+      render()
+      return
+    }
+    busy = true
+    notice = '正在导入所选…'
+    noticeIsError = false
+    render()
+    try {
+      const data = await api('/api/collection/enqueue', {
+        method: 'POST',
+        body: JSON.stringify({ previewId: preview.previewId, indexes }),
+      })
+      if (Array.isArray(data.accepted)) accepted.push(...data.accepted)
+      remaining = Array.isArray(data.remainingIndexes) ? data.remainingIndexes.slice() : []
+      stopped = data.stopped || null
+      if (stopped === 'queue-full') notice = '队列已满，已入队 ' + accepted.length + ' 条，可稍后继续'
+      else notice = '已入队 ' + accepted.length + ' 条'
+      noticeIsError = false
+      selected = new Set()
+    } catch (error) {
+      notice = messageOf(error)
+      noticeIsError = true
+    } finally {
+      busy = false
+      render()
+    }
+  }
+
+  function stopContinue() {
+    remaining = []
+    stopped = null
+    notice = '已停止继续，已接受的任务不受影响。'
+    noticeIsError = false
+    render()
+  }
+
+  function render() {
+    root.hidden = readOnly()
+    root.replaceChildren()
+    if (root.hidden) return
+
+    const head = el('div', 'collection-import-head')
+    head.append(el('strong', 'collection-import-title', '合集导入'))
+    head.append(el('span', 'hint', 'B 站同 BV 多 P 或 YouTube 播放列表：先预览，再选择要导入的条目。'))
+    const start = buttonNode('合集导入', 'collection-import-start', previewCollection)
+    start.disabled = busy
+    head.append(start)
+    root.append(head)
+    root.append(el('p', 'hint collection-import-lead', '预览只读取合集目录，不修改笔记。'))
+    const message = el('p', 'collection-import-message' + (noticeIsError ? ' error' : ''), notice)
+    message.setAttribute('role', 'status')
+    root.append(message)
+    if (!preview) return
+
+    const summary = el('div', 'collection-import-summary')
+    summary.append(el('strong', 'collection-import-title', preview.title || '未命名合集'))
+    summary.append(el('span', 'collection-import-total', '共 ' + preview.total + ' 条'))
+    summary.append(el('span', 'collection-import-page-info', '第 ' + preview.page + ' / ' + preview.totalPages + ' 页'))
+    const previous = buttonNode('上一页', 'collection-import-prev', () => loadPage(preview.page - 1))
+    previous.disabled = busy || preview.page <= 1
+    const next = buttonNode('下一页', 'collection-import-next', () => loadPage(preview.page + 1))
+    next.disabled = busy || preview.page >= preview.totalPages
+    summary.append(previous, next)
+    root.append(summary)
+
+    const list = el('ul', 'collection-import-list')
+    for (const item of Array.isArray(preview.items) ? preview.items : []) {
+      const line = el('li', 'collection-import-item')
+      line.setAttribute('data-index', String(item.index))
+      line.setAttribute('data-status', String(item.status || ''))
+      const checkbox = el('input', 'collection-import-check')
+      checkbox.type = 'checkbox'
+      checkbox.value = String(item.index)
+      checkbox.checked = selected.has(item.index)
+      const selectable = item.status === 'new'
+      checkbox.disabled = !selectable || busy
+      checkbox.setAttribute('aria-label', '选择第 ' + item.index + ' 项：' + (item.title || ''))
+      checkbox.addEventListener('change', () => {
+        if (!selectable) {
+          checkbox.checked = false
+          return
+        }
+        if (checkbox.checked) selected.add(item.index)
+        else selected.delete(item.index)
+        render()
+      })
+      line.append(checkbox)
+      const main = el('div', 'collection-import-item-main')
+      main.append(el('span', 'collection-import-item-index', '第 ' + item.index + ' 项'))
+      main.append(el('strong', 'collection-import-item-title', item.title || ''))
+      main.append(el('span', 'collection-import-item-status', collectionImportStatusText(item.status)))
+      main.append(el('span', 'collection-import-item-duration', '时长：' + collectionImportDuration(item.durationSec)))
+      if (item.duplicateOf !== undefined) main.append(el('span', 'collection-import-item-note', '重复第 ' + item.duplicateOf + ' 项'))
+      line.append(main)
+      list.append(line)
+    }
+    root.append(list)
+
+    const actions = el('div', 'collection-import-actions')
+    const submit = buttonNode('导入所选', 'collection-import-submit', () => enqueueIndexes([...selected].sort((a, b) => a - b)))
+    submit.disabled = busy || selected.size === 0 || selected.size > 20
+    actions.append(submit)
+    actions.append(el('span', 'collection-import-selection', '已选 ' + selected.size + ' / 20 条'))
+    if (selected.size > 20) actions.append(el('span', 'collection-import-warning', '本批最多导入 20 条，请减少选择。'))
+    root.append(actions)
+
+    if (accepted.length) {
+      const block = el('div', 'collection-import-accepted-block')
+      block.append(el('h4', 'collection-import-accepted-title', '已接受的任务'))
+      const acceptedList = el('ul', 'collection-import-accepted')
+      for (const item of accepted) {
+        const row = el('li', 'collection-import-accepted-item')
+        row.append(el('code', 'collection-import-task-id', item.taskId || ''))
+        const info = taskStates.get(item.taskId) || {}
+        const stateText = info.state ? ' · ' + (COLLECTION_TASK_STATE_TEXT[info.state] || info.state) : ''
+        const messageText = info.message ? ' · ' + info.message : ''
+        const entry = buttonNode('查看任务状态' + stateText + messageText, 'collection-import-task-entry', async () => {
+          try {
+            const data = await api('/api/tasks/' + encodeURIComponent(item.taskId))
+            const task = data.task || data || {}
+            taskStates.set(item.taskId, { state: task.state || '', message: task.message || '' })
+          } catch (error) {
+            taskStates.set(item.taskId, { state: 'failed', message: messageOf(error) })
+          }
+          render()
+        })
+        entry.setAttribute('data-task-id', item.taskId || '')
+        entry.setAttribute('aria-label', '查看任务 ' + (item.taskId || '') + ' 状态')
+        row.append(entry)
+        acceptedList.append(row)
+      }
+      block.append(acceptedList)
+      root.append(block)
+    }
+
+    if (remaining.length) {
+      const box = el('div', 'collection-import-remaining')
+      if (stopped === 'queue-full') box.append(el('p', 'collection-import-queue-full', '队列已满，已入队 ' + accepted.length + ' 条，可稍后继续'))
+      box.append(el('p', 'collection-import-remaining-info', '还有 ' + remaining.length + ' 条未入队。'))
+      const tools = el('div', 'collection-import-continue-row')
+      const continueButton = buttonNode('继续导入剩余（' + remaining.length + '）', 'collection-import-continue', () => enqueueIndexes(remaining.slice()))
+      continueButton.disabled = busy
+      const stopButton = buttonNode('停止继续', 'collection-import-stop', stopContinue)
+      stopButton.disabled = busy
+      tools.append(continueButton, stopButton)
+      box.append(tools)
+      root.append(box)
+    }
+  }
+
+  render()
+  return { refresh() { render() } }
+}

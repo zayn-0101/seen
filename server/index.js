@@ -646,6 +646,44 @@ const KNOWLEDGE_DIFF_STATUS = new Map([
   ['knowledge-diff-invalid-json', 409], ['knowledge-diff-report-conflict', 409],
   ['knowledge-diff-model-failed', 502], ['knowledge-diff-write-failed', 500],
 ])
+const COLLECTION_ERROR_STATUS = new Map([
+  ['invalid-input', 400], ['invalid-page', 400], ['invalid-index', 400], ['invalid-json', 400], ['invalid-json-object', 400],
+  ['invalid-request-host', 403], ['untrusted-request-host', 403], ['cross-site-request', 403],
+  ['not-a-collection', 409], ['collection-too-large', 409], ['collection-preview-expired', 409],
+  ['collection-entry-unavailable', 409], ['read-only', 409], ['request-too-large', 413],
+  ['unsupported-media-type', 415], ['collection-not-found', 404], ['collection-fetch-failed', 502],
+  ['collection-internal', 500],
+])
+const COLLECTION_VALIDATION_ERROR_CODES = new Map([
+  ['无效的请求地址', 'invalid-request-host'], ['请求地址不受信任', 'untrusted-request-host'],
+  ['不允许跨站访问', 'cross-site-request'], ['请求必须使用 application/json', 'unsupported-media-type'],
+])
+const COLLECTION_BODY_ERRORS = new Map([
+  ['请求体过大', [413, 'request-too-large']],
+  ['请求内容不是有效的 JSON', [400, 'invalid-json']],
+  ['请求内容必须是 JSON 对象', [400, 'invalid-json-object']],
+])
+const COLLECTION_INTERNAL_MESSAGE = '合集导入暂时不可用，请稍后重试'
+
+function collectionHttpError(res, status, code, message) {
+  return json(res, status, { ok: false, code, message, error: message })
+}
+
+function collectionBodyError(res, error) {
+  const known = COLLECTION_BODY_ERRORS.get(String(error?.message || ''))
+  if (!known) return collectionHttpError(res, 500, 'collection-internal', COLLECTION_INTERNAL_MESSAGE)
+  return collectionHttpError(res, known[0], known[1], error.message)
+}
+
+function collectionResultResponse(res, result, successStatus) {
+  if (!result || result.ok !== true) {
+    const code = typeof result?.code === 'string' ? result.code : 'collection-internal'
+    const status = COLLECTION_ERROR_STATUS.get(code) || 500
+    const message = typeof result?.message === 'string' && result.message ? result.message : COLLECTION_INTERNAL_MESSAGE
+    return json(res, status, { ...(result || {}), ok: false, code, message, error: message })
+  }
+  return json(res, successStatus, result)
+}
 
 function normalizeOpenNoteTarget(raw) {
   if (typeof raw !== 'string') return null
@@ -795,13 +833,65 @@ async function serveStatic(res, { pathname, searchParams }) {
   }
 }
 
+async function handleCollectionApi(req, res, url) {
+  const pathname = url.pathname
+  try {
+    if (pathname === '/api/collection/preview') {
+      if (req.method !== 'POST') return collectionHttpError(res, 404, 'collection-not-found', '没有这个合集接口')
+      let body
+      try {
+        body = await readBody(req)
+      } catch (error) {
+        return collectionBodyError(res, error)
+      }
+      const result = await engine.collectionPreview(body)
+      return collectionResultResponse(res, result, 200)
+    }
+    if (pathname.startsWith('/api/collection/preview/')) {
+      if (req.method !== 'GET') return collectionHttpError(res, 404, 'collection-not-found', '没有这个合集接口')
+      const previewId = pathname.slice('/api/collection/preview/'.length)
+      if (!previewId || previewId.includes('/')) return collectionHttpError(res, 404, 'collection-not-found', '没有这个合集接口')
+      const result = await engine.collectionPreviewPage({
+        previewId,
+        page: url.searchParams.get('page'),
+        pageSize: url.searchParams.get('pageSize'),
+      })
+      return collectionResultResponse(res, result, 200)
+    }
+    if (pathname === '/api/collection/enqueue') {
+      if (req.method !== 'POST') return collectionHttpError(res, 404, 'collection-not-found', '没有这个合集接口')
+      let body
+      try {
+        body = await readBody(req)
+      } catch (error) {
+        return collectionBodyError(res, error)
+      }
+      const result = await engine.collectionEnqueue(body)
+      return collectionResultResponse(res, result, 202)
+    }
+    return collectionHttpError(res, 404, 'collection-not-found', '没有这个合集接口')
+  } catch (error) {
+    console.error('collection request failed:', error)
+    return collectionHttpError(res, 500, 'collection-internal', COLLECTION_INTERNAL_MESSAGE)
+  }
+}
+
 const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url || '/', 'http://' + hostForUrl(HOST) + ':' + PORT)
     const pathname = url.pathname
     if (pathname.startsWith('/api/')) {
+      const isCollectionApi = pathname === '/api/collection' || pathname.startsWith('/api/collection/')
       const problem = validateApiRequest(req)
-      if (problem) return json(res, problem.status, { ok: false, error: problem.error })
+      if (problem) {
+        if (isCollectionApi) {
+          const code = COLLECTION_VALIDATION_ERROR_CODES.get(problem.error)
+          if (code) return collectionHttpError(res, problem.status, code, problem.error)
+          return collectionHttpError(res, 500, 'collection-internal', COLLECTION_INTERNAL_MESSAGE)
+        }
+        return json(res, problem.status, { ok: false, error: problem.error })
+      }
+      if (isCollectionApi) return await handleCollectionApi(req, res, url)
       if (pathname === '/api/knowledge-diff' && req.method === 'POST') {
         if (engine.isReadOnly()) {
           const message = engine.getConfig().readOnlyMessage

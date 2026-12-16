@@ -24,6 +24,7 @@ const state = {
 }
 
 const busyState = { scan: 0, refresh: false }
+let collectionImportUi = null
 
 const CONTENT_TYPE_OPTIONS = [
   { id: 'tutorial', label: '教程' },
@@ -216,6 +217,7 @@ function refreshControlStates() {
   if (hint) hint.textContent = readonly
     ? '当前只能浏览，收录和修改设置已暂停。'
     : '支持 B 站、YouTube 和抖音精选页，每行一个链接。'
+  collectionImportUi?.refresh?.()
   renderToggle()
   if (modelLoaded) {
     const mnemon = $('mnemonToggle')
@@ -2406,5 +2408,8 @@ $('testLlm').addEventListener('click', testCurrent)
 
 // 学习页首次绘制依赖只读状态与笔记库路径，和脚本并行加载。
 Promise.all([import('./study.js'), initialStatus])
-  .then(([{ mount }]) => mount({ api, el, load, showToast, openNote: openNoteInObsidian, updateNoteType, resummarizeNote, types: CONTENT_TYPE_OPTIONS, state }))
+  .then(([{ mount, mountCollectionImport }]) => {
+    mount({ api, el, load, showToast, openNote: openNoteInObsidian, updateNoteType, resummarizeNote, types: CONTENT_TYPE_OPTIONS, state })
+    collectionImportUi = mountCollectionImport({ api, el, showToast, state })
+  })
   .catch(error=>showToast('学习面板载入失败 · '+error.message,true))
