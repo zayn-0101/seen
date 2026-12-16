@@ -466,7 +466,7 @@ B 站 AI 字幕、YouTube 自动字幕和本地 Whisper 转写都会在总结前
 
 ### 模型
 
-配置保存在 `~/.seen/llm.json`（权限 600），也可用环境变量覆盖。
+配置默认保存在 `~/.seen/llm.json`（指定 `SEEN_STATE_DIR` 时使用该目录下的 `llm.json`，权限 600），也可用环境变量覆盖。
 
 - **国内**：DeepSeek、通义千问、Kimi、智谱 GLM、豆包、文心、混元、星火、MiniMax、阶跃星辰、硅基流动
 - **国际**：OpenAI、Gemini、OpenRouter、Grok、Groq、Mistral、Together、Fireworks
@@ -496,6 +496,7 @@ B 站 AI 字幕、YouTube 自动字幕和本地 Whisper 转写都会在总结前
 | `SEEN_DISABLE_MNEMON` | — | 设为 1 关闭记忆写入 |
 | `SEEN_DISABLE_UPDATE_CHECK` | — | 设为 1 关闭版本更新检查 |
 | `SEEN_CHROME_BIN` / `SEEN_FFMPEG_BIN` / `SEEN_WHISPER_BIN` | 自动探测 | 指定可执行文件 |
+| `SEEN_WHISPER_MODELS_DIR` | ~/.seen/models | 指定本地 Whisper 模型目录（也用于测试隔离） |
 | `SEEN_GH_MIRROR` | 内置镜像 | GitHub 加速前缀，逗号分隔多个 |
 | `HF_ENDPOINT` | — | HuggingFace 镜像地址 |
 
@@ -504,16 +505,16 @@ B 站 AI 字幕、YouTube 自动字幕和本地 Whisper 转写都会在总结前
 | 内容 | 路径 |
 |---|---|
 | 笔记正文、手写补充和复习题 | Obsidian 笔记根目录下的原始 Markdown |
-| 字幕与已存回顾 | 默认在笔记根目录的 `资料/字幕/` 和 `资料/回顾/` |
+| 字幕、已存回顾与知识对照 | 默认在笔记根目录的 `资料/字幕/`、`资料/回顾/` 和 `资料/对照/` |
 | 学习进度和移出记录 | 默认在 `~/.seen/state/state.json`。启用学习档案后以笔记根目录下的 `资料/学习记录/` 为准 |
 | 收录偏好、待确认视频和本机状态 | `~/.seen/state/state.json` |
 | 模型用量账本 | `~/.seen/state/usage.json`（v1，权限 600；随 `SEEN_STATE_DIR` 变化） |
 | 实例写锁 | `~/.seen/state/instance.lock/` |
 | 笔记版本 | `~/.seen/backups/versions/` |
-| 模型配置 | `~/.seen/llm.json` |
+| 模型配置 | 默认 `~/.seen/llm.json`；指定 `SEEN_STATE_DIR` 时使用该目录下的 `llm.json` |
 | 外观、轮询开关与间隔 | 默认在 `~/.seen/ui.json`。指定 `SEEN_STATE_DIR` 后使用该目录下的 `ui.json` |
 | 字幕 / 抖音 / YouTube 缓存 | `~/.seen/cache/` |
-| Whisper 模型 | `~/.seen/models/ggml-<model>.bin` |
+| Whisper 模型 | 默认 `~/.seen/models/ggml-<model>.bin`（可用 `SEEN_WHISPER_MODELS_DIR` 覆盖） |
 | 自动下载的工具 | `~/.seen/bin/` |
 | 服务日志 | `~/.seen/server.log`、`server.err.log` |
 | 菜单栏日志 | `~/.seen/menubar.log` |

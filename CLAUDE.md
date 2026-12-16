@@ -44,6 +44,8 @@ seen/
 │   └── llm.js                供应商预设与 OpenAI-compatible 适配
 ├── web/                      前端（原生 HTML/CSS/JS，无构建）
 ├── scripts/
+│   ├── audit-transcripts.mjs     只读核对 state 与字幕存档的归属/重复/缺失
+│   ├── benchmark-storage.mjs     隔离合成库评分性能基准（1x/10x，P95 ≤ 500ms）
 │   ├── storage-preview.mjs       只读盘点与离线恢复预演
 │   ├── check-learning.mjs        只读检查字幕、复习题和离线检索覆盖
 │   ├── check-syntax.mjs          全仓 JavaScript 语法检查
@@ -56,9 +58,11 @@ seen/
 │   ├── maintain-vault.mjs        按 state 重建索引、概念页、主题页、手册与总览
 │   ├── migrate-vault.mjs         笔记目录迁移（含备份与路径重写）
 │   ├── migrate-note-format-v5.mjs 旧笔记迁移到 format 5（默认预演，备份后写入）
-│   ├── refill-review-cards.mjs    旧笔记补问答（默认离线清点，备份后写入）
+│   ├── prune-build-backups.mjs   预览/清理 menubar/build 构建备份
+│   ├── prune-install-backups.mjs 预览/清理 ~/.seen/install-backups 安装备份
+│   ├── refill-review-cards.mjs   旧笔记补问答（默认离线清点，备份后写入）
 │   ├── retag-notes.mjs           重打历史笔记的标签
-│   ├── restore-state.mjs        核验或恢复最近两份状态备份
+│   ├── restore-state.mjs         核验或恢复最近两份状态备份
 │   ├── strip-cover.mjs           清掉旧笔记里的封面
 │   └── uninstall-launchd.mjs
 ├── seen.command              双击启动服务
@@ -95,6 +99,7 @@ seen/
 (cd menubar && ./build.sh)      # 编译菜单栏应用 → menubar/dist/Seen.app
 npm run check                   # 语法检查
 npm run storage:preview         # 只读核对原文与学习记录，输出脱敏报告
+npm run benchmark:storage       # 隔离合成库评分性能基准（1x/10x）
 npm run self-check              # 体检笔记库（结构/标签/双链/状态），只读
 node scripts/check-learning.mjs --terms  # 离线检查本地材料覆盖
 npm run self-check:llm -- --online       # 显式联网，将缓存样本发送给已配置的模型
@@ -104,10 +109,10 @@ node server/index.js            # 独立服务，默认 http://127.0.0.1:4780
 
 ## 重要事实
 
-- 模型配置在网页「模型」弹窗（23 个内置供应商预设 + 自定义），优先级：设置 → 环境变量 → 自动探测 Magpie；apiKey 存 `~/.seen/llm.json`（600）。
+- 模型配置在网页「模型」弹窗（23 个内置供应商预设 + 自定义），优先级：设置 → 环境变量 → 自动探测 Magpie；apiKey 存 `~/.seen/llm.json`（指定 `SEEN_STATE_DIR` 时隔离存 `<stateDir>/llm.json`，权限 600）。模型调用统计存 `<stateDir>/usage.json`（v1，权限 600）。
 - 服务启动时 Magpie 可能还没就绪：模型解析会重试几次；仍没有模型就先用 null 启动（面板提示「模型未配置」），不能让空字符串让 resolveConfig 抛错退出。
-- 通知阶段可在收录偏好中逐项静音。自动识别仅在判定通过后发开始通知，省略排队与转写。手动扫描已有任务时可发排队提醒，抖音等到取得真实标题才发开始提醒。菜单栏应用通过 SSE 接收 `notification`，独立服务用 osascript，可用 `SEEN_DISABLE_NOTIFY=1` 关闭后者。
-- 自动识别、手动扫描、失败重试、历史重刷与字幕重整共用串行队列，最多等待 8 条。自动识别按视频去重。停止轮询会清空等待中的自动任务，已提交的手动操作继续执行。
+- 通知阶段可在收录偏好中逐项静音。自动识别仅在判定通过后发开始通知，省略排队与转写。手动扫描已有任务时可发排队提醒，抖音等到取得真实标题才发开始提醒。菜单栏应用通过 SSE（`?view=menubar`）接收 `notification`，独立服务用 osascript，可用 `SEEN_DISABLE_NOTIFY=1` 关闭后者。菜单栏「收录剪贴板链接」仅在用户点击时读一次剪贴板并走 `POST /api/queue/accept`。
+- 自动识别、手动扫描、失败重试、历史重刷与字幕重整共用 `process-queue.js` 的三段式任务队列（`queued → preparing → ready-to-commit → committing`），最多等待 8 条，支持 `POST /api/queue/accept`（202 + `taskId`）与 `POST /api/queue/cancel`；准备阶段不持学习档案锁，评分、反思和局部编辑走独立 `studyEditQueue` 不被慢整理挡住；仅 `outcome === 'committed'` 后才发 `saved` 通知、写 mnemon 或打开 Obsidian。停止轮询会清空等待中的自动任务，已提交的手动操作继续执行。学习档案大变更（>256 KiB）自动按 v2 连续分卷提交，单条超限返回 HTTP 409 `archive-record-too-large`。
 - 自动收录判定：自动识别先按平台元数据判断。YouTube `categories` 含 `Music`、B 站叶子 `categoryId`/`tname` 命中音乐/娱乐/鬼畜分区时，若标题/简介/标签没有中英知识标记（教学、讲解、乐理、theory、tutorial 等）则直接 skip，不抓字幕/弹幕/评论、不写笔记；有标记则进入 review。`core/lib/note-gate.js` 的 `classifyNoteDecision` 把分类结果分为 auto/skip/pending：`isCourse=true` 才 auto；`false` skip；`null`/缺失 pending；confidence 只记录，不设阈值。pending 候选存 state.pendingCandidates（独立于 pendingVideos/pendingReviews），上限 200，面板第一页 20 条、`pendingCount`/`pendingHasMore` 进快照；菜单栏显示待确认数量。自动任务只在 `classified.decision=auto` 后发「开始整理」，skip/pending 不发通知。手动 scan 命中 ignored/isCourse:false/removed 先返回 `manual-override-required`，用户确认后再用 `userConfirmed` 重跑；confirm 用 202 入队，成功后清候选。已生成的笔记可移出和恢复，原文件不动，保留本地排期。
 - B 站番剧 ep 单集没有 BV 号：自动识别阶段先经 PGC 接口解析为 bvid（成功缓存 10 分钟、失败缓存 60 秒）再按视频去重；`ss` 季页面不处理，解析失败时仍可由 fetchContent 兜底。
 - 写入型维护命令复用与服务相同的 `instance.lock`。取得锁后再读状态或笔记，预演可以在服务运行时执行。状态保存保留最近两份已确认的快照，恢复命令默认预览。
@@ -116,7 +121,10 @@ node server/index.js            # 独立服务，默认 http://127.0.0.1:4780
 - 视频笔记版式（format 5，不抓封面、不画思维导图）：可见中文属性（平台/类型/UP 主或频道或作者/时长/发布时间/字幕/视频链接/学科/笔记创建/笔记更新/tags/cssclasses）+ 文末隐藏 `seen-meta`（title/displayTitle/format/review/bvid 等机器字段）→ 正文无 H1，文件名即标题 → `[!abstract] 摘要`（概述/核心问题/核心结论）→ 学科手册链接 → 动态编号区块（以下为完整结构；可选区块缺失时后续编号顺延）：`01 速览`（关键数字带 `t=` 时间列、章节、类型骨架）、`02 核心知识点`（H3 主题 + 要点时间链接）、`03 可质疑之处/常见误解`、`04 核心概念与术语`（两列表格，不再用 `^concept-`）、`05 相关笔记`、`06 复习卡片`（`[!summary]-` + 多行卡：问题 / `?` / 答案）→ `07 附录`（原话≤3、资源≤6、观众讨论、抓取统计，默认展开；无相关笔记时为 06，再少一个区块时为 05）→ 我的补充（顺延，永远是最后一节）。旧 `renderVideoNote` 保留输出 format 4，旧笔记不自动改写；2026-11-26 已按用户确认用 `scripts/migrate-note-format-v5.mjs` 迁移正式库 22 篇。frontmatter 不再写 title/type/contentType/quality，机器字段在 `seen-meta`；关键数字只收能支撑结论或可直接行动的量化信息，normalizeNumbers 会过滤时长、体积、播放/点赞数、弹幕评论条数这类视频自身元数据；仅元数据（没有字幕）的视频不写核心知识点、复习卡片、关键数字、核心概念、模板、原话、术语与资源。重写笔记时 mergeManualSection 保留「我的补充」。
 - 内容类型与结构化字段由 note-content.js 负责：CONTENT_TYPES 8 类（tutorial/opinion/science/review/interview/documentary/course/other），TEMPLATE_FIELDS 10 个结构字段，TEMPLATE_RENDER_ORDER 6 个可渲染字段（timeline/people/comparisons/prerequisites/steps/exercises），normalizeTemplateAll 归一全部结构字段（总结与 v5 渲染用），normalizeTemplate 仅保留给旧 format 4 按类型裁剪，TEMPLATE_LIMITS 卡上限（steps 8、quotes 3、terms 8、resources 6 等）；normalizeQuotes 只接受数组且每条 ≤80 字，normalizeTerms 名称 2~12 字（超长直接丢，不截断），normalizeTypeConfidence 把置信度夹到 0~1、normalizeTypeReason 截到 60 字，scoreNoteQuality 算 1~5 分（仅元数据固定 1）。类型判定的固定决策表在 classify-type.js：用户锁定与平台 genre=documentary 始终优先；其余在 `config.typeClassifier='evidence'` 时按结构证据走表（课程 → 评测 → 教程 → 访谈 → 纪录 → 科普 → 观点 → 其他，科普和观点同时有证据时优先科普）。默认 `model` 模式沿用模型判定并忽略自填 structureEvidence；evidence 缺失回退模型结果；低置信度只改类型与依据，不清空 template。
 - B 站普通视频的 tname 分区在 fetchContent 里带 category，只作类型判断的弱提示；PGC 纪录片（season type=3）带 genre=documentary，决策表据此优先判 documentary；template 不再二次按类型裁剪，v5 由 templateTraits 从真实结构字段派生速览 H3。seen-meta 记住 genre 与 contentTypeLocked，存档重整理会从 bangumi URL 重新解析。事件时间线首列表头是「节点」，时间仍存在条目里。
-- 自动字幕校对默认开启，缓存格式和分块规则见 `docs/contracts.md` 的 `lib/proofread.js`。原始存档不写入校对结果。模型读取校对后的副本，`groundSummary` 用原始字幕核对原话和数字，结合标题、简介核对概念等实体，未通过的字段记录在 `grounding.dropped` 相关日志中。
+- 自动字幕校对默认开启，缓存格式和分块规则见 `docs/contracts.md` 的 `lib/proofread.js`。原始存档不写入校对结果。模型读取校对后的副本，`groundSummary` 采用三层证据规则：数字/比例/单位/组别/方向与逐字引文只认原始字幕（支持中文数词确定性等值核对，禁止校对改数自证），专名/术语可用带定位的已应用校对 span；覆盖摘要、问答、模板全部结构化字段及补卡路径；摘要局部隔离仍保留 `dropped.claims`、旧稿保护与质量封顶。未通过的字段记录在 `grounding.dropped` 相关日志中。
+- 纯解析基线拆为 `note-meta.js`（`-->` 转义与统一 `seen-meta` 读写）、`note-sections.js`、`card-parser.js`（修复 `std::vector` 与多行 `?` 且兼容旧卡键）、`timestamps.js` 与 `subtitle-parse.js`（共用 VTT/SRT），单向依赖不碰磁盘或模型。
+- 轻复习新增 `GET /api/card-evidence`（仅从原始字幕取原句与时间戳，不送模型）与 `POST /api/retest/*`（本轮内存临时复测，不改正式排期）。知识对照（E4，`POST /api/knowledge-diff`）在保存后由阅读页主动触发，仅用双方 `managedText` 生成独立报告至 `资料/对照/`；合集导入（E5，`POST /api/collection/*`）支持 B 站多 P 与 YouTube playlist 分页预览和分批入队。详见 `docs/architecture.md` 与 `docs/contracts.md`。
+- 外部改名恢复（E3，`docs/note-recovery-protocol.md` v16）当前暂缓实施（纯文档草案，零代码改动）；Track B 其余包（E1/E6/E2）未启动。
 - 润色（`editorPass`）默认关闭，开启后只调整摘要与问答表达，失败保留原文。「重刷历史」走 `POST /api/reprocess`，默认复用有效缓存。缓存缺失或过期可能重新抓取或转写。只使用存档时走 `POST /api/resummarize`。
 - 总结提示词按字幕长度分层：有效字幕（优先带时间轴版本）超过 8000 字视为长视频，要求 8~15 个主题、每主题 2~5 条要点并覆盖全片的主要论证、案例和转折，并列分支各自成主题；不超过 28000 字时完整送入，超过 28000 字才从带时间轴原文分块摘要（7000 字/块，保留论证分支与 `[mm:ss]`，合并后 20~40 条），分块后清空原始字幕，避免 `buildMaterialBlock` 二次截断丢掉尾部。
 - `learning.js` 管理逐题进度。format 5 有依据时给 1～5 张多行问答卡，旧 format 4 兼容带问号的 `问题::答案`。`GET /api/reviews?scope=card` 读取，`POST /api/reviews` 带 cardId 和 revision 更新本地状态。忘了隔 1 天，模糊隔 2 天，连续记住隔 3/7/16/35 天。旧整篇接口仍按 `review-schedule.js` 与 `seen-meta.review` 或 frontmatter 工作。
@@ -144,9 +152,9 @@ node server/index.js            # 独立服务，默认 http://127.0.0.1:4780
 - 前台窗口读到空白页（about:blank）时，macOS 会再扫描同一浏览器所有窗口的活动标签，优先视频 URL；Chrome 可能保留用户看不见的空白窗口，不能只信 front window。
 - B 站优先从 `/x/player/wbi/v2` 取 UP 主/AI 字幕（AI 字幕 URL 必须含当前 aid+cid；`/x/player/v2` 在部分登录态会返回最近观看视频的 URL，不能直接采信）；取不到再用 yt-dlp 下载字幕，带 Cookie 失败会自动无 Cookie 重试；仍没有则用 yt-dlp 下载 bestaudio、ffmpeg 转 16kHz 单声道 wav、本地 Whisper 转写，失败仍出仅元数据笔记。每一步失败写进 transcript detail/attempts，日志不再静默。多 P 视频的去重键是 `bvid:<BV>:p<n>`（P1 仍是 `bvid:<BV>`），字幕缓存按 `<bvid>__<cid>.json`，P2 起的笔记标题带「- Pn 分P名」，状态里记录 page/cid，避免分P互相覆盖。
 - YouTube Shorts（`youtube.com/shorts/<id>`）不处理：前台识别直接跳过，手动粘贴返回 `youtube-shorts`；历史重刷和存档重整仍允许维护已有笔记。`youtu.be` 和 `watch?v=` 无法仅凭 URL 区分 Shorts，这类链接仍按普通视频处理。
-- 抖音精选依赖无头 Chrome（解析 SSR `RENDER_DATA`，带 UA/中文 locale/反自动化参数，首次失败等 800ms 重试一次，验证页与作品不存在分别给明确提示）、ffmpeg、whisper-cli 和本地模型；不保存抖音 Cookie；只取评论/弹幕总数，不抓正文。只处理 `/jingxuan` 精选页；普通 `/video/<id>` 在自动检测与手动粘贴时都拒绝，历史重刷（refresh）例外。
-- YouTube 走本机 yt-dlp：`-J` 取元数据；字幕按「人工优先自动」且先原声语言（`parseYoutubeJson` 的 `language`，自动字幕先找 `<lang>-orig`），再按中英日韩兜底；都没有则下载音频本地转写（下载音频必须加 `--extractor-args "youtube:player_client=tv,web_embedded"`，默认 client 常 403）；不读取浏览器 Cookie，不用 YouTube Data API。
-- YouTube 自动字幕接口限制严格（实测多为 429），实际常落到本地转写；结果缓存 `~/.seen/cache/youtube/<id>.json`（`youtubeCacheDays`，默认 30 天，缓存带 version 3 与 `categories`；version 2 旧缓存会重取元数据，缺 `timedTranscript` 的旧缓存会重建并沿用旧转写）。非知识 gate 在缓存命中时也会用缓存的 `categories` + 标题/简介/标签重算；旧缓存缺 `categories` 时不能当成 allow。抖音缓存同样 30 天（`douyinCacheDays`）。
+- 抖音精选在自动模式下先抓轻量元数据过门禁/分类，通过后才检 Whisper 可用性并下载音频本地转写；依赖无头 Chrome（解析 SSR `RENDER_DATA`，带 UA/中文 locale/反自动化参数，首次失败等 800ms 重试一次，验证页与作品不存在分别给明确提示）、ffmpeg、whisper-cli 和本地模型；不保存抖音 Cookie；只取评论/弹幕总数，不抓正文。只处理 `/jingxuan` 精选页；普通 `/video/<id>` 在自动检测与手动粘贴时都拒绝，历史重刷（refresh）例外。
+- YouTube 走本机 yt-dlp：`-J` 取元数据，自动模式先过门禁/分类，review 仅用最多 1500 字已有字幕判定、无字幕降 pending 不自动 Whisper；字幕按「人工优先自动」且先原声语言（`parseYoutubeJson` 的 `language`，自动字幕优先 `<lang>-orig` → 任意 `-orig`），兼容 `.vtt`/`.srt`；都没有才下载音频本地转写（加 `--extractor-args "youtube:player_client=tv,web_embedded"`）；不读取浏览器 Cookie，不用 YouTube Data API。
+- YouTube 瞬时转写失败回退仅元数据时不写入 30 天缓存（`youtubeCacheDays`，默认 30 天，version 3 含 `categories`）；旧缓存按需刷新。抖音缓存同样 30 天（`douyinCacheDays`）。测试隔离 Whisper 模型目录可用 `SEEN_WHISPER_MODELS_DIR`。
 - 外部工具统一策略：「配置 → PATH → `~/.seen/bin` → 常见路径」，系统已装的优先、不会被覆盖：
   - yt-dlp：GitHub releases 官方二进制（37MB），fetch 失败回退 curl；官方失败按 `SEEN_GH_MIRROR`（默认 ghproxy.net / gh-proxy.com）镜像重试；下载后必须用官方 `SHA2-256SUMS` 校验，任何来源取不到校验值或校验不通都中止；
   - ffmpeg：ffmpeg-static 静态二进制（45MB，固定 `b6.1.1`），同样官方 → 镜像；下载后必须匹配内置 SHA256，不匹配中止；
