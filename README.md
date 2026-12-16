@@ -88,10 +88,10 @@ Seen 把 **B 站 / 抖音精选 / YouTube** 视频整理成 Obsidian 笔记。�
 
 从 [最新正式版](https://github.com/zayn-0101/seen/releases/latest) 下载 `Seen-v<版本>.dmg`。打开镜像后把 `Seen.app` 拖进「应用程序」。
 
-应用使用本地证书签名，未经 Apple 公证。首次打开可能出现系统提示。先核对发布页提供的 SHA-256，再按 macOS 提示操作。下载到默认目录后，可以运行以下命令核对 0.9.1 安装包。
+应用使用本地证书签名，未经 Apple 公证。首次打开可能出现系统提示。先核对发布页提供的 SHA-256，再按 macOS 提示操作。下载到默认目录后，可以运行以下命令核对 0.10.0 安装包。
 
 ```bash
-shasum -a 256 ~/Downloads/Seen-v0.9.1.dmg
+shasum -a 256 ~/Downloads/Seen-v0.10.0.dmg
 ```
 
 启动拾影后，点菜单栏的松鼠图标，再选「打开面板」。
