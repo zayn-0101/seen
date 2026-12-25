@@ -837,7 +837,7 @@ export async function searchVault({ vaultPath, noteRoot, query, limit = 20, ...o
 // options 支持 kinds、exclude、include(fullRel, kind) 和打分前的 transform(content, kind, fullRel)。
 // 扫 <root> 下 .md（跳过 . 开头与 _备份，深度 ≤6，单文件 ≤200KB，≤2000 文件）；文件名命中 ×3，正文按具体词长度加权（上限 6）。
 // 查询经 splitTerms 过滤停用词；没有空白时用 Intl.Segmenter('zh') 分词，并保留可证明的中文复合词（如「学习率」「独热编码」）。
-// 仅对含至少一个原问题锚点的查询启用有限本地问法扩展。扩展词权重为 1，原问题词保持原权重；没有原问题直接命中的篇目不会因扩展词入选。
+// 仅对含至少一个原问题锚点的查询启用有限本地问法扩展。扩展词权重为 1，原问题词保持原权重；扩展词允许规则定义的短插入表达，但不跨标点或空白；没有原问题直接命中的篇目不会因扩展词入选。
 // 被更长词包含的短词由 selectSpecificTerms 排除，避免泛标题或短词重复抬分。
 export function selectSpecificTerms(terms: string[]): string[]
 // kind：视频笔记 / 字幕 / 学科手册 / 概念页 / 主题综述 / 周回顾 / 索引；match：title（命中文件名）| content（命中正文）
@@ -853,8 +853,9 @@ export async function listMarkdownFiles({ vaultPath, noteRoot = '视频笔记' }
 export function expandQueryTerms(query: string, terms: string[]): {
   originalTerms: string[], expandedTerms: string[], terms: string[]
 }
-// 只返回源码中明确列出的高置信度本地扩展；没有实质原词锚点时 expandedTerms 为空。
+// 只返回源码中明确列出的高置信度本地扩展；没有实质原词锚点时 expandedTerms 为空。候选排序可调用 findExpandedTermMatch 识别规则定义的受限插入表达。
 // 扩展词只参与 searchVault 的候选排序，不进入 locate 或 retrieveEvidence 的字幕证据匹配。
+export function findExpandedTermMatch(text: string, term: string): { index: number, length: number } | null
 export const LOCAL_QUERY_EXPANSION_RULES: ReadonlyArray<{ id: string, trigger: string, additions: string[] }>
 ```
 

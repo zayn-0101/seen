@@ -11,6 +11,12 @@ const LOCAL_RULES = Object.freeze([
 
 const TRIGGERS = new Set(LOCAL_RULES.map((rule) => rule.trigger))
 
+// 扩展词「降低风险」在正文里常会带上具体对象，例如「降低过拟合风险」。
+// 只允许固定前后词之间插入短的字母、数字或汉字，不跨标点、空白或句子边界。
+const EXPANDED_TERM_PATTERNS = Object.freeze({
+  '降低风险': Object.freeze({ prefix: '降低', suffix: '风险', maxGap: 6 }),
+})
+
 function uniqueTerms(values) {
   return [...new Set((values || []).map((value) => String(value ?? '').trim().toLowerCase()).filter(Boolean))]
 }
@@ -34,6 +40,29 @@ export function expandQueryTerms(query, terms = []) {
     }
   }
   return { originalTerms, expandedTerms, terms: [...originalTerms, ...expandedTerms] }
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * 查找扩展词的实际命中位置。先接受连续原词，再按规则接受受限插入表达，
+ * 供候选排序使用。字幕定位不会调用此函数。
+ * @returns {{ index: number, length: number } | null}
+ */
+export function findExpandedTermMatch(text, term) {
+  const source = String(text ?? '').toLowerCase()
+  const needle = String(term ?? '').trim().toLowerCase()
+  if (!source || !needle) return null
+  const exact = source.indexOf(needle)
+  if (exact >= 0) return { index: exact, length: needle.length }
+
+  const pattern = EXPANDED_TERM_PATTERNS[needle]
+  if (!pattern) return null
+  const regex = new RegExp(`${escapeRegExp(pattern.prefix)}[\\u3400-\\u9fffA-Za-z0-9]{0,${pattern.maxGap}}${escapeRegExp(pattern.suffix)}`)
+  const match = regex.exec(source)
+  return match ? { index: match.index, length: match[0].length } : null
 }
 
 export const LOCAL_QUERY_EXPANSION_RULES = LOCAL_RULES

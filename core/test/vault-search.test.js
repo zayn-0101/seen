@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expandQueryTerms } from '../lib/query-expansion.js'
+import { expandQueryTerms, findExpandedTermMatch } from '../lib/query-expansion.js'
 import { searchVault, searchVaultDetailed, selectSpecificTerms, splitSearchChunks, splitTerms } from '../lib/vault-search.js'
 import { locate } from '../lib/retrieval.js'
 
@@ -108,6 +108,24 @@ test('有限本地语义扩展只低权重重排直接命中的篇目', async ()
   )
   assert.equal(evidence.seconds, 10)
   assert.ok(!evidence.text.includes('降低过拟合风险'))
+})
+
+test('独立正负例：扩展词允许短插入表达，但不跨边界扩大候选', async () => {
+  const positive = findExpandedTermMatch('正则化可以降低过拟合风险。', '降低风险')
+  assert.deepEqual(positive, { index: 5, length: 7 })
+  assert.equal(findExpandedTermMatch('降低成本。随后讨论风险。', '降低风险'), null)
+
+  const vault = mkdtempSync(join(tmpdir(), 'seen-query-expansion-independent-'))
+  const root = join(vault, '视频笔记')
+  mkdirSync(root, { recursive: true })
+  writeFileSync(join(root, '过拟合修复.md'), '# 过拟合修复\n验证集变差时，正则化可以降低过拟合风险。', 'utf8')
+  writeFileSync(join(root, '过拟合诊断.md'), '# 过拟合诊断\n验证集变差说明模型可能过拟合，需要先检查数据。', 'utf8')
+  writeFileSync(join(root, '风险管理.md'), '# 风险管理\n降低风险需要持续观察，但与验证集无关。', 'utf8')
+
+  const result = await searchVaultDetailed({ vaultPath: vault, noteRoot: '视频笔记', query: '验证集变差怎么缓解', limit: 10 })
+  assert.deepEqual(result.results.map((item) => item.relPath), ['过拟合修复.md', '过拟合诊断.md'])
+  assert.ok(result.results[0].score > result.results[1].score)
+  assert.ok(!result.results.some((item) => item.relPath === '风险管理.md'))
 })
 
 test('splitSearchChunks 按时间轴整行切分长字幕，不把一行切成两半', () => {

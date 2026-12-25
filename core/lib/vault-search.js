@@ -9,7 +9,7 @@
 import { basename, join } from 'node:path'
 import { ARCHIVE_DIR } from './storage-guard.js'
 import { runVaultTask } from './obsidian.js'
-import { expandQueryTerms } from './query-expansion.js'
+import { expandQueryTerms, findExpandedTermMatch } from './query-expansion.js'
 import { safeReadFile, safeReaddir, safeStat } from './vault-path.js'
 
 const MAX_FILES = 2000
@@ -293,13 +293,22 @@ export function splitSearchChunks(text, { maxChars = 4000, overlap = 200 } = {})
   return chunks
 }
 
-function makeSnippet(text, term) {
+function makeSnippet(text, term, match = null) {
   const lower = text.toLowerCase()
-  const at = lower.indexOf(term)
+  const at = Number.isInteger(match?.index) ? match.index : lower.indexOf(term)
   if (at < 0) return ''
+  const length = Number.isInteger(match?.length) ? match.length : term.length
   const start = Math.max(0, at - 40)
-  const end = Math.min(text.length, at + term.length + 60)
+  const end = Math.min(text.length, at + length + 60)
   return (start > 0 ? '…' : '') + text.slice(start, end).replace(/\s+/g, ' ').trim() + (end < text.length ? '…' : '')
+}
+
+function findSearchTerm(text, term, expanded) {
+  if (!expanded) {
+    const at = text.indexOf(term)
+    return at >= 0 ? { index: at, length: term.length } : null
+  }
+  return findExpandedTermMatch(text, term)
 }
 
 export function kindOf(relPath) {
@@ -382,16 +391,18 @@ async function search(vaultPath, noteRoot, terms, limit, { kinds, exclude, inclu
       const expanded = expandedSet.has(term)
       const titleWeight = expanded ? 1 : 3
       const contentWeight = expanded ? 1 : Math.min([...term].length, 6)
-      if (lowerName.includes(term)) {
+      const titleMatch = findSearchTerm(lowerName, term, expanded)
+      if (titleMatch) {
         score += titleWeight
         if (!expanded) directScore += titleWeight
         nameHit = true
       } else {
-        const index = lowerChunks.findIndex((chunk) => chunk.includes(term))
+        const index = lowerChunks.findIndex((chunk) => findSearchTerm(chunk, term, expanded))
         if (index >= 0) {
+          const match = findSearchTerm(lowerChunks[index], term, expanded)
           score += contentWeight
           if (!expanded) directScore += contentWeight
-          if (!firstSnippet) firstSnippet = makeSnippet(chunks[index], term)
+          if (!firstSnippet) firstSnippet = makeSnippet(chunks[index], term, match)
         }
       }
     }
