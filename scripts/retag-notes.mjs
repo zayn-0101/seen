@@ -237,10 +237,12 @@ async function retagNotes() {
 
   // 即使笔记已在上次写完，重试也要补齐随后未成功的索引。
   if (apply && picked.length > failed) {
-    await writeKnowledgeIndexes({ vaultPath, noteRoot: config.noteRoot, history: buildHistoryFromState(state) })
+    const issues = await writeKnowledgeIndexes({ vaultPath, noteRoot: config.noteRoot, history: buildHistoryFromState(state) })
     console.log('')
     if (backedUp) console.log('备份：' + backupRoot)
-    console.log('索引已重建：视频索引.md / 概念索引.md / 标签索引.md')
+    if (!issues.length) console.log('索引已重建：视频索引.md / 概念索引.md / 标签索引.md')
+    for (const issue of issues) console.warn('未更新 ' + issue.relPath + '　' + issue.message)
+    if (issues.some(issue => issue.level === 'error')) process.exitCode = 1
   }
 
   console.log('')

@@ -2,13 +2,14 @@
  * seen-core · 笔记库全文搜索
  *
  * 只扫描 <vault>/<noteRoot> 下的 Markdown，不碰用户其他目录。
- * 打分：文件名命中 ×3，正文命中 ×1；多关键词取总分。
+ * 打分：文件名命中 ×3，正文按具体词长度加权；被更长词包含的短词不重复计分。
  * 走 obsidian 的 vault 守卫：没有「文稿文件夹」权限时快速失败，不会挂起服务。
  */
 
 import { basename, join } from 'node:path'
 import { ARCHIVE_DIR } from './storage-guard.js'
 import { runVaultTask } from './obsidian.js'
+import { expandQueryTerms } from './query-expansion.js'
 import { safeReadFile, safeReaddir, safeStat } from './vault-path.js'
 
 const MAX_FILES = 2000
@@ -93,7 +94,7 @@ const STOP_WORDS = new Set([
   '就', '但', '而', '并', '其', '这', '那', '这些', '那些', '一个', '一种', '什么', '怎么',
   '如何', '为什么', '哪个', '哪些', '请问', '请', '可以', '能否', '是否', '关于', '对于',
   '通过', '进行', '以及', '或者', '不是', '是不是', '有没有', '多少', '哪里', '时候',
-  '一下', '一些', '解释', '介绍', '帮我', '告诉', '怎么', '怎样',
+  '一下', '一些', '解释', '介绍', '帮我', '告诉', '怎么', '怎样', '会', '导致', '通常', '常用',
   'a', 'an', 'the', 'of', 'to', 'in', 'on', 'at', 'from', 'by', 'for', 'with', 'and', 'or',
   'but', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'am', 'do', 'does', 'did', 'what',
   'how', 'why', 'which', 'who', 'whom', 'when', 'where', 'please', 'tell', 'me', 'about',
@@ -110,11 +111,87 @@ function hasEmbeddedStopWord(word) {
   return false
 }
 
+function hasStopBoundary(word) {
+  const chars = [...String(word ?? '')]
+  return chars.length > 1 && (STOP_WORDS.has(chars[0]) || STOP_WORDS.has(chars[chars.length - 1]))
+}
+
 function stripCjkEdges(word) {
   const chars = [...word]
   while (chars.length > 2 && CJK_CHAR.test(chars[0]) && STOP_WORDS.has(chars[0])) chars.shift()
   while (chars.length > 2 && CJK_CHAR.test(chars[chars.length - 1]) && STOP_WORDS.has(chars[chars.length - 1])) chars.pop()
   return chars.join('')
+}
+
+function addCompoundTerm(terms, value) {
+  const word = stripCjkEdges(String(value ?? '').trim().toLowerCase())
+  if ([...word].length < 2 || [...word].length > 12 || STOP_WORDS.has(word) || hasEmbeddedStopWord(word) || hasStopBoundary(word)) return
+  terms.add(word)
+}
+
+function contiguousCjk(a, b) {
+  return Boolean(a && b && a.index + a.segment.length === b.index && CJK_CHAR.test(a.segment) && CJK_CHAR.test(b.segment))
+}
+
+function compoundableSegment(value) {
+  const word = String(value ?? '').trim().toLowerCase()
+  const chars = [...word]
+  return Boolean(
+    chars.length > 0 &&
+    CJK_CHAR.test(word) &&
+    !STOP_WORDS.has(word) &&
+    !hasEmbeddedStopWord(word) &&
+    !STOP_WORDS.has(chars[0]) &&
+    !STOP_WORDS.has(chars[chars.length - 1]),
+  )
+}
+
+function addCjkCompounds(parts, terms) {
+  const cjk = parts.filter((part) => part.isWordLike && compoundableSegment(part.segment))
+  for (let i = 0; i < cjk.length; i++) {
+    const current = cjk[i]
+    if ([...current.segment].length !== 1) continue
+    const previous = cjk[i - 1]
+    const next = cjk[i + 1]
+    const previousUsable = previous && contiguousCjk(previous, current) && !STOP_WORDS.has(previous.segment)
+    const nextUsable = next && contiguousCjk(current, next) && !STOP_WORDS.has(next.segment)
+    if (previousUsable && [...previous.segment].length >= 2) {
+      addCompoundTerm(terms, previous.segment + current.segment)
+      const beforePrevious = cjk[i - 2]
+      if (beforePrevious && contiguousCjk(beforePrevious, previous)) {
+        addCompoundTerm(terms, beforePrevious.segment + previous.segment + current.segment)
+      }
+    } else if (nextUsable && [...next.segment].length >= 2) {
+      addCompoundTerm(terms, current.segment + next.segment)
+    }
+  }
+
+  for (let i = 0; i < cjk.length;) {
+    if ([...cjk[i].segment].length !== 1) {
+      i += 1
+      continue
+    }
+    const start = i
+    while (i + 1 < cjk.length && [...cjk[i + 1].segment].length === 1 && contiguousCjk(cjk[i], cjk[i + 1])) i += 1
+    const run = cjk.slice(start, i + 1)
+    if (run.length >= 2) {
+      const runText = run.map((part) => part.segment).join('')
+      addCompoundTerm(terms, runText)
+      const previous = cjk[start - 1]
+      if (previous && contiguousCjk(previous, run[0]) && !STOP_WORDS.has(previous.segment)) addCompoundTerm(terms, previous.segment + runText)
+      const next = cjk[i + 1]
+      if (next && contiguousCjk(run[run.length - 1], next) && !STOP_WORDS.has(next.segment)) addCompoundTerm(terms, runText + next.segment)
+    }
+    i += 1
+  }
+}
+
+/**
+ * 只保留查询中不被更长词包含的具体词，避免「学习」盖过「学习率」这类完整命中。
+ */
+export function selectSpecificTerms(terms) {
+  const list = [...new Set((terms || []).map((term) => String(term ?? '').trim().toLowerCase()).filter(Boolean))]
+  return list.filter((term) => !list.some((other) => other !== term && [...other].length > [...term].length && other.includes(term)))
 }
 
 export function splitTerms(query) {
@@ -127,7 +204,7 @@ export function splitTerms(query) {
     for (const part of parts) {
       if (!part.isWordLike) continue
       const word = stripCjkEdges(part.segment.trim().toLowerCase())
-      if (!word || STOP_WORDS.has(word) || hasEmbeddedStopWord(word)) continue
+      if (!word || STOP_WORDS.has(word) || hasEmbeddedStopWord(word) || hasStopBoundary(word)) continue
       if (CJK_CHAR.test(word) && [...word].length < 2) continue
       terms.add(word)
     }
@@ -161,12 +238,13 @@ export function splitTerms(query) {
       if (part.isWordLike) lastWord = raw
     }
     flushSingle()
+    addCjkCompounds(parts, terms)
   } catch { /* 旧运行时没有 Intl.Segmenter 时继续走技术词与空白兜底 */ }
   // 带空格时原始短语块（如「学习率」「梯度下降」）也是实词，避免只留下拆散的单字。
   if (/\s/.test(text)) {
     for (const raw of text.split(/\s+/)) {
       const word = stripCjkEdges(raw.replace(/^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu, '').toLowerCase())
-      if (word.length >= 2 && !STOP_WORDS.has(word) && !hasEmbeddedStopWord(word)) terms.add(word)
+      if (word.length >= 2 && !STOP_WORDS.has(word) && !hasEmbeddedStopWord(word) && !hasStopBoundary(word)) terms.add(word)
     }
   }
   // Segmenter 会把 C++ / C# / Node.js 之类的技术符号拆碎，单独把它们保留为一个词。
@@ -178,7 +256,7 @@ export function splitTerms(query) {
     // 没有可用分词时只保留非停用的原词；纯停用词查询返回空，不拿虚词去匹配。
     for (const word of text.split(/\s+/).filter(Boolean)) {
       const cleaned = stripCjkEdges(word)
-      if (cleaned && !STOP_WORDS.has(cleaned)) terms.add(cleaned)
+      if (cleaned && !STOP_WORDS.has(cleaned) && !hasStopBoundary(cleaned)) terms.add(cleaned)
     }
   }
   return [...terms]
@@ -247,7 +325,7 @@ export function kindOf(relPath) {
   return '视频笔记'
 }
 
-async function search(vaultPath, noteRoot, terms, limit, { kinds, exclude, include, transform }) {
+async function search(vaultPath, noteRoot, terms, limit, { kinds, exclude, include, transform, originalTerms, expandedTerms }) {
   const rootRel = normalizeRoot(noteRoot)
   const files = []
   const stats = { truncated: false, skipped: 0 }
@@ -259,6 +337,13 @@ async function search(vaultPath, noteRoot, terms, limit, { kinds, exclude, inclu
   }
 
   const results = []
+  const baseTerms = originalTerms?.length ? originalTerms : terms
+  const baseSpecificTerms = selectSpecificTerms(baseTerms)
+  const expandedSet = new Set(expandedTerms || [])
+  const specificTerms = [
+    ...baseSpecificTerms,
+    ...selectSpecificTerms(expandedTerms || []).filter((term) => !baseSpecificTerms.some((base) => term.includes(base))),
+  ]
   for (const relPath of files) {
     const fullRel = rootRel + '/' + relPath
     const kind = kindOf(relPath)
@@ -280,26 +365,39 @@ async function search(vaultPath, noteRoot, terms, limit, { kinds, exclude, inclu
       }
       throw error
     }
-    if (transform) content = transform(content, kind)
+    if (transform) {
+      content = transform(content, kind, fullRel)
+      // 材料筛选返回 null 时整页不参与排名，标题也不能挤掉其他安全材料。
+      if (content == null) continue
+    }
     const name = basename(relPath, '.md')
     const lowerName = name.toLowerCase()
     const chunks = splitSearchChunks(content)
     const lowerChunks = chunks.map((chunk) => chunk.toLowerCase())
     let score = 0
+    let directScore = 0
     let firstSnippet = ''
     let nameHit = false
-    for (const term of terms) {
+    for (const term of specificTerms) {
+      const expanded = expandedSet.has(term)
+      const titleWeight = expanded ? 1 : 3
+      const contentWeight = expanded ? 1 : Math.min([...term].length, 6)
       if (lowerName.includes(term)) {
-        score += 3
+        score += titleWeight
+        if (!expanded) directScore += titleWeight
         nameHit = true
       } else {
         const index = lowerChunks.findIndex((chunk) => chunk.includes(term))
         if (index >= 0) {
-          score += 1
+          score += contentWeight
+          if (!expanded) directScore += contentWeight
           if (!firstSnippet) firstSnippet = makeSnippet(chunks[index], term)
         }
       }
     }
+    // 扩展词只负责同一批直接命中材料里的低权重排序，避免一个泛化动作词
+    // 把完全没有原问题锚点的篇目带进问答材料。
+    if (expandedSet.size && directScore === 0) continue
     if (score === 0) continue
     results.push({ title: name, relPath, snippet: firstSnippet, score, kind, match: nameHit ? 'title' : 'content' })
   }
@@ -319,9 +417,13 @@ async function search(vaultPath, noteRoot, terms, limit, { kinds, exclude, inclu
  * @returns {Promise<{ results: object[], scanned: number, skipped: number, truncated: boolean }>}
  */
 export async function searchVaultDetailed({ vaultPath, noteRoot, query, limit = 20, ...options } = {}) {
-  const terms = splitTerms(query)
-  if (!vaultPath || terms.length === 0) return { results: [], scanned: 0, skipped: 0, truncated: false }
-  return runVaultTask(() => search(vaultPath, noteRoot, terms, limit, options))
+  const parsed = expandQueryTerms(query, splitTerms(query))
+  if (!vaultPath || parsed.terms.length === 0) return { results: [], scanned: 0, skipped: 0, truncated: false }
+  return runVaultTask(() => search(vaultPath, noteRoot, parsed.terms, limit, {
+    ...options,
+    originalTerms: parsed.originalTerms,
+    expandedTerms: parsed.expandedTerms,
+  }))
 }
 
 /**

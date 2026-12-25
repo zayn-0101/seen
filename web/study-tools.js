@@ -378,7 +378,7 @@ export function toolsView({
               await route()
             }),
             button('彻底删除', async () => {
-              if (!confirm('彻底删除「' + r.title + '」？\n会先备份到本机 backups/deleted/，再删除 Obsidian 中的原笔记与归属字幕，并从拾影移除记录。')) return
+              if (!confirm('彻底删除「' + r.title + '」？\n拾影会先核对并备份原文和对应字幕，再删除文件和登记。')) return
               await post('notes/delete', { notePath: r.notePath })
               await load()
               await route()

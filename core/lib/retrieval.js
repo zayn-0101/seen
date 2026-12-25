@@ -1,15 +1,25 @@
 import { join } from 'node:path'
-import { searchVault, splitTerms } from './vault-search.js'
+import { searchVault, selectSpecificTerms, splitTerms } from './vault-search.js'
 import { readVaultText } from './obsidian.js'
 import { managedText, matchesNote } from './note-versions.js'
+import { autoPageIssue, inspectAutoBlock } from './note-sections.js'
+import { autoPageMeta } from './note-check.js'
 import { answerQuestion } from './ask.js'
 import { parseTranscriptNote, transcriptNoteOwner } from './transcript-note.js'
 import { buildTimeLink } from './render.js'
 import { parseClock } from './timestamps.js'
 
-function visible(text, kind) {
+function visible(text, kind, relPath, onPageIssue) {
   if (kind === '视频笔记') return managedText(text)
-  return text.match(/<!-- AUTO:START -->([\s\S]*?)<!-- AUTO:END -->/)?.[1] || ''
+  const type = autoPageMeta(text).type
+  if (type && type !== (kind === '概念页' ? 'concept' : 'topic')) return null
+  const block = inspectAutoBlock(text)
+  if (!block.ok) {
+    // 同目录的普通自建页没有生成页标识，不当作损坏文件提示。
+    if (type || block.code !== 'auto-missing') onPageIssue?.(autoPageIssue(relPath, block.code))
+    return null
+  }
+  return block.body.trim() ? block.body : null
 }
 
 export function excerpt(text, query, max = 5000) {
@@ -79,11 +89,9 @@ function focusTermsOf(query) {
 }
 
 /** 只按「不被更长命中词包含」的最大词计分，避免长词拆出的子词重复加分抬高标题行。 */
-function scoreLine(text, terms, focusTerms = new Set()) {
+function scoreLine(text, terms, focusTerms = new Set(), specificTerms = selectSpecificTerms(terms)) {
   const lower = String(text ?? '').toLowerCase()
-  const hits = terms.filter((term) => term && lower.includes(term))
-  // 只保留查询里最具体的词：短子词即使单独命中（如“学习”），也不能盖过更具体的“学习率”。
-  const maximal = hits.filter((term) => !terms.some((other) => other !== term && other.length > term.length && other.includes(term)))
+  const maximal = specificTerms.filter((term) => lower.includes(term))
   let score = 0
   let best = ''
   for (const term of maximal) {
@@ -96,12 +104,13 @@ function scoreLine(text, terms, focusTerms = new Set()) {
 
 function timedLinesOf(archive, terms, focusTerms = new Set()) {
   const result = []
+  const specificTerms = selectSpecificTerms(terms)
   const source = String(archive?.timed || '')
   if (source) {
     const seen = new Set()
     source.split(/\r?\n/).forEach((line, index) => {
       const parts = timedParts(line)
-      const scored = scoreLine(parts.text, terms, focusTerms)
+      const scored = scoreLine(parts.text, terms, focusTerms, specificTerms)
       if (!scored) return
       const key = parts.text + '\u0000' + String(parts.seconds)
       if (seen.has(key)) return
@@ -135,9 +144,10 @@ export function locate(archive, row, query) {
   }
   // 没有时间轴的同源原文也允许文本定位，但绝不伪造 seconds。
   const text = String(archive.text || '')
+  const specificTerms = selectSpecificTerms(terms)
   let best = null
   text.split(/\r?\n/).forEach((line, index) => {
-    const scored = scoreLine(line, terms)
+    const scored = scoreLine(line, terms, new Set(), specificTerms)
     if (scored && (!best || scored.score > best.score)) best = { ...scored, line, index }
   })
   if (!best) return null
@@ -171,6 +181,7 @@ export async function retrieveEvidence({ query, row, vaultPath, limit = 3 } = {}
 
   const max = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 3
   const focusTerms = focusTermsOf(query)
+  const specificTerms = selectSpecificTerms(terms)
   const seen = new Set()
   const candidates = []
   for (const hit of timedLinesOf(archive, terms, focusTerms)) {
@@ -190,7 +201,7 @@ export async function retrieveEvidence({ query, row, vaultPath, limit = 3 } = {}
     // 无时间轴原文（archive.timed 为空）同样只能来自归属核验的原始字幕 text 区。
     const lines = String(archive.text || '').split(/\r?\n/).filter((line) => line.trim())
     lines.forEach((line, index) => {
-      const scored = scoreLine(line, terms, focusTerms)
+      const scored = scoreLine(line, terms, focusTerms, specificTerms)
       if (!scored) return
       const text = line.trim().slice(0, 500)
       if (!text || seen.has(text)) return
@@ -203,7 +214,7 @@ export async function retrieveEvidence({ query, row, vaultPath, limit = 3 } = {}
   return items.length ? { items, reason: null } : { items: [], reason: 'no-match' }
 }
 
-export async function retrieve({ question, history, vaultPath, noteRoot, exclude, selection, config }) {
+export async function retrieve({ question, history, vaultPath, noteRoot, exclude, selection, config, onPageIssue }) {
   const root = noteRoot || config?.noteRoot || '视频笔记'
   const safeHistory = Array.isArray(history) ? history : []
   const registered = new Map(safeHistory.filter(usable).filter((row) => !isExcluded(exclude, row)).map((row) => [row.notePath, row]))
@@ -221,7 +232,7 @@ export async function retrieve({ question, history, vaultPath, noteRoot, exclude
         limit: 40,
         exclude,
         kinds: ['视频笔记', '概念页', '主题综述'],
-        transform: visible,
+        transform: (text, kind, path) => visible(text, kind, path, onPageIssue),
         include: (path, kind) => kind !== '视频笔记' || registered.has(path),
       })
   const notes = []
@@ -229,10 +240,10 @@ export async function retrieve({ question, history, vaultPath, noteRoot, exclude
     const notePath = hit.notePath || join(root, hit.relPath)
     const row = registered.get(notePath)
     if (hit.kind === '视频笔记' && !row) continue
-    const file = await readVaultText({ vaultPath, relPath: notePath })
+    const file = await readVaultText({ vaultPath, relPath: notePath, strictUtf8: true })
     if (!file.ok) continue
     if (row && !matchesNote(file.text, row, { strict: true })) continue
-    const body = visible(file.text, hit.kind)
+    const body = visible(file.text, hit.kind, notePath, onPageIssue)
     if (!body) continue
     notes.push({
       title: hit.title,
@@ -277,7 +288,11 @@ export async function ask({ question, notePaths, mode, history, vaultPath, noteR
       : originalQuestion
   const searchQuery = originalQuestion || fallbackEvidenceQuery(selection) || modelQuestion
   if (!modelQuestion) return { ok: false, message: '请输入一个问题' }
-  const notes = await retrieve({ question: searchQuery, history, vaultPath, noteRoot: root, exclude, selection })
+  const pageIssues = []
+  const notes = await retrieve({
+    question: searchQuery, history, vaultPath, noteRoot: root, exclude, selection,
+    onPageIssue: issue => pageIssues.push(issue),
+  })
   if (compare && notes.length !== selection.length)
     return { ok: false, message: '所选内容有缺失，请先补全材料' }
   if (!compare && notes.length < 5) {
@@ -317,16 +332,17 @@ export async function ask({ question, notePaths, mode, history, vaultPath, noteR
     if (indexed.items.length) note.subtitleEvidence = indexed.items
   }
   const sources = notes.map(({ body, ...rest }) => rest)
+  const local = pageIssues.length ? { sources, pageIssues } : { sources }
   try {
     const result = await answerQuestion({ question: modelQuestion, notes, llm, config, conversationTurns })
-    return { ok: true, question: modelQuestion, ...result, sources }
+    return { ok: true, question: modelQuestion, ...result, ...local }
   } catch {
     return {
       ok: true,
       question: modelQuestion,
       answer: '模型暂时不可用，下面是本地找到的材料。',
       citations: [],
-      sources,
+      ...local,
       offline: true,
     }
   }

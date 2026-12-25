@@ -787,7 +787,7 @@ async function resolveNoteOpenUri(notePath) {
 const studyReads = new Map([
   ['/api/today','today'], ['/api/explore','explore'], ['/api/recaps','recaps'],
   ['/api/notes/versions','versions'], ['/api/maintenance/issues','issues'], ['/api/preferences','preferences'],
-  ['/api/card-evidence','card-evidence']
+  ['/api/card-evidence','card-evidence'], ['/api/retest','retest']
 ])
 const studyWrites = new Map([
   ['/api/today/feedback','feedback'], ['/api/notes/reflection','reflection'], ['/api/notes/subject','subject'],
@@ -947,7 +947,7 @@ const server = createServer(async (req, res) => {
       try {
         const result=readAction ? await engine.study.read(readAction,Object.fromEntries(url.searchParams)) :
           await engine.study.write(writeAction,await readBody(req))
-        if (writeAction==='preferences') broadcast({type:'preferences',data:{},at:Date.now()})
+        if (writeAction === 'preferences') broadcast({ type: 'preferences', data: { capture: result.mode !== 'manual' }, at: Date.now() })
         if(result?.ok===false) return json(res,409,{...result,error:result.message})
         return json(res,200,{ok:true,...result})
       } catch(error) {
@@ -982,7 +982,7 @@ const server = createServer(async (req, res) => {
         if (pathname === '/api/storage/reconcile-deleted') {
           if (body.confirmed !== true) return json(res, 400, { error: '需要明确确认' })
           if (!Array.isArray(body.notePaths) || !body.notePaths.length) return json(res, 400, { error: '缺少要清理的笔记列表' })
-          return json(res, 200, await engine.storage.reconcileDeleted(body.notePaths))
+          return json(res, 200, await engine.storage.reconcileDeleted(body.notePaths, body.token))
         }
         if (body.confirmed !== true) return json(res, 400, { error: '需要明确确认' })
         const { backup, ...result } = await engine.storage.confirm(body.token)
@@ -990,7 +990,9 @@ const server = createServer(async (req, res) => {
       } catch (error) {
         if (isArchiveRecordTooLarge(error)) return json(res, 409, error.toJSON())
         const message = /^[一-鿿]/.test(error.message) ? error.message : '操作未完成，请检查权限、剩余空间和学习档案'
-        return json(res, 409, { error: message })
+        const extra = {}
+        if (error?.code) extra.code = error.code
+        return json(res, 409, { ...extra, error: message })
       }
     }
 

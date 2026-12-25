@@ -23,7 +23,10 @@
 
 ## 启用学习档案与换机
 
-- `POST /api/storage/prepare` 的 `action` 为 `enable`、`handoff` 或 `takeover`。仅接受本机同源 JSON。暂停收录并清空处理队列后，返回备份文件数、笔记数与五分钟有效的随机令牌。
+- `POST /api/storage/prepare` 的 `action` 为 `enable`、`handoff` 或 `takeover`。仅接受本机同源 JSON。自动采样已暂停或处于仅手动模式且相关任务结束后，返回备份文件数、笔记数与五分钟有效的随机令牌。
+- `status.polling` 保留轮询启停选择，`status.today.capture` 表示偏好允许自动收录。仅在引擎启用、可写、轮询开启且偏好允许时定时采样。仅手动时启动或调整间隔均不触发定时采样。切换成功后广播 `preferences`，只附带 `capture` 布尔值。重新启用自动采样时不沿用旧观察。
+- 缺失核对、外部清理、档案准备和确认共用空闲检查。仍在自动采样、整理、批处理、局部编辑、恢复或生成知识对照时，不签发新凭据、不提交。缺失核对返回 `reason: busy` 和具体提示，操作冲突返回 HTTP 409 `storage-busy`。已在串行队列中的写入先完成，随后重新核验。只读恢复预演继续可用。
+- 知识对照从取材到报告保存完成期间计入在途任务。仅报告写入参与串行提交。落盘前，档案库复核当前清单与设备写入权，旧库核对是否新出现了学习档案或设备绑定。报告不产生学习记录。失去写入权后返回 `read-only`，不创建报告。
 - `POST /api/storage/confirm` 要求 `confirmed: true` 和刚才的 `token`。过期、重放、权限或输入变化均拒绝。成功返回备份目录名和设备状态。只读设备只有通过档案校验才能准备接管。
 
 - 使用学习档案须单独发起准备操作，检查当前库、登记和实例锁。确认操作只接受本机发放的短时令牌，执行前重新核对输入指纹并独立备份。普通 GET、安装、重启和重新检测都不能启用迁移或接管写入。
@@ -37,9 +40,11 @@
 
 - `GET /api/status` 的完整快照包含 `appVersion`，取自根目录 `package.json`，即使停用更新检查也可在「设置 → 关于」查看当前版本。
 - `GET /api/status?view=menubar` 返回精简状态和模型是否配置。`status.today.capture` 表示收录模式允许自动采样，仍需同时满足正在轮询、有写权限。`#preferences` 直接定位到收录偏好。
+- `status.today.cardCount` 为当天默认一轮可答的 0～3 题，按当前进度重新计算。首次准备、权限受阻、核对失败或超过 60 秒未核实时省略该字段，菜单仍可打开轻复习。每 5 秒请求状态且一轮核对在 5 秒内完成时，外部增删题后应在 40 秒内更新。文件不可读期间保留登记与进度，可读后重试。
 - `GET /api/preferences` 和 `POST /api/preferences` 使用 `{mode,authors,muted}`，模式为 `smart`、`authors` 或 `manual`。指定作者至少一人。
 - `GET /api/today` 返回当日条目、关联和探索问题。`POST /api/today/feedback` 接受 `{ notePath, action }`，`action` 可取 `open/seen/next/star/unstar/quiet/resume`。`seen` 消除提示，`open` 才计入重温记录。
 - `GET /api/reviews?scope=card` 接受 `more=1` 加练或 `notePath` 与 `all=1` 管理单篇。返回 `{ok,cards,done,more,total}`。`POST /api/reviews` 带 `{notePath,cardId,revision,rating}`，`again/hard/easy` 计次，`skip/pause/resume/pin/unpin` 只调整状态。相同操作重传上一修订号返回已有结果，其他过期写入返回 409。旧版不带 cardId 的整篇评分保留。
+- 每次生效的逐题操作都在 `learning.cards[cardId].notePath` 保存从登记原文取得的路径，已有路径与本题不一致时拒绝写入。旧记录缺此字段仍可读取。仅在用户对同一张卡片发起有效的新操作时记录路径，读取、重试和预演不改写旧记录。
 - `GET /api/explore` 返回有效笔记，带 `notePath` 返回单篇详情。`GET /api/notes/versions` 列出历史版本，带 `id` 比较内容。`POST /api/notes/{reflection,subject,restore-version,remove,restore}` 分别追加补充、改学科、回退、移出与恢复。回退时带预览中的 `hash` 与版本 `id`。移出保留原文件和进度。
 - `GET /api/explore?notePath=…` 每次从库中读取原文件，`readingTitle` 优先用原笔记标题，`text` 是自动区，`manual` 是手写补充，`hash` 对应整篇原文。`POST /api/notes/open` 只使用 `{ notePath }`，严格核对登记路径和视频身份，再由 macOS 调用 Obsidian。成功返回 `{ ok: true }` 表示系统已接受打开请求。客户端不能指定程序、库路径或 URI。
 - `POST /api/notes/subject-merge` 先提交 `{from,to}` 或 `{undo:true}` 预览，确认时带回 `token` 和 `apply:true`，名单或正文发生变化返回冲突。仅撤销最近一次合并中仍属于目标学科的原成员。`POST /api/notes/alias` 用 `{from,to}` 指定以后收录的归属，空目标解除别名。
@@ -666,11 +671,13 @@ export function toPosix(p: string): string
 
 export async function ensureVaultDirs({ vaultPath, noteRoot, stateDir }): Promise<void>
 export async function writeVideoNote({ vaultPath, noteRoot, subject, title, bvid, page = 1, videoId, source, expectedText?, previousNotePath, preservePreviousPath = false, content, force = false, layout, backupDir = '' }): Promise<{ relPath, absPath, skipped: boolean }>
-export async function updateSubjectManual({ vaultPath, noteRoot, subject, videos, layout }): Promise<{ relPath, absPath }>
-export async function updateOverview({ vaultPath, noteRoot, subjects, videos, layout }): Promise<{ relPath, absPath }>
-export async function writeIndexNote({ vaultPath, noteRoot, markdown }): Promise<{ relPath, absPath }>
-export async function writeConceptIndexNote({ vaultPath, noteRoot, markdown }): Promise<{ relPath, absPath }>
-export async function writeTagIndexNote({ vaultPath, noteRoot, markdown }): Promise<{ relPath, absPath }>
+type AutoPageIssue = { relPath: string, code: string, level: 'error' | 'warn', message: string, subject?: string }
+type AutoPageResult = { ok: true, relPath, absPath, created: boolean } | { ok: false, skipped: true, relPath, pageIssue: AutoPageIssue }
+export async function updateSubjectManual({ vaultPath, noteRoot, subject, videos, layout, existingOnly?, pathConflict? }): Promise<AutoPageResult | undefined>
+export async function updateOverview({ vaultPath, noteRoot, subjects, videos, layout }): Promise<AutoPageResult>
+export async function writeIndexNote({ vaultPath, noteRoot, markdown }): Promise<AutoPageResult>
+export async function writeConceptIndexNote({ vaultPath, noteRoot, markdown }): Promise<AutoPageResult>
+export async function writeTagIndexNote({ vaultPath, noteRoot, markdown }): Promise<AutoPageResult>
 export async function writeWeeklyReview({ vaultPath, noteRoot, label, markdown }): Promise<{ ok: true, relPath, absPath, skipped: boolean }>
 export async function writeTranscriptNote({ vaultPath, noteRoot, noteName, content }): Promise<{ relPath, absPath }>
 export async function readTranscriptNote({ vaultPath, noteRoot, noteName, owner = '', allowUnowned = false }): Promise<string | null>
@@ -680,8 +687,8 @@ export async function writeVaultText({ vaultPath, relPath, content, expectedText
 // expectedText 存在时写前比对原文，发生冲突则停止。
 // backup 可传 { root, destRelPath }；同一写入任务先备份原文，再更新标签。
 export async function updateNoteTags({ vaultPath, notePath, tags, backup?, expectedText? }): Promise<{ ok: boolean, relPath?: string, error?: string }>  // 只改 frontmatter 的 tags 行
-export async function writeConceptPage({ vaultPath, noteRoot, name, markdown }): Promise<{ relPath, absPath }>
-export async function writeTopicPage({ vaultPath, noteRoot, name, markdown }): Promise<{ relPath, absPath }>
+export async function writeConceptPage({ vaultPath, noteRoot, name, markdown }): Promise<AutoPageResult>
+export async function writeTopicPage({ vaultPath, noteRoot, name, markdown }): Promise<AutoPageResult>
 export async function updateNoteReview({ vaultPath, notePath, review }): Promise<{ ok: boolean, relPath?: string, error?: string }>  // format 5 优先改 seen-meta.review；没有 seen-meta 时回退 frontmatter 的 review 行
 export async function updateNoteType({ vaultPath, notePath, contentType, locked = true, reason = '', backup }): Promise<{ ok: boolean, relPath?: string, contentType?: string, contentTypeLocked?: boolean, label?: string, code?: string, error?: string }>
 // 只改类型字段：读文件 → patchNoteTypeMarkdown → 可选备份 → atomicWrite；不新建文件、不动正文/MANUAL/路径；缺文件 note-not-found，旧格式 note-format-unsupported
@@ -701,7 +708,10 @@ export async function runVaultTask(task: () => Promise<T>): Promise<T>  // 供 v
 - vault 内相对路径不得通过 `..` 越过 vault 根目录；所有 vault 读写必须经 `core/lib/vault-path.js` 的 `resolveVaultPath` / `safe*` 校验（对最深已存在祖先做 realpath，写拒绝最终符号链接，读允许指向 vault 内部的符号链接）。只处理符号链接，不处理硬链接，不宣称完全隔离。
 - 视频笔记同名时按 B 站 BV + 分 P，或其他平台来源 + 视频 ID 判断是否为同一条视频。已确认同一条且 `force=false` 返回 `{ skipped: true }`；`force=true` 时备份并更新对应文件。身份不同或无法确认时使用带标识的同名副本，不能覆盖原笔记；引擎指定 `preservePreviousPath` 时，沿用已登记路径。旧笔记的编号相符或是无编号的兼容视频笔记才可覆盖，路径身份冲突时报错。
 - 字幕存档按所属笔记路径确认身份；同名且属于不同笔记或身份不明的旧文件不得覆盖，使用新副本并在状态中记录实际 `transcriptPath`。重整理优先读取状态中的路径，再校验所属笔记；缺少所属路径且有同名历史笔记时，拒绝推测归属。
-- 学习手册/总览只替换 AUTO 区；文件不存在则创建（含 frontmatter、H1、AUTO 区、用户区）。
+- 总览、三篇索引、学科手册、概念页和主题综述共用 `note-sections.js` 的 `inspectAutoBlock(text)`，只替换正文中独占一行、唯一且正序的一对 AUTO 标记内部。边界不能跨入「我的补充」、MANUAL 或隐藏元数据。退出收录也遵守此规则，仍按类型、标题核对归属。已有无标记文件（可能是旧版）只提示核对，不追加、不迁移。半边、重复、嵌套、倒序和可疑的残缺标记均为错误。自建无关文件不接管。
+- 确实不存在的文件独占创建完整骨架。新内容不得引入保留标记，写入前验证候选、核对区外原文与磁盘版本。只隔离有问题的页面，重建增加 `partial: true` 和 `pageIssues`（相对路径、原因码与级别），保持其他页面和学习档案可用。权限、目录、超时、普通读写故障沿用原错误处理。诊断不含正文。
+- 手册的 `videos` 为空或 `existingOnly` 为真时，文件不存在直接返回 `undefined`，不创建文件或目录。已有手册核对开头属性中的类型、所属学科与手册标题，归属不明、路径冲突或自动区异常时保留并报告。空列表使用既有「暂无视频」版式，恢复后按最新可见列表重绘。重建前按全部登记核对路径，文件名清洗、Unicode 规范化或忽略大小写后重名，或与已登记原文路径冲突时，传入 `pathConflict` 阻止改写和新建。
+- 问答初筛与实际取材均核对自动区，异常页即使标题命中也不得入选。完整状态的 `status.pageIssues` 列出重建时跳过的页面。问答期间识别的异常生成页可在本地通过 `pageIssues` 提示，诊断信息不进入模型。普通本地搜索不受此限制。离线自检逐页报告，明确损坏返回非零退出码。修正后重新检查，不缓存无效结论。
 - 返回的 `relPath` 是相对 vault 的 POSIX 路径，不含 `.md` 以外的变化。
 
 ## lib/concept.js
@@ -782,10 +792,13 @@ export function buildTopicPageMarkdown({ name, videos, concepts, noteRoot }): st
 export function buildHistoryFromState(state): Array<VideoRecord>
 export function videosForManual(state, subject): Array<any>
 export function findDuplicateVideos(history): Array<{ identity, notes }>
-export async function writeKnowledgeIndexes({ vaultPath, noteRoot, history }): Promise<void>
-export async function rebuildKnowledgePages({ vaultPath, noteRoot, state, layout, manualSubjects?, log }): Promise<{ videos, concepts, topics, subjects }>
+export async function writeKnowledgeIndexes({ vaultPath, noteRoot, history }): Promise<AutoPageIssue[]>
+export async function rebuildKnowledgePages({ vaultPath, noteRoot, state, layout, manualSubjects?, log }): Promise<{ videos, concepts, topics, subjects, partial?: true, pageIssues?: AutoPageIssue[] }>
 // 顺序：视频索引 / 概念索引 / 标签索引 → 概念页 → 主题页 → 每学科手册 → 总览
 // 主题页的「相关概念」只保留当前建成的概念页。退出建页范围的旧页保留手写内容与路径，并更新 AUTO 区。
+// subjects 与总览仅计可见学科，maintain-vault --dry-run 使用相同统计。手册按登记且有视频数组的学科处理，含空数组、全部移出或失败。
+// manualSubjects 省略时处理全部登记学科，传 [] 时不碰手册。选中学科的两种布局均更新已有手册，仅当前布局可新建。
+// 手册跳过的 pageIssues 附 subject，局部重建保留其他学科的提示。同一冲突路径只提示一次。
 ```
 
 ## lib/vault-access.js
@@ -821,14 +834,28 @@ export function createVaultQueue(): { run(task): Promise, drain({ timeoutMs = 20
 
 ```js
 export async function searchVault({ vaultPath, noteRoot, query, limit = 20, ...options }): Promise<Array<{ title, relPath, snippet, score, kind, match }>>
-// options 支持 kinds、exclude、include(fullRel, kind) 和打分前的 transform(content, kind)。
-// 扫 <root> 下 .md（跳过 . 开头与 _备份，深度 ≤6，单文件 ≤200KB，≤2000 文件）；文件名命中 ×3、正文命中 ×1
-// 查询按空白拆词；没有空白时用 Intl.Segmenter('zh') 分词（如「梯度损失」→「梯度」「损失」）
+// options 支持 kinds、exclude、include(fullRel, kind) 和打分前的 transform(content, kind, fullRel)。
+// 扫 <root> 下 .md（跳过 . 开头与 _备份，深度 ≤6，单文件 ≤200KB，≤2000 文件）；文件名命中 ×3，正文按具体词长度加权（上限 6）。
+// 查询经 splitTerms 过滤停用词；没有空白时用 Intl.Segmenter('zh') 分词，并保留可证明的中文复合词（如「学习率」「独热编码」）。
+// 仅对含至少一个原问题锚点的查询启用有限本地问法扩展。扩展词权重为 1，原问题词保持原权重；没有原问题直接命中的篇目不会因扩展词入选。
+// 被更长词包含的短词由 selectSpecificTerms 排除，避免泛标题或短词重复抬分。
+export function selectSpecificTerms(terms: string[]): string[]
 // kind：视频笔记 / 字幕 / 学科手册 / 概念页 / 主题综述 / 周回顾 / 索引；match：title（命中文件名）| content（命中正文）
 export async function searchVaultDetailed({ vaultPath, noteRoot, query, limit = 20, ...options }): Promise<{ results: Array<...>, scanned, skipped, truncated }>
 // 同上，但带扫描统计：scanned 实际枚举的 .md 数、skipped 读取失败或超限跳过的文件数、truncated 是否因 2000 文件/深度上限提前停止
 export async function listMarkdownFiles({ vaultPath, noteRoot = '视频笔记' }): Promise<string[]>
 // 返回 .md 绝对路径；规则同 searchVault（自检脚本用它遍历笔记库）
+```
+
+## lib/query-expansion.js
+
+```js
+export function expandQueryTerms(query: string, terms: string[]): {
+  originalTerms: string[], expandedTerms: string[], terms: string[]
+}
+// 只返回源码中明确列出的高置信度本地扩展；没有实质原词锚点时 expandedTerms 为空。
+// 扩展词只参与 searchVault 的候选排序，不进入 locate 或 retrieveEvidence 的字幕证据匹配。
+export const LOCAL_QUERY_EXPANSION_RULES: ReadonlyArray<{ id: string, trigger: string, additions: string[] }>
 ```
 
 ## lib/transcript-audit.js
@@ -1183,8 +1210,10 @@ Lane B 的 `analyze.js` 用 `parseClock` 语义替代现有 `clockToSeconds` 的
 - 终态为 `committed`、`unchanged`、`partial`、`cancelled`、`failed`、`recovery-required`。`partial` 与 `recovery-required` 的任务响应追加 `recovery:{ required, retryable:false, state, guidance }`；`recovery-required` 的 `required` 为 true。客户端不得把它们当普通失败自动重试。
 
 ### 临时复测与证据
-- `POST /api/retest/add`（`{ notePath, cardId }`）→ 200 与 `study.write('retest-add')` 同形：`{ ok:true, count, total, items, added:boolean, item }`；已存在则 `added:false`。`POST /api/retest/answer`（再加 `rating: 'again' | 'hard' | 'easy'`）→ `{ ok:true, count, total, items, item }`；`POST /api/retest/clear`（可带 `notePath` 与 `cardId` 清一条，否则全清）→ `{ ok:true, count, total, items }`。
-- 复测队列只在内存，跨本地日期 `dateKey()` 变化时清空；不改 `learning` 的正式排期、streak、revision，也不写 session。未知卡或非法评分走 409 错误通道。`item` 形状为 `{ notePath, cardId, question, answer, contentRevision, addedAt, rating, answeredAt }`。`GET /api/card-evidence` 继续遵守 Wave 3 的只读证据契约。
+- `GET /api/retest`、`study.read('retest' | 'retest-queue')` 和轻复习响应的 `retest` 返回同一队列视图。所有成功响应含 `{ ok:true, count, total, items }`。count 和 total 只计当前可复测的题。暂时无法读取时另给 `unavailable` 数量，不返回这些题的内容。已失效的题直接移除，不替换成新题。
+- `POST /api/retest/add` 传 `{ notePath, cardId, contentRevision }`，返回队列及 `{ added, item }`。同版重复加入沿用原项。每次实际加入生成新的内存 `entryId`。作答 `POST /api/retest/answer` 在上述三个字段之外还须带该 `entryId` 和 `rating: 'again' | 'hard' | 'easy'`，返回队列及更新后的 `item`。只接受与当前题目及本次加入一致的请求。旧页面缺少版本或编号时须重新读取，不能静默沿用最新版本。
+- `POST /api/retest/clear` 传空对象清空本轮，单题清除带 `notePath, cardId, contentRevision, entryId`，不得把残缺参数当成全清。未知卡、非法评分、过期或暂不可读均返回 409，`retest-stale` 和 `retest-unavailable` 供网页重新取队列。每个成功返回的条目含 `{ notePath, cardId, contentRevision, entryId, question, answer, addedAt, rating, answeredAt }`，题文取自本次核对。
+- 复测只在内存保留，跨本地日期 `dateKey()`、重启、网页整页加载或主动清空时结束本轮。页内切换不清空。核对全部可见且符合条件的原卡，不受当天到期、正式评分修订号或每轮题数影响。复测不改 `learning` 的正式排期、streak、revision，也不写 session。`GET /api/card-evidence` 沿用 Wave 3 只读契约。
 
 ### 模型用量
 - `GET /api/usage?month=YYYY-MM` → 200 `{ ok:true, version, updatedAt, month, summary, months, lastError }`。`summary` 包含 `businessCalls`、`requests`、`actualRequests`、`elapsedMs`、`inputTokens`、`outputTokens`、`totalTokens`、`usageAvailableCalls`、`usageUnknownCalls`、`outcomes`，以及按 `stage`、`model`、`provider` 的数组分组；无 usage 的调用记为 `usageAvailable:false`，不重放请求、不伪造 token。用量账本位于 `<stateDir>/usage.json`（v1，0600，原子写），写失败只记 `lastError`，不影响总结或问答。
@@ -1239,12 +1268,18 @@ Lane B 的 `analyze.js` 用 `parseClock` 语义替代现有 `clockToSeconds` 的
 
 ---
 
-## v0.10.1 笔记安全彻底删除与外部删除温和清理契约（2026-12-16）
+## v0.10.1 笔记安全彻底删除与外部删除核对（2026-12-25）
 
-- `core/lib/obsidian.js` 导出 `deleteVaultFile({ vaultPath, relPath, expectedText })`：经 `runVaultTask` 串行队列与超时熔断执行，可选 `expectedText` 精确比对后 `safeUnlink`（拒绝符号链接与越界路径）。
-- `POST /api/notes/delete`（`study.write('delete', { notePath, hash? })`）：
-  - 支持删除活跃笔记与已移出笔记；先统计关联 `learning.sessions`。若 `sessionCount > 0`，拒绝并返回 HTTP 409 `{ code: 'note-has-sessions', sessionCount, error }`，不触碰磁盘与档案（兼容学习档案 v2 不允许删除 `session:` 条目的硬约束）。
-  - 否则先将 `meta.json`、`note.md` 及归属校验通过的 `transcript.md` 备份到 `<stateDir>/../backups/deleted/<ts>-<id>/`（目录 `0700`、文件 `0600`），调用 `deleteVaultFile` 删除原笔记与归属字幕，清理 `state` 全部引用（`subjects`/`removed`/`kept`/`learning`/`subjectMerge`/`seen`），若无其他存活同源笔记且平台键满足档案白名单则记为 `user-ignored`，落盘并重建派生页、提交学习档案变更。
-- `GET /api/storage/missing-notes`（`storage.missingNotes()`）：只读检查已登记笔记是否缺失，返回 `{ mode, canReconcile, reason, hasUnregisteredNotes, unregisteredNotesCount, missing: [{ notePath, title, subject, createdAt, removed, transcriptPath, transcriptExists, sessionCount, canClean }] }`；不降低学习档案 v2 的完整性校验。`storage.status()` 同步暴露 `missingNotesCount`、`cleanableMissingCount`、`hasUnregisteredNotes`。
-- `POST /api/storage/reconcile-deleted`（`storage.reconcileDeleted(notePaths)`）：列入 `READ_ONLY_POSTS`，校验本机 `Origin` 与 `confirmed === true`；仅在当前设备是写入者、无 pending 事务、在场笔记无其他冲突、笔记目录无未登记新文件（防误把外部重命名当删除）、全部缺失笔记均 `canClean` 且一次性确认覆盖全部缺失笔记时执行：备份并删除孤立归属字幕、以 `buildReconcileArchiveState` 构建清理后状态、重建派生页、`io.commit` 提交 v2 档案并立即解除只读恢复 `writer` 模式。
-- 网页入口：阅读弹窗顶部操作栏与「整理与管理」、知识库卡片行内操作栏（「移出」「删除」）及「已移出」列表（「彻底删除」）；遇到 409 `note-has-sessions` 时一键引导改用「移出知识库」。顶部只读提示胶囊检测到缺失笔记时显示「检测到 N 篇笔记已删除 · 点此核对」，点击直达「设置 → 数据与恢复」的核对清理卡片。
+- `POST /api/notes/delete` 只允许删除执行时仍能从登记路径严格读回、类型和来源身份（平台、视频 ID、B 站分 P）一致的原文。`notePath` 找不到只表示暂时无法定位，不得进入“仅备份字幕、清登记”的分支。
+- 旧路径失效时，主动核对会在同一 Obsidian 库内补查管理根目录以外的 Markdown。按文件自身的 `video` / `video-note` 类型、来源元数据和链接核对身份。改名、移动、多个候选、身份冲突、扫描不完整或读取失败都保留原文、字幕、登记、进度、移出状态和去重记录，并返回可区分的 409 原因。
+- `GET /api/storage/missing-notes` 与 `POST /api/storage/reconcile-deleted` 共用上述候选识别。提交开始前和首次破坏性操作前必须重新读取登记、扫描候选、核对确认清单、文件身份、版本和字幕归属。确认过期或批次任一目标发生变化时停止整批，要求重新检查。
+- 仅可清理的本机核对结果提供一次性 `token`，有效期 5 分钟，以最后一次检查为准。提交须携带该值、`confirmed: true` 和核对过的 `notePaths`。档案库须覆盖全部缺失项。缺少凭据、重复提交或版本变化返回 409 `storage-confirmation-expired`。凭据只留在运行中实例与核对页，不写入磁盘、日志或导出报告。
+- 启动只统计管理目录内的缺失情况，待主动核对后才计入可清理数量。独立登记且身份匹配的同源笔记不当作未登记副本。最后一篇同源登记移除前不得写入整条视频的忽略记录。相对路径只用于本机核对，扫描结果不进入模型、索引或档案。
+- 只有确认原文确已删除、没有身份候选、没有答题历史且备份成功时，才可删除已核对归属的字幕、清理登记并重建派生页。外部清理仍需本机 Origin、明确确认、实例锁、可写设备、无忙碌任务和完整学习档案。中途 I/O 失败时保留备份和恢复线索，不宣称跨文件原子性。
+
+- `study.write('delete', { notePath, hash? })` 同时保护活跃与已移出笔记。存在正式答题历史时返回 409 `note-has-sessions` 和 `sessionCount`。原文缺失、疑似移动、多个候选、来源冲突、版本变化、读取失败、扫描不完整和字幕归属异常分别返回 `note-not-found`、`note-moved`、`note-ambiguous`、`note-identity-conflict`、`note-changed`、`note-read-failed`、`note-scan-incomplete` 和 `note-transcript-conflict`。
+- 备份位置为 `<stateDir>/../backups/deleted/<ts>-<id>/`。目录权限 0700，文件权限 0600。写入 `meta.json`、在场的 `note.md` 和已核对的 `transcript.md`，逐个读回比对。失败返回 `note-backup-failed`。普通删除须先按 `expectedText` 删除原文，成功后才删除字幕。通过异步 vault 守卫，禁止越库或通过符号链接操作。
+- `storage.missingNotes()` 返回 `mode`、`canReconcile`、`reason`、未登记统计、`missing` 和可选的 `token`。缺失项包含原路径、标题、学科、创建时间、移出状态、字幕路径与存在性、答题次数、`canClean`、`reason`、`scanComplete`、`candidates`。状态接口只带汇总计数。完整扫描仅覆盖同库 Markdown，排除档案、备份、回收站和工具目录。
+- `storage.reconcileDeleted(notePaths, token)` 在原有写入队列中执行。档案库清理前须核对当前写入设备和完整档案，使用 `buildReconcileArchiveState` 预演剩余条目的归属，再逐件比对、执行和提交。缺失时只读实例可进入核对页，原先的实例锁、设备写入权和未完成事务保护始终有效。
+- 未启用学习档案时，普通删除和外部清理先核对卡片进度与答题记录。按登记原文解析的完整 `cardId` 核实旧进度，包括已移出和同源的独立笔记。原文缺失时，仅清理有明确路径且无矛盾、无答题历史的目标标记。归属不明、相互矛盾或清理会遗留无法匹配的进度时整批停止，返回 `card-progress-conflict`，不提供确认凭据。提交和备份后复查，过期确认仍返回 409。只提示恢复方法，不返回卡片内容、编号或进度详情。
+- 阅读页、知识库卡片与已移出列表共用删除保护。顶部提示只说明暂时找不到。仅本机「数据与恢复」展示候选相对路径，发生冲突时隐藏确认选项。旧确认失效需重新检查。

@@ -479,6 +479,53 @@ async function prepareFixture(t) {
   return { f, api, offer, documents, row, state }
 }
 
+test('仅手动时可以核对、启用和交接，恢复自动收录后旧确认不能放行', async t => {
+  const { api, f } = await prepareFixture(t)
+  const mode = m => api.study.write('preferences', { mode: m, authors: ['作者'] })
+  api.setPollInterval(600000)
+  api.start()
+  for (const m of ['smart', 'authors']) {
+    await mode(m)
+    assert.equal((await api.storage.missingNotes()).reason, 'busy')
+    await assert.rejects(api.storage.prepare('enable'), { code: 'storage-busy' })
+  }
+  await mode('manual')
+  assert.equal((await api.storage.missingNotes()).reason, 'none')
+  assert.equal((await api.storage.confirm((await api.storage.prepare('enable')).token)).mode, 'writer')
+  const status = await api.getStatus({ compact: true })
+  assert.equal(status.polling, true)
+  assert.equal(status.today.capture, false)
+  const stale = await api.storage.prepare('handoff')
+  await mode('smart')
+  await assert.rejects(api.storage.confirm(stale.token), { code: 'storage-busy' })
+  assert.equal(api.storage.status().mode, 'writer')
+  await mode('manual')
+  const release = await api.storage.prepare('handoff')
+  assert.equal((await api.storage.confirm(release.token)).mode, 'reader')
+  assert.equal(api.isStarted(), false)
+  assert.equal(api.isReadOnly(), true)
+  assert.equal((await previewStorage(f)).rehearsal.ok, true)
+  const takeover = await api.storage.prepare('takeover')
+  assert.equal((await api.storage.confirm(takeover.token)).mode, 'writer')
+})
+
+test('仅手动启动和调整轮询间隔不采样，显式暂停后切回智能仍暂停', async t => {
+  const f = await fixture(t)
+  const { documents, state } = sample()
+  await installFiles(f, documents)
+  await writeFile(join(f.stateDir, 'state.json'), JSON.stringify({ ...state, preferences: { mode: 'manual' } }))
+  const api = await f.boot({ autoStart: true, pollIntervalMs: 600000 })
+  api.setPollInterval(500000)
+  assert.equal(api.isStarted(), true)
+  assert.ok((await api.storage.prepare('enable')).token)
+  await assert.rejects(api.study.write('preferences', { mode: 'authors' }), /指定作者/)
+  assert.equal((await api.storage.missingNotes()).reason, 'none')
+  api.stop()
+  await api.study.write('preferences', { mode: 'smart' })
+  assert.equal(api.isStarted(), false)
+  assert.ok((await api.storage.prepare('enable')).token)
+})
+
 test('预览过期不能写档案，独立备份可逐项校验，迁移保留所有原文', async t => {
   const { f, api, offer, documents } = await prepareFixture(t)
   const { digest } = await import('../lib/note-versions.js')
@@ -948,6 +995,38 @@ test('LV-W2-01 storageSession.open 校验 rebuild 返回值：{ok:true} 正常�
   assert.match(thrown.session.api.status().lastError.message, /重建回调抛错/)
 })
 
+for (const archive of [false, true]) {
+  test((archive ? '学习档案' : '旧库') + '启动和两次重建隔离异常页，手动修正后清除提醒', async t => {
+    const { f, api, offer } = await prepareFixture(t)
+    if (archive) await api.storage.confirm(offer.token)
+    const { cp } = await import('node:fs/promises')
+    const b = await fixture(t)
+    await cp(f.vaultPath, b.vaultPath, { recursive: true })
+    for (const name of archive ? ['state.json', 'storage-device.json'] : ['state.json']) {
+      await cp(join(f.stateDir, name), join(b.stateDir, name))
+    }
+    const path = join(b.vaultPath, noteRoot, '视频索引.md')
+    const damaged = '<!-- AUTO:START -->\n原来的自动段\n## 我的补充\n只在本地的想法  \n'
+    await writeFile(path, damaged)
+    const booted = await b.boot()
+    assert.equal(booted.isReadOnly(), false)
+    if (archive) assert.equal(booted.storage.status().mode, 'writer')
+    assert.equal(await readFile(path, 'utf8'), damaged)
+    for (let n = 0; n < 2; n++) {
+      const result = await booted.rebuildKnowledgePages()
+      assert.equal(result.ok, true)
+      assert.equal(result.partial, true)
+      assert.equal(result.pageIssues[0].code, 'auto-missing-end')
+      assert.equal(await readFile(path, 'utf8'), damaged)
+      assert.ok(!JSON.stringify(result).includes('只在本地的想法'))
+    }
+    await writeFile(path, damaged.replace('## 我的补充', '<!-- AUTO:END -->\n## 我的补充'))
+    assert.ok(!(await booted.rebuildKnowledgePages()).partial)
+    assert.equal((await booted.getStatus()).pageIssues, undefined)
+    assert.match(await readFile(path, 'utf8'), /经度[\s\S]*只在本地的想法  \n$/)
+  })
+}
+
 test('LV-W2-01 真实启动在 storage-checking 中重建派生页并开放 writer，其他只读仍受保护', async t => {
   const { cp } = await import('node:fs/promises')
   const { f, api, offer } = await prepareFixture(t)
@@ -956,11 +1035,15 @@ test('LV-W2-01 真实启动在 storage-checking 中重建派生页并开放 writ
   await cp(f.vaultPath, b.vaultPath, { recursive: true })
   for (const name of ['state.json', 'storage-device.json']) await cp(join(f.stateDir, name), join(b.stateDir, name))
   const indexPath = join(b.vaultPath, noteRoot, '视频索引.md')
-  await writeFile(indexPath, '旧索引占位')
+  await writeFile(indexPath, '<!-- AUTO:START -->\n旧索引占位\n<!-- AUTO:END -->\n')
+  const legacy = join(b.vaultPath, noteRoot, '概念索引.md')
+  await writeFile(legacy, '旧版无标记，保留尾部空格  ')
   const booted = await b.boot()
   assert.equal(booted.storage.status().mode, 'writer')
   assert.equal((await booted.getStatus()).readOnlyReason, '')
   assert.match(await readFile(indexPath, 'utf8'), /经度/)
+  assert.equal(await readFile(legacy, 'utf8'), '旧版无标记，保留尾部空格  ')
+  assert.equal((await booted.getStatus()).pageIssues[0].code, 'auto-missing')
 
   const blocked = await fixture(t)
   await writeFile(join(blocked.vaultPath, notePath), '已有旧笔记')

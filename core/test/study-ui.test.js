@@ -193,7 +193,7 @@ const link = (root, text) => {
 }
 
 const card1 = {
-  notePath: '视频笔记/笔记/地理/经度.md', cardId: 'c1', revision: 1,
+  notePath: '视频笔记/笔记/地理/经度.md', cardId: 'c1', revision: 1, contentRevision: 'version1',
   question: '经度是什么？', answer: '地球表面上某点的东西位置。', title: '经度', subject: '地理',
   source: 'youtube', url: 'https://www.youtube.com/watch?v=Journey0000',
 }
@@ -208,6 +208,10 @@ function makeBackend(overrides = {}) {
     const { path, method, query, body } = call
     if (method === 'GET' && path === '/api/reviews') {
       return { ok: true, cards: state.cards, total: state.cards.length, more: false, retest: { ok: true, count: state.retest.length, total: state.cards.length, items: state.retest } }
+    }
+    if (method === 'GET' && path === '/api/retest') {
+      if (overrides.onRetest) return overrides.onRetest(state)
+      return { ok: true, items: structuredClone(state.retest) }
     }
     if (method === 'GET' && path === '/api/card-evidence') {
       state.evidenceCalls.push(call)
@@ -225,7 +229,7 @@ function makeBackend(overrides = {}) {
       state.retestCalls.push(call)
       const card = state.cards.find(item => item.notePath === body.notePath && item.cardId === body.cardId)
       const exists = state.retest.some(item => item.notePath === body.notePath && item.cardId === body.cardId)
-      if (!exists) state.retest.push({ ...card, rating: null, addedAt: 1 })
+      if (!exists) state.retest.push({ ...card, rating: null, addedAt: 1, entryId: 'entry-' + card.cardId })
       return { ok: true, added: !exists, count: state.retest.length, total: state.cards.length, items: state.retest }
     }
     if (method === 'POST' && path === '/api/retest/answer') {
@@ -397,7 +401,7 @@ test('W3.3：本轮临时复测独立作答并清空，不写正式复习记录'
   await button(box, '加入本轮复测').click()
   await settle()
   assert.equal(backend.retestCalls.at(-1).path, '/api/retest/add')
-  assert.deepEqual(backend.retestCalls.at(-1).body, { notePath: card1.notePath, cardId: 'c1' })
+  assert.deepEqual(backend.retestCalls.at(-1).body, { notePath: card1.notePath, cardId: 'c1', contentRevision: 'version1' })
   assert.equal(button(box, '已加入本轮复测').disabled, true)
   assert.match(box.textContent, /本轮临时复测/)
   await button(box, '开始本轮复测').click()
@@ -410,6 +414,9 @@ test('W3.3：本轮临时复测独立作答并清空，不写正式复习记录'
   const answerCall = backend.retestCalls.filter(call => call.path === '/api/retest/answer').at(-1)
   assert.equal(answerCall.body.rating, 'easy')
   assert.equal(answerCall.body.cardId, 'c1')
+  assert.equal(answerCall.body.contentRevision, 'version1')
+  assert.equal(answerCall.body.entryId, 'entry-c1')
+  assert.equal(calls.filter(c => c.path === '/api/retest').length, 2)
   assert.equal(backend.reviewCalls.length, 1, '复测不改正式评分')
   assert.equal(backend.reviewCalls.filter(call => call.method === 'POST').length, 1)
   assert.match(box.textContent, /本轮结果：记住了/)
@@ -420,6 +427,114 @@ test('W3.3：本轮临时复测独立作答并清空，不写正式复习记录'
   assert.deepEqual(backend.retestCalls.at(-1).body, {})
   assert.match(box.textContent, /轻复习/)
   assert.equal(backend.retest.length, 0)
+})
+
+test('复测揭晓时旧题消失，切到剩余题且不泄露答案，最后一题失效回到轻复习', async () => {
+  const backend = makeBackend()
+  const { box, toasts } = await harness({ backend })
+  await button(box, '查看答案').click()
+  await button(box, '忘了').click()
+  await button(box, '加入本轮复测').click()
+  backend.retest.push({ ...card2, entryId: 'second' })
+  await button(box, '开始本轮复测').click()
+  backend.retest.shift()
+  await button(box, '查看答案').click()
+  assert.match(box.textContent, /本初子午线/)
+  assert.doesNotMatch(box.textContent, /经度是什么|格林尼治|东西位置/)
+  assert.ok(toasts.at(-1))
+  await button(box, '查看答案').click()
+  assert.match(box.textContent, /格林尼治/)
+  backend.retest.length = 0
+  const handle = backend.handler
+  backend.handler = async call => {
+    if (call.path === '/api/retest/answer') throw Object.assign(new Error('已变化'), { status: 409 })
+    return handle(call)
+  }
+  await button(box, '记住了').click()
+  assert.equal(byClass(box, 'retest-card').length, 0)
+  assert.doesNotMatch(box.textContent, /本轮结果|格林尼治/)
+  assert.equal(backend.reviewCalls.length, 1)
+})
+
+test('复测原文暂不可读时可重新检查，切题依据本次加入编号而非旧数组位置', async () => {
+  let available = false
+  const backend = makeBackend({ onRetest: s => available
+    ? { items: structuredClone(s.retest) } : { items: [], unavailable: 1 } })
+  const { box } = await harness({ backend })
+  await button(box, '查看答案').click()
+  await button(box, '忘了').click()
+  await button(box, '加入本轮复测').click()
+  await button(box, '开始本轮复测').click()
+  assert.equal(byClass(box, 'retest-card').length, 0)
+  available = true
+  backend.retest.push({ ...card2, entryId: 'second' })
+  await button(box, '重新检查').click()
+  await button(box, '开始本轮复测').click()
+  backend.retest.shift()
+  await button(box, '下一题').click()
+  assert.match(box.textContent, /本初子午线/)
+  assert.doesNotMatch(box.textContent, /格林尼治/)
+})
+
+test('复测加入响应晚到不重绘下一道正式题，也不丢掉本轮入口', async () => {
+  const backend = makeBackend()
+  const { box } = await harness({ backend })
+  const original = backend.handler
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  backend.handler = async call => {
+    if (call.path === '/api/retest/add') await gate
+    return original(call)
+  }
+  await button(box, '查看答案').click()
+  await button(box, '忘了').click()
+  const adding = button(box, '加入本轮复测').click()
+  await button(box, '下一题').click()
+  await button(box, '查看答案').click()
+  assert.match(box.textContent, /格林尼治/)
+  release()
+  await adding
+  await settle()
+  assert.match(box.textContent, /格林尼治/)
+  assert.ok(button(box, '开始本轮复测'))
+  await button(box, '清空本轮').click()
+  assert.match(box.textContent, /格林尼治/)
+})
+
+test('复测切回轻复习后慢到的揭晓不能覆盖当前题或接管快捷键', async () => {
+  let release, delay = false
+  const gate = new Promise(resolve => { release = resolve })
+  const backend = makeBackend({ onRetest: async s => {
+    if (delay) await gate
+    return { items: structuredClone(s.retest) }
+  } })
+  const { box } = await harness({ backend })
+  await button(box, '查看答案').click()
+  await button(box, '忘了').click()
+  await button(box, '加入本轮复测').click()
+  await button(box, '开始本轮复测').click()
+  delay = true
+  const reveal = button(box, '查看答案').click()
+  await button(box, '回到轻复习').click()
+  release()
+  await reveal
+  await settle()
+  assert.equal(byClass(box, 'retest-card').length, 0)
+  assert.match(box.textContent, /本初子午线/)
+  assert.doesNotMatch(box.textContent, /格林尼治|东西位置/)
+})
+
+test('复测在正式题下清空后可以重新加入，正式评价不重复提交', async () => {
+  const { box, backend } = await harness()
+  await button(box, '查看答案').click()
+  await button(box, '忘了').click()
+  await button(box, '加入本轮复测').click()
+  await button(box, '清空本轮').click()
+  const add = button(box, '加入本轮复测')
+  assert.equal(Boolean(add.disabled), false)
+  await add.click()
+  assert.equal(backend.retest.length, 1)
+  assert.equal(backend.reviewCalls.length, 1)
 })
 
 test('W3.3：#cards 查看答案与换题后焦点留在稳定容器，快捷键不重复提交', async () => {

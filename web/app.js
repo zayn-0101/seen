@@ -182,8 +182,8 @@ function readOnlyDetail(status = {}) {
   const missingCount = Number(state.snapshot?.storage?.missingNotesCount) || 0
   if (status.readOnlyReason === 'storage-archive' && missingCount > 0) {
     return {
-      label: '检测到 ' + missingCount + ' 篇笔记已删除 · 点此核对',
-      title: '检测到你在 Obsidian 中删除了 ' + missingCount + ' 篇笔记，请打开「设置 → 数据与恢复」确认清理并恢复写入',
+      label: missingCount + ' 篇笔记暂时找不到 · 点此核对',
+      title: '请打开「设置 → 数据与恢复」，检查笔记是否改名、移动或尚未同步',
     }
   }
   if (status.readOnlyReason?.startsWith('storage-')) {
@@ -788,6 +788,17 @@ function renderAskAnswer(data) {
   const citationsByPath = new Map(citations.map((item) => [item.notePath, item.title]))
   const body = renderMarkdown(data.answer, { el, openNote: openNoteInObsidian, citations: citationsByPath })
   box.replaceChildren(body)
+  if (data.pageIssues?.length) {
+    const known = new Set((state.snapshot?.status?.pageIssues || []).map(item => item.relPath))
+    const extra = data.pageIssues.filter(item => !known.has(item.relPath))
+    if (extra.length) {
+      const notice = el('details', 'quality-hint')
+      const list = el('ul')
+      for (const issue of extra) list.append(el('li', '', issue.relPath + '　' + issue.message))
+      notice.append(el('summary', '', '本次检索跳过 ' + extra.length + ' 个需要核对的页面'), list)
+      box.append(notice)
+    }
+  }
   for (const source of data.sources || []) {
     const registered=state.history?.some(r=>r.notePath===source.notePath)
     const button = el(registered?'button':'a','local-source',source.title+' · '+(source.evidence?.text || source.snippet || '打开原文'))
@@ -959,7 +970,7 @@ function historyItem(row) {
     deleteBtn.setAttribute('aria-label', '彻底删除：' + (row.title || row.notePath))
     deleteBtn.addEventListener('click', async (event) => {
       event.stopPropagation()
-      if (!confirm('彻底删除「' + (row.title || '这篇笔记') + '」？\n会先备份到本机 backups/deleted/，再删除 Obsidian 中的原笔记与归属字幕，并从拾影移除记录（同时设为不再自动收录）。')) return
+      if (!confirm('彻底删除「' + (row.title || '这篇笔记') + '」？\n拾影会先核对并备份原文和对应字幕，再删除文件和登记。若没有同一视频的其他笔记，将停止自动收录这个视频。')) return
       deleteBtn.disabled = true
       try {
         await api('/api/notes/delete', { method: 'POST', body: JSON.stringify({ notePath: row.notePath }) })
@@ -1205,6 +1216,8 @@ async function refreshSavedLibrary() {
   try {
     const snap = await api('/api/status')
     if (revision !== libraryRevision) return
+    if (state.snapshot?.status) state.snapshot.status.pageIssues = snap.status?.pageIssues
+    renderPageIssues(snap.status?.pageIssues)
     renderHistory(snap.history || [])
     renderDuplicateNotes(snap.duplicateVideos || [])
 
@@ -1327,6 +1340,14 @@ async function refreshPendingOnly() {
     renderPending(data.items || [], data.count, data.hasMore)
   } catch { /* 忽略 */ }
 }
+function renderPageIssues(issues = []) {
+  const details = $('pageIssues')
+  details.hidden = !issues.length
+  if (!issues.length) details.open = false
+  $('pageIssuesTitle').textContent = issues.length + ' 个页面未更新，原件已保留'
+  $('pageIssuesList').replaceChildren(...issues.map(item => el('li', '', item.relPath + '　' + item.message)))
+}
+
 function renderSnapshot(snap) {
   libraryRevision++
   conceptCache = null
@@ -1343,6 +1364,7 @@ function renderSnapshot(snap) {
   $('footerPath').textContent = vaultPath.replace(/^\/(Users|home)\/[^/]+/, '~')
   renderUpdate(snap.update || null)
   renderVaultBanner(snap.status?.vault || snap.vault || null)
+  renderPageIssues(snap.status?.pageIssues)
   setRefreshState(Boolean(snap.refreshingHistory))
   const layoutSelect = $('noteLayout')
   if (layoutSelect && snap.config?.noteLayout) layoutSelect.value = snap.config.noteLayout
@@ -1563,6 +1585,14 @@ function handleEvent(event) {
   if (event.type === 'appearance') return appearance.sync(event.data, event.revision)
   // 通知事件只给菜单栏应用消费；网页不需要显示。
   if (event.type === 'notification') return
+  if (event.type === 'preferences' && typeof event.data?.capture === 'boolean') {
+    const today = state.snapshot?.status?.today
+    if (today) {
+      today.capture = event.data.capture
+      renderToggle()
+    }
+    return
+  }
   if (event.type === 'task') { applyTaskEvent(event.data || {}); return }
   if (event.type === 'stats') { applyTaskStats(event.data || {}); return }
   state.events.push(event)
@@ -1606,6 +1636,7 @@ function handleEvent(event) {
   }
   if (event.type === 'update') renderUpdate(event.data)
   if (event.type === 'pages-warning') showToast(event.data?.message || '知识库页面更新失败', true)
+  if (event.type === 'pages-warning' || event.type === 'pages-checked') void refreshSavedLibrary()
   if (event.type === 'pending' || event.type === 'pending-resolved' || event.type === 'pending-failed' || event.type === 'pending-full') {
     void refreshPendingOnly()
     if (event.type === 'pending-failed') showToast(event.data?.message || '待确认整理失败', true)

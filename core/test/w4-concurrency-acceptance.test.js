@@ -80,6 +80,38 @@ function summaryReply(summary) {
   }
 }
 
+test('仅手动模式仍保护手动整理和等待队列，暂停轮询不取消手动任务', async t => {
+  const root = tempRoot(t, 'manual-storage')
+  const ctx = fakeCtx()
+  const reached = Promise.withResolvers(), release = Promise.withResolvers()
+  ctx.llm.stream = async function* ({ system }) {
+    if (system.includes('分类助手')) {
+      reached.resolve()
+      await release.promise
+      yield reply({ isCourse: true, subject: '测试学科' })
+    } else yield reply(summaryReply('摘要'))
+  }
+  const api = harness(ctx, root)
+  await api.ready
+  api.setPollInterval(600000)
+  api.start()
+  const jobs = Promise.all([1, 2].map(n => api.scan({ title: '手动整理' + n, url: 'https://youtu.be/ManualTest' + n,
+    transcript: '正在整理的材料。'.repeat(50) })))
+  try {
+    await withTimeout(reached.promise, 4000, '手动整理')
+    await api.study.write('preferences', { mode: 'manual' })
+    const report = await api.storage.missingNotes()
+    assert.equal(report.reason, 'busy')
+    assert.doesNotMatch(report.message, /暂停/)
+    assert.match(report.message, /整理/)
+    api.stop()
+    assert.equal((await api.getStatus({ compact: true })).queue, 2)
+    await assert.rejects(api.storage.prepare('enable'), { code: 'storage-busy' })
+  } finally { api.stop(); release.resolve(); await jobs }
+  for (const result of await jobs) assert.equal(result.outcome, 'committed')
+  assert.ok((await api.storage.prepare('enable')).token)
+})
+
 test('W4.1 并发验收：慢整理阻塞期间完成评分，提交后保留最新评分与手写区', async t => {
   const root = tempRoot(t, 'slow-grade')
   const vaultPath = join(root, 'vault')

@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { parseNoteMarkdown } from './note-check.js'
+import { noteProperties, parseNoteMarkdown } from './note-check.js'
 import { readVaultText } from './obsidian.js'
-import { videoIdentity } from './source.js'
-import { explicitPage } from './bilibili.js'
+import { detectSource, extractDouyinId, extractYoutubeId, videoIdentity } from './source.js'
+import { explicitPage, extractBvid } from './bilibili.js'
 import { manualStart, managedText } from './note-sections.js'
 import { parseCards, normalizeCardText } from './card-parser.js'
 
@@ -53,26 +53,91 @@ export function contentLoss(original, next, row) {
   return ''
 }
 
+// 分开读取可见属性和隐藏字段，不能让其中一方覆盖另一方的矛盾证据。
+// 只取来源字段，手写区中的普通链接不构成身份证据。
+export function videoEvidence(text) {
+  const { properties, seenMeta, body, frontmatter } = noteProperties(text)
+  const meta = { ...properties, ...seenMeta }
+  const type = String(meta.type || '').trim()
+  const urls = [...new Set([properties['视频链接'], properties.url, seenMeta?.url].filter(Boolean))]
+  const sources = new Set()
+  const ids = new Set()
+  const pages = new Set()
+  const markers = body.match(/<!--\s*seen-meta\b/g)?.length || 0
+  let conflict = markers > 1 || (markers && !seenMeta) || Boolean(properties.type && properties.type !== type)
+  for (const field of ['type', 'bvid', 'videoId', 'source', 'page', 'url', '视频链接', 'notePath']) {
+    if (frontmatter.match(new RegExp('^' + field + '[ \\t]*:', 'gm'))?.length > 1) conflict = true
+  }
+  const platform = String(properties['平台'] || '').replace(/\s/g, '').toLowerCase()
+  const visibleSource = { 'b站': 'bilibili', '哔哩哔哩': 'bilibili', '抖音': 'douyin', '抖音精选': 'douyin', youtube: 'youtube' }[platform]
+  if (visibleSource) sources.add(visibleSource)
+  for (const field of [properties, seenMeta]) {
+    if (!field) continue
+    if (field.source) sources.add(String(field.source).trim().toLowerCase())
+    if (field.bvid) {
+      sources.add('bilibili')
+      ids.add(String(field.bvid).trim().replace(/^bv/i, 'BV'))
+    }
+    if (field.videoId) ids.add(String(field.videoId).trim())
+    if (field.page != null) pages.add(Number(field.page))
+  }
+  for (const url of urls) {
+    const source = detectSource({ url })
+    if (!source) continue
+    sources.add(source)
+    const id = source === 'bilibili' ? extractBvid(url) : source === 'douyin' ? extractDouyinId(url) : extractYoutubeId(url)
+    if (id) ids.add(id)
+    if (source === 'bilibili') {
+      const p = explicitPage(url)
+      if (p) pages.add(p)
+      for (const [, value] of String(url).matchAll(/[?&](?:p|page)=([^&#]*)/gi)) pages.add(Number(value))
+    }
+  }
+  const [source] = sources, [id] = ids, [page] = pages
+  if (sources.size > 1 || ids.size > 1 || pages.size > 1 || (pages.size && (!Number.isSafeInteger(page) || page < 1))) conflict = true
+  const identity = source && id ? videoIdentity(source === 'bilibili' ? { bvid: id, page } : { source, videoId: id }) : ''
+  const video = type === 'video' || type === 'video-note'
+  const suspect = video || Boolean(markers || properties.bvid || properties.videoId || properties['视频链接'] ||
+    (properties.source && identity) || /(?:^|\n)cssclasses:.*seen-note/.test(frontmatter))
+  return { type, video, identity, suspect, conflict: Boolean(conflict), explicitPage: page }
+}
+
 export function matchesNote(text, row, { strict = false } = {}) {
+  const expected = videoIdentity(row)
+  if (strict) {
+    const evidence = videoEvidence(text)
+    if (!evidence.video || evidence.conflict) return false
+    if (expected) return evidence.identity === expected
+    // 仅为没有来源编号的历史登记保留原有读取能力，删除另行要求有效编号。
+    return parseNoteMarkdown(text).title === row.title
+  }
   const parsed = parseNoteMarkdown(text)
-  if (strict && !['video', 'video-note'].includes(parsed.type)) return false
   const page = explicitPage(parsed.url)
   if (page && parsed.meta.page && page !== Number(parsed.meta.page) && row.bvid) return false
   const id = videoIdentity({
-    ...parsed.meta,
-    source: parsed.source || row.source,
-    page: parsed.meta?.page || page || row.page,
-    url: parsed.url,
+    ...parsed.meta, source: parsed.source || row.source,
+    page: parsed.meta?.page || page || row.page, url: parsed.url,
   })
-  const expected = videoIdentity(row)
-  return expected ? id === expected || (!strict && !id) : !strict || parsed.title === row.title
+  return !expected || !id || id === expected
 }
 
 export async function readRegistered(vaultPath, row, options) {
-  const file = await readVaultText({ vaultPath, relPath: row.notePath })
-  if (!file.ok) throw new Error(file.error)
-  if (!matchesNote(file.text, row, options)) throw new Error('笔记与登记的视频身份不一致')
-  return file.text
+  return (await readRegisteredFile(vaultPath, row, options)).text
+}
+
+export async function readRegisteredFile(vaultPath, row, options, ifVersion) {
+  const file = await readVaultText({ vaultPath, relPath: row.notePath, strictUtf8: options?.strictUtf8 === true, ifVersion })
+  if (!file.ok) {
+    const error = new Error(file.error)
+    error.code = file.code
+    throw error
+  }
+  if (!file.unchanged && !matchesNote(file.text, row, options)) {
+    const error = new Error('笔记与登记的视频身份不一致')
+    error.code = 'identity-conflict'
+    throw error
+  }
+  return file
 }
 
 // 只通过 vault 适配器读取正文。外部版本文件独立命名，绝不覆盖上一个版本。

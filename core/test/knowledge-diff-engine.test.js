@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../lib/index.js'
 import { renderVideoNoteV5 } from '../lib/render.js'
+import { renderTranscriptNote } from '../lib/transcript-note.js'
 import { defaultState } from '../lib/state.js'
 import { managedText } from '../lib/note-sections.js'
 import { knowledgeDiffCandidates } from '../lib/study.js'
@@ -30,7 +31,7 @@ function manualBlock() {
 function buildRows(count = 6) {
   return Array.from({ length: count }, (_, i) => {
     const title = '知识管理' + i
-    const videoId = 'KDVID' + String(i).padStart(5, '0')
+    const videoId = 'KDVID' + String(i).padStart(6, '0')
     return {
       title,
       subject: SUBJECT,
@@ -70,6 +71,7 @@ function makeModelCtx(requests, control) {
     llm: {
       stream: async function* (request) {
         requests.push(JSON.stringify(request))
+        if (control.beforeReply) await control.beforeReply()
         if (control.error) throw control.error
         yield { type: 'text-delta', text: control.text }
       },
@@ -89,6 +91,11 @@ async function makeEngine(t, options = {}) {
   await mkdir(stateDir, { recursive: true })
   await writeFile(join(stateDir, 'state.json'), JSON.stringify(state))
   for (const row of rows) await writeFile(join(vaultPath, row.notePath), renderFixtureNote(row))
+  if (options.withTranscripts) {
+    await mkdir(join(vaultPath, ROOT, '资料/字幕'), { recursive: true })
+    for (const row of rows) await writeFile(join(vaultPath, row.transcriptPath),
+      renderTranscriptNote({ ...row, transcript: row.summary }))
+  }
   const requests = []
   const control = { text: JSON.stringify({ items: [] }), error: null }
   let ctx = makeModelCtx(requests, control)
@@ -206,6 +213,59 @@ test('knowledgeDiff 成功路径：四类关系、服务端回填、dropped、�
   assert.equal(again.reportPath, result.reportPath)
   assert.equal(await readFile(join(fx.vaultPath, result.reportPath), 'utf8'), bytes)
   assert.equal(parseKnowledgeDiffReportCreatedAt(await readFile(join(fx.vaultPath, result.reportPath), 'utf8')), parseKnowledgeDiffReportCreatedAt(bytes))
+})
+
+test('仅手动下知识对照阻止交接和过期确认，等待模型时仍可重温，保存不改档案', async t => {
+  const { api, control, vaultPath } = await makeEngine(t, { withTranscripts: true })
+  await api.study.write('preferences', { mode: 'manual' })
+  await api.storage.confirm((await api.storage.prepare('enable')).token)
+  const previousNotePath = await defaultPair(api)
+  const offer = await api.storage.prepare('handoff')
+  const reached = Promise.withResolvers(), release = Promise.withResolvers()
+  control.beforeReply = () => { reached.resolve(); return release.promise }
+  control.text = successReply()
+  const work = api.knowledgeDiff({ notePath: CURRENT_PATH, previousNotePath })
+  let before, result
+  try {
+    await Promise.race([reached.promise, work.then(r => assert.fail(JSON.stringify(r)))])
+    assert.equal((await api.getStatus({ compact: true })).queue, 0)
+    const missing = await api.storage.missingNotes()
+    assert.equal(missing.reason, 'busy')
+    assert.match(missing.message, /知识对照/)
+    await assert.rejects(api.storage.prepare('handoff'), { code: 'storage-busy' })
+    await assert.rejects(api.storage.confirm(offer.token), { code: 'storage-busy' })
+    await api.study.write('feedback', { notePath: CURRENT_PATH, action: 'open' })
+    before = api.storage.status().lastSeq
+  } finally { release.resolve(); result = await work }
+  assert.equal(result.generated, true)
+  assert.equal((await reportFiles(vaultPath)).length, 1)
+  assert.equal(api.storage.status().lastSeq, before)
+  const next = await api.storage.prepare('handoff')
+  assert.equal((await api.storage.confirm(next.token)).mode, 'reader')
+  assertProtocolError(await api.knowledgeDiff({ notePath: CURRENT_PATH, previousNotePath }), 'read-only')
+})
+
+test('知识对照等模型期间设备绑定变化，落盘前停写且不生成报告', async t => {
+  const { api, control, stateDir, vaultPath } = await makeEngine(t, { withTranscripts: true })
+  await api.storage.confirm((await api.storage.prepare('enable')).token)
+  const previousNotePath = await defaultPair(api)
+  const path = join(stateDir, 'storage-device.json')
+  const device = JSON.parse(await readFile(path, 'utf8'))
+  control.beforeReply = () => writeFile(path, JSON.stringify({ ...device, writerId: 'other' }))
+  control.text = successReply()
+  assertProtocolError(await api.knowledgeDiff({ notePath: CURRENT_PATH, previousNotePath }), 'read-only')
+  assert.equal(api.isReadOnly(), true)
+  assert.deepEqual(await reportFiles(vaultPath), [])
+})
+
+test('旧库知识对照等模型期间同步进学习档案，未经接管不能写报告', async t => {
+  const { api, control, vaultPath } = await makeEngine(t)
+  const previousNotePath = await defaultPair(api)
+  control.beforeReply = () => mkdir(join(vaultPath, ROOT, '资料/学习记录'), { recursive: true })
+  control.text = successReply()
+  assertProtocolError(await api.knowledgeDiff({ notePath: CURRENT_PATH, previousNotePath }), 'read-only')
+  assert.equal(api.isReadOnly(), true)
+  assert.deepEqual(await reportFiles(vaultPath), [])
 })
 
 test('knowledgeDiff no-evidence 返回固定形状且不写文件', async (t) => {

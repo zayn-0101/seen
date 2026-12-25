@@ -15,12 +15,13 @@
  */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, join, relative } from 'node:path'
+import { join, relative } from 'node:path'
 
 import { segmentTranscript, summarize } from '../core/lib/analyze.js'
-import { DEFAULTS, resolveConfig } from '../core/lib/config.js'
+import { DEFAULTS, resolveConfig, sanitizeFilename } from '../core/lib/config.js'
 import {
   checkIndexLinks,
+  autoPageMeta,
   checkNoteLinks,
   checkNoteShape,
   checkSegments,
@@ -30,10 +31,13 @@ import {
   NOTE_FORMAT,
 } from '../core/lib/note-check.js'
 import { resolveVaultPath, readVaultText } from '../core/lib/obsidian.js'
-import { AUX_DIR, MANUAL_DIR, manualNoteRelPath, normalizeAuxRelPath } from '../core/lib/paths.js'
+import { conceptPageRelPath, topicPageRelPath, manualNoteRelPath, normalizeAuxRelPath } from '../core/lib/paths.js'
+import { buildHistoryFromState } from '../core/lib/rebuild.js'
+import { collectConceptPages, collectTopicPages } from '../core/lib/topic-pages.js'
+import { inspectAutoBlock, autoPageIssue } from '../core/lib/note-sections.js'
 import { loadState } from '../core/lib/state.js'
 import { auditTranscripts } from '../core/lib/transcript-audit.js'
-import { listMarkdownFiles } from '../core/lib/vault-search.js'
+import { kindOf, listMarkdownFilesDetailed } from '../core/lib/vault-search.js'
 import { probeVaultAccess, VAULT_HINT } from '../core/lib/vault-access.js'
 
 const argv = process.argv.slice(2)
@@ -50,9 +54,8 @@ const checkNotes = flagValue('--notes', 1) !== 0
 const jsonIndex = argv.indexOf('--json')
 const jsonPath = jsonIndex >= 0 ? argv[jsonIndex + 1] || '' : ''
 
-const MANUAL_INDEXES = ['视频索引.md', '概念索引.md', '标签索引.md', '总览.md']
-const AUTO_START = '<!-- AUTO:START -->'
-const AUTO_END = '<!-- AUTO:END -->'
+const indexTypes = new Map([['视频索引.md', 'index'], ['概念索引.md', 'concept-index'], ['标签索引.md', 'tag-index'], ['总览.md', 'course-overview']])
+const pageTypes = { 学科手册: 'subject-manual', 概念页: 'concept', 主题综述: 'topic' }
 
 const config = resolveConfig({
   ...(process.env.SEEN_VAULT ? { vaultPath: process.env.SEEN_VAULT } : {}),
@@ -103,14 +106,31 @@ async function main() {
     : []
   const stateByPath = new Map(stateVideos.filter((video) => video.notePath).map((video) => [String(video.notePath), video]))
 
-  const files = await listMarkdownFiles({ vaultPath, noteRoot: config.noteRoot })
+  const { files, truncated, skipped } = await listMarkdownFilesDetailed({ vaultPath, noteRoot: config.noteRoot })
   const relOf = (abs) => String(relative(String(vaultPath), abs)).split('\\').join('/')
   const names = new Set(files)
   const notes = []
+  const indexFindings = []
+  const indexBodies = new Map()
+  // 即使原来的属性也已丢失，仍要检查重建会直接写入的目标。退出范围的旧页靠类型识别。
+  const noteRoot = config.noteRoot
+  const targets = new Map()
+  for (const subject of Object.keys(state?.subjects || {})) {
+    for (const layout of ['flat', 'structured']) {
+      targets.set(manualNoteRelPath({ noteRoot, subject: sanitizeFilename(subject, 80), layout }), 'subject-manual')
+    }
+  }
+  const visible = buildHistoryFromState(state).filter(row => row.status !== 'failed')
+  const conceptPages = collectConceptPages(visible)
+  for (const { name } of conceptPages) targets.set(conceptPageRelPath({ noteRoot, name: sanitizeFilename(name, 80) }), 'concept')
+  for (const { name } of collectTopicPages(visible, { conceptPages })) targets.set(topicPageRelPath({ noteRoot, name: sanitizeFilename(name, 80) }), 'topic')
+  let manualCount = 0
+  let generatedCount = 0
+  if (truncated || skipped) indexFindings.push({ code: 'incomplete-scan', level: 'warn', message: '部分文件未扫描，请核对笔记库权限及文件数量' })
   for (const file of files) {
     let text = ''
     try {
-      const note = await readVaultText({vaultPath,relPath:relOf(file)})
+      const note = await readVaultText({vaultPath,relPath:relOf(file),strictUtf8:true})
       if (!note.ok) throw new Error(note.error)
       text = note.text
     } catch (error) {
@@ -119,6 +139,22 @@ async function main() {
       continue
     }
     const relPath = relOf(file)
+    const local = relative(noteRootAbs, file).split('\\').join('/')
+    const kind = kindOf(local)
+    const index = indexTypes.get(local)
+    const expected = index || targets.get(relPath)
+    const type = expected || pageTypes[kind]
+    const actual = type && autoPageMeta(text).type
+    if (expected || (type && type === actual)) {
+      generatedCount++
+      if (type === 'subject-manual') manualCount++
+      const block = inspectAutoBlock(text)
+      if (!block.ok || (actual && actual !== type)) {
+        const issue = autoPageIssue(relPath, actual && actual !== type ? 'auto-type' : block.code)
+        indexFindings.push({ ...issue, note: relPath, message: relPath + '　' + issue.message })
+      } else if (index) indexBodies.set(local, block.body)
+      continue
+    }
     if (relPath.startsWith(String(config.noteRoot).replace(/\/+$/, '') + '/资料/')) continue
     const parsed = parseNoteMarkdown(text)
     if (!/type:\s*"?video-note"?/.test(text.slice(0, 900)) && parsed.meta?.type !== 'video-note') continue
@@ -137,32 +173,19 @@ async function main() {
     }
 
     // 索引页与学科手册
-    const indexFindings = []
     const indexStats = []
-    for (const name of MANUAL_INDEXES) {
+    for (const name of indexTypes.keys()) {
       const full = join(noteRootAbs, name)
       if (!names.has(full)) {
         if (notes.length || stateVideos.length) indexFindings.push({code:'missing-index', level:'error', message:'缺少索引 '+name, note:name})
         indexStats.push({ name, links: 0, missing: true })
         continue
       }
-      const markdown = (await readVaultText({vaultPath,relPath:relOf(full)})).text || ''
+      const markdown = indexBodies.get(name) || ''
       const links = [...markdown.matchAll(/\[\[[^\]]+\]\]/g)].length
       indexStats.push({ name, links, missing: false })
       for (const item of checkIndexLinks(markdown, { exists: (rel) => names.has(join(String(vaultPath), rel)) })) {
         indexFindings.push({ ...item, note: name })
-      }
-    }
-    const manualPrefix = String(config.noteRoot) + '/' + AUX_DIR + '/' + MANUAL_DIR + '/'
-    const manualPaths = new Set(
-      Object.keys(state?.subjects || {}).map((subject) =>
-        manualNoteRelPath({ noteRoot: config.noteRoot, subject, layout: config.noteLayout })),
-    )
-    const manualFiles = files.filter((file) => manualPaths.has(relOf(file)) || relOf(file).startsWith(manualPrefix))
-    for (const file of manualFiles) {
-      const markdown = (await readVaultText({vaultPath,relPath:relOf(file)})).text || ''
-      if (!markdown.includes(AUTO_START) || !markdown.includes(AUTO_END)) {
-        indexFindings.push({ code: 'manual-auto-block', level: 'error', message: '学习手册缺 AUTO 区块：' + basename(file), note: relOf(file) })
       }
     }
 
@@ -221,15 +244,17 @@ async function main() {
     const summary = summarizeFindings(all)
     errors += summary.errors.length
     report.notes = { total: notes.length, current, legacy: notes.length - current, findings: all }
-    report.indexes = { stats: indexStats, findings: indexFindings }
+    report.indexes = { stats: indexStats, findings: indexFindings, generatedCount }
     report.state = { videos: stateVideos.length, missingPaths, missingTranscripts, findings: stateFindings }
 
     console.log('笔记体检  ' + notes.length + ' 篇（当前格式 ' + current + ' / 旧格式 ' + (notes.length - current) + '）  错误 ' + summary.errors.length + '  警告 ' + summary.warnings.length)
     printGroups('  错误：', summary.errorGroups)
     printGroups('  警告：', summary.warningGroups)
     const totalLinks = indexStats.reduce((sum, item) => sum + item.links, 0)
-    console.log('索引与状态  索引 ' + totalLinks + ' 条双链 / 手册 ' + manualFiles.length + ' 篇  索引问题 ' + indexFindings.length + '  状态 ' + stateVideos.length + ' 条 / 笔记缺失 ' + missingPaths + ' / 字幕缺失 ' + missingTranscripts + '  状态问题 ' + stateFindings.length)
-    printGroups('  索引错误：', summarizeFindings(indexFindings).errorGroups)
+    console.log('索引与状态  索引 ' + totalLinks + ' 条双链 / 手册 ' + manualCount + ' 篇  索引问题 ' + indexFindings.length + '  状态 ' + stateVideos.length + ' 条 / 笔记缺失 ' + missingPaths + ' / 字幕缺失 ' + missingTranscripts + '  状态问题 ' + stateFindings.length)
+    const pageIssues = indexFindings.filter(item => item.code.startsWith('auto-'))
+    console.log('生成页边界  检查 ' + generatedCount + ' 篇，需要核对 ' + pageIssues.length + ' 篇')
+    for (const issue of pageIssues) console.log('  · ' + issue.message)
     printGroups('  状态错误：', summarizeFindings(stateFindings).errorGroups)
   }
 

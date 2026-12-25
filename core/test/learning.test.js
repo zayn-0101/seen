@@ -120,6 +120,40 @@ test('同篇卡片独立，重复请求不加分，重排后进度保留', () =>
   assert.equal(recap([row], state, 'month', now).rows.length, 0)
 })
 
+test('所有卡片标记都保存原文归属，重试不加次数，旧记录只在新操作时取得路径', () => {
+  const task = { cardId: '题目', notePath: '地理/经度.md' }
+  for (const rating of ['pin', 'unpin', 'skip', 'pause', 'resume']) {
+    const learning = {}
+    const args = { rating, revision: 0 }
+    const result = grade(task, learning, args, now)
+    assert.equal(result.notePath, task.notePath, rating)
+    assert.equal(result.attempts, 0)
+    assert.equal(result.lastAt, undefined)
+    assert.equal(result.due, undefined)
+    assert.equal(learning.sessions, undefined)
+    assert.deepEqual(grade(task, learning, args, now), result)
+    assert.equal(result.revision, 1)
+    const old = { cards: { [task.cardId]: { revision: 1, attempts: 0, lastAction: rating } } }
+    grade(task, old, args, now)
+    assert.equal(old.cards[task.cardId].notePath, undefined)
+    grade(task, old, { rating, revision: 1 }, now)
+    assert.equal(old.cards[task.cardId].notePath, task.notePath)
+  }
+})
+
+test('卡片路径缺失或与已存归属相矛盾时，标记和正式评分都不覆盖进度', () => {
+  const task = { cardId: '题目', notePath: '经度.md' }
+  for (const rating of ['pin', 'easy']) {
+    const learning = { cards: { 题目: { revision: 1, attempts: 0, notePath: '纬度.md' } } }
+    const before = structuredClone(learning)
+    assert.equal(deck([task], learning, now).cards[0].notePath, task.notePath)
+    assert.throws(() => grade(task, learning, { rating, revision: 1 }, now), /归属/)
+    assert.deepEqual(learning, before)
+    assert.throws(() => grade({ cardId: '新题' }, learning, { rating, revision: 0 }, now))
+    assert.deepEqual(learning, before)
+  }
+})
+
 test('W3.2 卡片身份四字段与旧键兼容：重排空白稳定，改题保留旧成绩，恢复原文回到旧卡', () => {
   const row = {
     ...note('身份', 20),
@@ -257,6 +291,136 @@ test('W3.2 错题原片证据只读本笔记、原样回传并隔离手写区', 
   assert.equal(calls.length, callCount + 1)
 })
 
+function retestFixture() {
+  const rows = ['甲', '乙'].map((name, i) => ({ ...note(name, 2), source: 'youtube',
+    videoId: 'Journey000' + i, url: 'https://www.youtube.com/watch?v=Journey000' + i }))
+  const texts = rows.map(row => renderVideoNoteV5({ ...row, contentQuality: 'full',
+    reviewCards: [{ question: row.title + '是什么？', answer: '原答案' }] }))
+  const w = w32Study(rows, texts)
+  const cards = rows.map((row, i) => ({ ...readCards(texts[i], row)[0], notePath: row.notePath }))
+  return { ...w, rows, texts, cards, change: text => writeFileSync(join(w.vaultPath, rows[0].notePath), text) }
+}
+
+test('复测核对同号多行答案，旧请求不能覆盖重加的新题或同版新一轮', async () => {
+  const { study, cards: [old], texts, change } = retestFixture()
+  const add = card => study.write('retest-add', card)
+  const score = item => study.write('retest-answer', { ...item, rating: 'easy' })
+  const stale = { code: 'retest-stale' }
+  const first = (await add(old)).item
+  assert.ok(first.entryId)
+  await assert.rejects(add({ notePath: old.notePath, cardId: old.cardId }), stale)
+  await assert.rejects(score({ ...first, entryId: undefined }), stale)
+  await assert.rejects(score({ ...first, contentRevision: undefined }), stale)
+  change(texts[0].replace('原答案', '原答案\n> 新增限定条件'))
+  await assert.rejects(score(first), stale)
+  const { cards, retest } = await study.read('cards')
+  assert.equal(retest.count, 0)
+  const current = cards.find(c => c.cardId === old.cardId)
+  assert.notEqual(current.contentRevision, old.contentRevision)
+  await assert.rejects(add(old), stale)
+  const fresh = (await add(current)).item
+  assert.match(fresh.answer, /新增限定条件/)
+  await assert.rejects(score(first), stale)
+  assert.equal((await study.read('retest')).items[0].rating, null)
+  await study.write('retest-clear', {})
+  const next = (await add(current)).item
+  assert.notEqual(next.entryId, fresh.entryId)
+  await assert.rejects(score(fresh), stale)
+  await assert.rejects(study.write('retest-clear', fresh), stale)
+  await assert.rejects(study.write('retest-clear', { cardId: fresh.cardId }), stale)
+  assert.equal((await score(next)).item.rating, 'easy')
+})
+
+test('复测只隐藏暂时不可读的题，单篇轻复习、部分清空与同版重试保留其他题', async () => {
+  const { study, cards, texts, change, rows } = retestFixture()
+  const first = (await study.write('retest-add', cards[0])).item
+  const second = (await study.write('retest-add', cards[1])).item
+  change(Buffer.from([0xff, 0xfe]))
+  const result = (await study.read('cards', { notePath: rows[1].notePath })).retest
+  assert.equal(result.unavailable, 1)
+  assert.deepEqual(result.items, [second])
+  assert.doesNotMatch(JSON.stringify(result), /甲是什么/)
+  await assert.rejects(study.write('retest-answer', { ...first, rating: 'easy' }), { code: 'retest-unavailable' })
+  const partial = await study.write('retest-clear', second)
+  assert.equal(partial.count, 0)
+  assert.equal(partial.unavailable, 1)
+  change(texts[0].replace('原答案', '   原答案'))
+  assert.deepEqual((await study.read('retest-queue')).items, [first])
+  assert.equal((await study.write('retest-add', cards[0])).added, false)
+  rows[0].quality = 1
+  assert.equal((await study.read('retest')).count, 0)
+  rows[0].quality = 4
+  assert.equal((await study.read('retest')).count, 0)
+})
+
+test('复测读取剔除换题和身份冲突，其他题的评分和顺序保持，不取决于今日排期', async () => {
+  const { study, cards, texts, change } = retestFixture()
+  const { item } = await study.write('retest-add', cards[1])
+  await study.write('retest-add', cards[0])
+  await study.write('grade', { ...cards[1], revision: 0, rating: 'again' })
+  change(texts[0].replace('甲是什么？', '为什么改变？'))
+  const scored = await study.write('retest-answer', { ...item, rating: 'hard' })
+  assert.deepEqual(scored.items, [scored.item])
+  assert.equal((await study.read('cards')).retest.items[0].rating, 'hard')
+  change(texts[0])
+  await study.write('retest-add', cards[0])
+  change(texts[1])
+  assert.deepEqual((await study.read('retest')).items, [scored.item])
+})
+
+for (const archive of [false, true]) {
+  test('复测移出后直接恢复也不复活，正式历史与未评分删除独立 · ' + (archive ? '档案' : '旧库'), async t => {
+    const { api, notePath, stateDir } = await w32StorageStudy(t)
+    if (archive) {
+      const offer = await api.storage.prepare('enable')
+      assert.equal((await api.storage.confirm(offer.token)).mode, 'writer')
+    }
+    const study = api.study
+    const [card] = (await study.read('cards', { all: '1' })).cards
+    const first = (await study.write('retest-add', card)).item
+    await study.write('remove', { notePath })
+    await study.write('restore', { notePath })
+    assert.equal((await study.read('retest')).count, 0)
+    const again = (await study.write('retest-add', card)).item
+    assert.notEqual(first.entryId, again.entryId)
+    await study.write('delete', { notePath })
+    await assert.rejects(study.write('retest-answer', { ...again, rating: 'easy' }))
+    assert.equal((await study.read('cards')).retest.count, 0)
+    assert.equal(JSON.parse(readFileSync(join(stateDir, 'state.json'))).learning?.sessions?.length || 0, 0)
+  })
+}
+
+test('复测清除单题时也要核对同篇其他题，跨日旧页不能继续提交', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now })
+  const { api, notePath, vaultPath } = await w32StorageStudy(t)
+  const { study } = api
+  const { cards } = await study.read('cards', { all: '1' })
+  const first = (await study.write('retest-add', cards[0])).item
+  const other = (await study.write('retest-add', cards[1])).item
+  const file = join(vaultPath, notePath)
+  const text = readFileSync(file, 'utf8')
+  writeFileSync(file, text.replace('十五度', '十五度\n> 补充说明'))
+  const response = await study.write('retest-clear', other)
+  assert.equal(response.count, 0)
+  writeFileSync(file, text)
+  assert.equal((await study.read('retest')).count, 0)
+  const item = (await study.write('retest-add', cards[0])).item
+  assert.notEqual(item.entryId, first.entryId)
+  t.mock.timers.tick(86400000)
+  await assert.rejects(study.write('retest-answer', { ...item, rating: 'easy' }), { code: 'retest-stale' })
+  assert.equal((await study.read('retest')).count, 0)
+})
+
+test('复测原文的可见链接与隐藏视频身份冲突时拒绝评分，不返回旧题', async () => {
+  const { study, cards, texts, change } = retestFixture()
+  const { item } = await study.write('retest-add', cards[0])
+  const conflict = texts[0].replace('watch?v=Journey0000', 'watch?v=Journey0001')
+  assert.notEqual(conflict, texts[0])
+  change(conflict)
+  await assert.rejects(study.write('retest-answer', { ...item, rating: 'hard' }), { code: 'retest-stale' })
+  assert.equal((await study.read('retest')).count, 0)
+})
+
 test('W3.2 临时复测只用本轮内存：每卡一次、不改正式进度或档案，重启即清空', async () => {
   const row = {
     ...note('复测', 2),
@@ -274,15 +438,15 @@ test('W3.2 临时复测只用本轮内存：每卡一次、不改正式进度或
   await w.study.write('grade', { notePath: row.notePath, cardId: card.cardId, revision: 0, rating: 'easy' })
   const before = JSON.stringify(w.state)
   const writes = w.writes()
-  const added = await w.study.write('retest-add', { notePath: row.notePath, cardId: card.cardId })
+  const target = { notePath: row.notePath, cardId: card.cardId, contentRevision: card.contentRevision }
+  const added = await w.study.write('retest-add', target)
   assert.equal(added.added, true)
   assert.equal(added.count, 1)
-  const duplicate = await w.study.write('retest-add', { notePath: row.notePath, cardId: card.cardId })
+  const duplicate = await w.study.write('retest-add', target)
   assert.equal(duplicate.added, false)
   assert.equal(duplicate.count, 1)
   const answered = await w.study.write('retest-answer', {
-    notePath: row.notePath,
-    cardId: card.cardId,
+    ...target, entryId: added.item.entryId,
     rating: 'hard',
   })
   assert.equal(answered.item.rating, 'hard')

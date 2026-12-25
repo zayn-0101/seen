@@ -1,38 +1,47 @@
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { spaceCjk } from './text.js'
 import { noteLink } from './review.js'
 import { dateKey } from './review-schedule.js'
-import { today, feedback, eligible, related, deck, grade, recap } from './learning.js'
-import { readRegistered, managedText, manualStart, noteKey, readCards, digest } from './note-versions.js'
+import { createRetest } from './retest.js'
+import { createMenuCards } from './menu-cards.js'
+import { today, feedback, eligible, related, deck, grade, recap, canPurgeCardProgress } from './learning.js'
+import { readRegistered, readRegisteredFile, managedText, manualStart, noteKey, readCards, digest, matchesNote, videoEvidence } from './note-versions.js'
 import * as retrieval from './retrieval.js'
 import { conceptKey, hydrateConceptDetails } from './concept.js'
 import { reflection, restoreContent, changeSubject, editing, tagLine, mergeSubjects } from './note-edits.js'
 import { extractManualSection, renderVideoNoteV5, autoBlock } from './render.js'
 import { parseNoteMarkdown } from './note-check.js'
 import { deleteVaultFile, readVaultText, writeWeeklyReview } from './obsidian.js'
-import { transcriptNoteOwner } from './transcript-note.js'
 import { seenKey } from './state.js'
 import { summarize, classify } from './analyze.js'
 import { groundSummary } from './grounding.js'
 import { sharedHanziRun } from './subject.js'
+import { candidateSummary, locateNoteCandidates, transcriptMatches, validRegistration } from './note-locator.js'
+import { registeredNotesIncludingRemoved } from './storage-guard.js'
 
 const ARCHIVE_IGNORE_KEY = /^(?:(?:bvid|youtube|douyin|video):[\w-]+(?::p\d+)?|url:[a-f0-9]{16})$/
 
 /** 把一篇待彻底删除的笔记及其归属字幕原样备份到本机 backups/deleted/（0700/0600）。 */
 export async function backupDeletedBundle(stateDir, { row, noteText = null, transcriptPath = '', transcriptText = null, reason = 'user-delete' }) {
   const dir = join(stateDir, '..', 'backups', 'deleted', Date.now() + '-' + randomUUID().slice(0, 8))
-  await mkdir(dir, { recursive: true, mode: 0o700 })
-  await writeFile(join(dir, 'meta.json'), JSON.stringify({
+  await mkdir(dirname(dir), { recursive: true, mode: 0o700 })
+  await mkdir(dir, { mode: 0o700 })
+  async function backup(name, content) {
+    const file = join(dir, name)
+    await writeFile(file, content, { flag: 'wx', mode: 0o600 })
+    if (!(await readFile(file)).equals(Buffer.from(content))) throw new Error('删除备份校验失败，已停止操作')
+  }
+  await backup('meta.json', JSON.stringify({
     deletedAt: Date.now(),
     reason,
     notePath: row?.notePath || '',
     transcriptPath: transcriptPath || '',
     row,
-  }, null, 2), { mode: 0o600 })
-  if (typeof noteText === 'string') await writeFile(join(dir, 'note.md'), noteText, { mode: 0o600 })
-  if (typeof transcriptText === 'string') await writeFile(join(dir, 'transcript.md'), transcriptText, { mode: 0o600 })
+  }, null, 2))
+  if (typeof noteText === 'string') await backup('note.md', noteText)
+  if (typeof transcriptText === 'string') await backup('transcript.md', transcriptText)
   return dir
 }
 
@@ -60,9 +69,8 @@ export function purgeNoteFromState(state, row, { cardIds = new Set(), markIgnore
     state.subjectMerge.ids = state.subjectMerge.ids.filter((id) => id !== key)
     if (!state.subjectMerge.ids.length) state.subjectMerge = null
   }
-  const survivingSameKey = Object.entries(state.subjects || {}).flatMap(([subject, g]) =>
-    (g.videos || []).map((v) => ({ ...v, subject }))
-  ).find((v) => v.notePath !== notePath && !state.removed?.[v.notePath] && seenKey(v) === seenKey(row))
+  const sameSource = registeredNotesIncludingRemoved(state).filter(v => seenKey(v) === seenKey(row))
+  const survivingSameKey = sameSource.find(v => !state.removed?.[v.notePath])
   if (state.seen) {
     for (const [seenId, info] of Object.entries(state.seen)) {
       if (info?.notePath === notePath) delete state.seen[seenId]
@@ -70,7 +78,7 @@ export function purgeNoteFromState(state, row, { cardIds = new Set(), markIgnore
     const primarySeenKey = seenKey(row)
     if (survivingSameKey && primarySeenKey) {
       state.seen[primarySeenKey] = { notePath: survivingSameKey.notePath, isCourse: true, at: survivingSameKey.createdAt || Date.now() }
-    } else if (markIgnored && primarySeenKey && ARCHIVE_IGNORE_KEY.test(primarySeenKey)) {
+    } else if (!sameSource.length && markIgnored && primarySeenKey && ARCHIVE_IGNORE_KEY.test(primarySeenKey)) {
       const entry = { at: Date.now(), source: row.source || 'bilibili', ignored: true, reason: 'user-ignored', isCourse: false }
       if (row.videoId) entry.videoId = row.videoId
       if (row.bvid) entry.bvid = row.bvid
@@ -100,39 +108,28 @@ export function createStudy({
   blocked,
   readOnly,
   submit,
+  onCaptureChange,
   repair,
   retrieveEvidence,
 }) {
   const edits = editing({ state, config, vaultPath, versions, persistState, rebuild, getHistory })
   const prefs = () => state.preferences || { mode: 'smart', authors: [], muted: [] }
-  // 本轮临时复测只在当前进程内存里，不触碰 learning / 档案 / 日志。
-  const retestQueue = new Map()
-  let retestDay = dateKey()
-  const retestKey = (notePath, cardId) => String(notePath) + '\u0000' + String(cardId)
-  // 菜单栏每五秒查询状态。只在清单变化或用户打开复习时更新题库。
-  let cachedDeck, preparing
-  const signature = (rows) =>
-    digest(
-      JSON.stringify(
-        rows.map((r) => [r.notePath, r.subject, r.status, r.quality, r.transcriptPath, r.review])
-      )
-    )
+  const captureAllowed = () => prefs().mode !== 'manual'
+  function writable() {
+    if ((typeof readOnly === 'function' ? readOnly() : readOnly) || blocked()) throw new Error('当前不可写，请检查权限和实例锁')
+  }
+  const retest = createRetest({ getHistory, pool, writable })
+  const menuCards = createMenuCards({ blocked, readRow })
   function menu() {
-    const rows = getHistory()
-    const status = { ...today(rows, state.learning, Date.now(), true), capture: prefs().mode !== 'manual' }
-    if (blocked()) return { hint: false, capture: status.capture }
-    const key = signature(rows)
-    if (cachedDeck?.key === key) status.cardCount = deck(cachedDeck.cards, state.learning).cards.length
-    else if (!preparing) {
-      preparing = pool(rows)
-        .then((cards) => {
-          cachedDeck = { key, cards }
-        })
-        .catch(() => {})
-        .finally(() => {
-          preparing = null
-        })
+    if (blocked()) {
+      menuCards.invalidate()
+      return { hint: false, capture: captureAllowed() }
     }
+    const rows = getHistory()
+    const now = Date.now()
+    const status = { ...today(rows, state.learning, now, true), capture: captureAllowed() }
+    const count = menuCards.count(rows, state.learning, now)
+    if (count != null) status.cardCount = count
     return status
   }
   function saveField(key, value) {
@@ -150,26 +147,34 @@ export function createStudy({
     if (!row) throw new Error('笔记已移出或不存在')
     return row
   }
-  async function pool(rows) {
+  // null 代表未能核对该篇，空卡片列表代表原文确实没有题。
+  async function readRow(row, sources, ifVersion) {
+    const checking = sources?.has(row.notePath)
+    let file
+    try {
+      file = await readRegisteredFile(vaultPath, row, { strictUtf8: checking || ifVersion != null }, ifVersion)
+    } catch (error) {
+      if (error.vaultBlocked) throw error
+      if (checking) sources.set(row.notePath, { noteKey: noteKey(row), cards: [], unavailable: error.code !== 'identity-conflict' })
+      return null
+    }
+    if (file.unchanged) return file
+    const { text, version } = file
+    const cards = readCards(text, row).map(card => ({
+      title: row.title, subject: row.subject, url: row.url,
+      notePath: row.notePath, review: row.review, ...card,
+    }))
+    if (checking) {
+      const conflict = videoEvidence(text).conflict
+      sources.set(row.notePath, { noteKey: noteKey(row), cards: conflict ? [] : cards })
+    }
+    return { cards, version }
+  }
+  async function pool(rows, sources) {
     const result = []
     for (const row of rows.filter(eligible)) {
-      let text
-      try {
-        text = await readRegistered(vaultPath, row)
-      } catch (error) {
-        if (error.vaultBlocked) throw error
-        continue // 单篇缺失由材料补全报告，不能阻塞其他题目。
-      }
-      for (const card of readCards(text, row)) {
-        result.push({
-          title: row.title,
-          subject: row.subject,
-          url: row.url,
-          notePath: row.notePath,
-          review: row.review,
-          ...card,
-        })
-      }
+      const file = await readRow(row, sources)
+      if (file) result.push(...file.cards)
     }
     return result
   }
@@ -240,57 +245,6 @@ export function createStudy({
       }
     }
     return result
-  }
-
-  function retestPublic(item) {
-    return { ...item }
-  }
-
-  function retestState() {
-    const day = dateKey()
-    if (retestDay !== day) {
-      retestQueue.clear()
-      retestDay = day
-    }
-    const items = [...retestQueue.values()].map(retestPublic)
-    return { ok: true, count: items.length, total: items.length, items }
-  }
-
-  async function retestAdd(args) {
-    retestState()
-    const card = (await pool([find(args.notePath)])).find((item) => item.cardId === args.cardId)
-    if (!card) throw new Error('卡片不存在或操作无效')
-    const key = retestKey(args.notePath, args.cardId)
-    if (retestQueue.has(key)) return { ...retestState(), ok: true, added: false, item: retestPublic(retestQueue.get(key)) }
-    const item = {
-      notePath: args.notePath,
-      cardId: card.cardId,
-      question: card.question,
-      answer: card.answer,
-      contentRevision: card.contentRevision,
-      addedAt: Date.now(),
-      rating: null,
-      answeredAt: null,
-    }
-    retestQueue.set(key, item)
-    return { ...retestState(), ok: true, added: true, item: retestPublic(item) }
-  }
-
-  function retestAnswer(args) {
-    retestState()
-    if (!['again', 'hard', 'easy'].includes(args.rating)) throw new Error('评分无效')
-    const key = retestKey(args.notePath, args.cardId)
-    const item = retestQueue.get(key)
-    if (!item) throw new Error('该题不在本轮临时复测队列中')
-    item.rating = args.rating
-    item.answeredAt = Date.now()
-    return { ...retestState(), ok: true, item: retestPublic(item) }
-  }
-
-  function retestClear(args = {}) {
-    if (args.notePath && args.cardId) retestQueue.delete(retestKey(args.notePath, args.cardId))
-    else retestQueue.clear()
-    return retestState()
   }
 
   async function cardEvidence(args) {
@@ -418,7 +372,7 @@ export function createStudy({
   async function read(action, args = {}) {
     if (blocked()) throw new Error('请先恢复笔记目录权限')
     if (action === 'card-evidence') return cardEvidence(args)
-    if (action === 'retest' || action === 'retest-queue') return retestState()
+    if (action === 'retest' || action === 'retest-queue') return retest.run()
     const learning = state.learning || {}
     const rows = getHistory()
     if (action === 'today') {
@@ -431,9 +385,11 @@ export function createStudy({
     if (action === 'preferences') return prefs()
     if (action === 'issues') return report(args.notePath ? [find(args.notePath)] : rows)
     if (action === 'cards') {
-      const cards = await pool(args.notePath ? [find(args.notePath)] : rows)
-      if (!args.notePath) cachedDeck = { key: signature(rows), cards }
-      return { ...deck(cards, learning, Date.now(), { more: args.more === '1', all: args.all === '1' }), retest: retestState() }
+      const sources = retest.sources()
+      if (args.notePath) find(args.notePath)
+      const cards = await menuCards.read(rows, sources.byPath, args.notePath)
+      const checked = await retest.run('read', {}, sources)
+      return { ...deck(cards, learning, Date.now(), { more: args.more === '1', all: args.all === '1' }), retest: checked }
     }
     if (action === 'explore' && !args.notePath) {
       const hydrated = await hydratedRows(rows)
@@ -558,7 +514,6 @@ export function createStudy({
   }
 
   async function edit(action, args) {
-    cachedDeck = null
     if (action === 'subject-merge') {
       await edits.recover()
       return mergeSubjects(
@@ -568,23 +523,32 @@ export function createStudy({
     }
     const { notePath } = args
     if (action === 'delete') {
-      const allRegistered = Object.entries(state.subjects || {}).flatMap(([subject, group]) =>
-        (group.videos || []).map((v) => ({ ...v, subject }))
-      )
-      const row = allRegistered.find((item) => item.notePath === notePath) || state.removed?.[notePath]
-      if (!row) throw new Error('没有找到这篇笔记')
-      let noteText = null
-      try {
-        noteText = await readRegistered(vaultPath, row, { strict: true })
-        if (args.hash && digest(noteText) !== args.hash) throw new Error('笔记已经变动，请重新查看')
-      } catch (error) {
-        if (error?.vaultBlocked) throw error
-        if (error?.message === '笔记已经变动，请重新查看') throw error
-        const probe = await readVaultText({ vaultPath, relPath: row.notePath, strictUtf8: true })
-        if (probe.ok) throw error
-        if (probe.code !== 'not-found') throw error
+      const allRegistered = registeredNotesIncludingRemoved(state)
+      const rows = allRegistered.filter(item => item.notePath === notePath)
+      const [row] = rows
+      const fail = (code, message, extra) => { throw Object.assign(new Error(message), { code, statusCode: 409, ...extra }) }
+      if (!row) fail('note-not-found', '暂时找不到这篇笔记的登记，请刷新后重新核对')
+      if (rows.length !== 1 || !validRegistration(row, config.noteRoot))
+        fail('note-identity-conflict', '无法确认笔记的路径和视频身份，已停止删除')
+      const read = relPath => readVaultText({ vaultPath, relPath, strictUtf8: true, noLinks: true })
+      const probe = await read(row.notePath)
+      if (!probe.ok) {
+        if (probe.code !== 'not-found') fail('note-read-failed', '暂时无法读取原文，已停止删除。请检查文件权限与同步状态')
+        const located = await locateNoteCandidates({ vaultPath, noteRoot: config.noteRoot, rows: [row], registered: allRegistered })
+        const { complete, candidates } = candidateSummary(located, notePath)
+        const hint = '请到「设置 → 数据与恢复」重新核对。'
+        if (!complete) fail('note-scan-incomplete', '暂时无法完整核对笔记库，已停止删除。' + hint)
+        if (candidates.length > 1) fail('note-ambiguous', '找到多份可能的原文，已停止删除。' + hint, { candidates })
+        if (candidates.length) fail('note-moved', '原文可能已改名或移动，已停止删除。' + hint, { candidates })
+        fail('note-not-found', '暂时找不到原文，已保留登记和字幕。' + hint)
       }
-      const cardIds = new Set(noteText ? readCards(noteText, row).map((c) => c.cardId) : [])
+      const noteText = probe.text
+      if (!matchesNote(noteText, row, { strict: true }))
+        fail('note-identity-conflict', '原路径上的笔记与登记的视频身份不一致，已停止删除，请重新核对')
+      if (args.hash !== undefined && digest(noteText) !== args.hash)
+        fail('note-changed', '笔记已经变动，请重新查看')
+      const owners = new Map(readCards(noteText, row).map(c => [c.cardId, notePath]))
+      const cardIds = new Set(owners.keys())
       for (const [id, info] of Object.entries(state.learning?.cards || {})) {
         if (info?.notePath === notePath) cardIds.add(id)
       }
@@ -596,28 +560,64 @@ export function createStudy({
         error.sessionCount = sessionCount
         throw error
       }
-      let ownedTranscriptPath = ''
-      let ownedTranscriptText = null
-      if (row.transcriptPath) {
-        const tRead = await readVaultText({ vaultPath, relPath: row.transcriptPath, strictUtf8: true })
-        if (tRead.ok && transcriptNoteOwner(tRead.text) === row.notePath) {
-          ownedTranscriptPath = row.transcriptPath
-          ownedTranscriptText = tRead.text
+      // 旧版标记可能没有路径。只核对已登记的原文，不遍历其他目录，不从同源笔记猜测。
+      if (!state.libraryId && (Object.keys(state.learning?.cards || {}).length || state.learning?.sessions?.length)) {
+        // 新记录可直接取对应的原文。缺路径或目标原题已变时才需要在其他登记中排除冲突。
+        const referenced = new Set((state.learning.sessions || []).map(s => s.notePath))
+        let checkAll = false
+        for (const [id, info] of Object.entries(state.learning.cards || {})) {
+          if (!info.notePath || (info.notePath === notePath && !owners.has(id))) checkAll = true
+          referenced.add(info.notePath)
         }
+        for (const other of allRegistered) {
+          if (other.notePath === notePath || (!checkAll && !referenced.has(other.notePath))) continue
+          if (!validRegistration(other, config.noteRoot))
+            fail('card-progress-conflict', '无法核对其他笔记的登记，已停止删除。请到「数据与恢复」检查原文')
+          const file = await read(other.notePath)
+          if (file.code === 'not-found') continue
+          if (!file.ok || !matchesNote(file.text, other, { strict: true }))
+            fail('card-progress-conflict', '无法核对其他笔记的复习进度，已停止删除。请到「数据与恢复」检查原文')
+          for (const { cardId } of readCards(file.text, other)) owners.set(cardId, other.notePath)
+        }
+        if (!canPurgeCardProgress(state.learning, owners, new Set([notePath])))
+          fail('card-progress-conflict', '复习进度与原题无法对应，已停止删除。请恢复含原题的笔记后重新检查')
       }
-      const backupDir = await backupDeletedBundle(config.stateDir, {
-        row,
-        noteText,
-        transcriptPath: ownedTranscriptPath,
-        transcriptText: ownedTranscriptText,
-        reason: 'user-delete',
-      })
-      if (noteText !== null) {
+      async function readTranscript() {
+        if (!row.transcriptPath) return null
+        if (!transcriptMatches(row, undefined, config.noteRoot) ||
+            allRegistered.some(other => other !== row && other.transcriptPath === row.transcriptPath))
+          fail('note-transcript-conflict', '字幕登记异常，已停止删除。请核对字幕的路径和归属')
+        const file = await read(row.transcriptPath)
+        if (file.code === 'not-found') return null
+        if (!file.ok || !transcriptMatches(row, file.text, config.noteRoot))
+          fail('note-transcript-conflict', '无法确认字幕归属，已停止删除。请检查字幕与同步状态')
+        return file.text
+      }
+      const ownedTranscriptText = await readTranscript()
+      const ownedTranscriptPath = ownedTranscriptText === null ? '' : row.transcriptPath
+      let backupDir
+      try {
+        backupDir = await backupDeletedBundle(config.stateDir, {
+          row, noteText, transcriptPath: ownedTranscriptPath, transcriptText: ownedTranscriptText,
+        })
+      } catch {
+        fail('note-backup-failed', '未能完成本机备份，已停止删除。请检查磁盘空间和写入权限')
+      }
+      if (await readTranscript() !== ownedTranscriptText)
+        fail('note-changed', '备份期间字幕发生变化，请重新核对')
+      try {
         await deleteVaultFile({ vaultPath, relPath: row.notePath, expectedText: noteText })
+      } catch {
+        fail('note-changed', '原文已变动或无法删除，已保留登记和字幕。请重新核对')
       }
       if (ownedTranscriptPath) {
-        await deleteVaultFile({ vaultPath, relPath: ownedTranscriptPath, expectedText: ownedTranscriptText })
+        try {
+          await deleteVaultFile({ vaultPath, relPath: ownedTranscriptPath, expectedText: ownedTranscriptText })
+        } catch {
+          fail('note-delete-interrupted', '原文已移除，字幕未能删除。请保留本机备份 backups/deleted/' + basename(backupDir) + ' 并重新核对')
+        }
       }
+      retest.forget(notePath)
       purgeNoteFromState(state, row, { cardIds, markIgnored: true })
       persistState()
       await rebuild()
@@ -639,6 +639,7 @@ export function createStudy({
         delete removed[notePath]
       }
       saveField('removed', removed)
+      if (action === 'remove') retest.forget(notePath)
     } else {
       const row = find(notePath)
       const text = await readRegistered(vaultPath, row)
@@ -674,7 +675,7 @@ export function createStudy({
       if (draft) draft[key] = value
       else saveField(key, value)
     }
-    if ((typeof readOnly === 'function' ? readOnly() : readOnly) || blocked()) throw new Error('当前不可写，请检查权限和实例锁')
+    writable()
     if (action === 'feedback' || action === 'grade') {
       const card =
         action === 'grade' ? (await pool([find(args.notePath)])).find((c) => c.cardId === args.cardId) : null
@@ -687,12 +688,13 @@ export function createStudy({
       if (!['smart', 'authors', 'manual'].includes(args.mode)) throw new Error('收录方式无效')
       const authors = (args.authors || []).map((v) => String(v).trim()).filter(Boolean)
       if (args.mode === 'authors' && !authors.length) throw new Error('请先填写指定作者')
+      const wasAllowed = captureAllowed()
       saveField('preferences', { mode: args.mode, authors, muted: (args.muted || []).map(String) })
+      const allowed = captureAllowed()
+      if (wasAllowed !== allowed) onCaptureChange?.(allowed)
       return prefs()
     }
-    if (action === 'retest-add') return retestAdd(args)
-    if (action === 'retest-answer') return retestAnswer(args)
-    if (action === 'retest-clear') return retestClear(args)
+    if (['retest-add', 'retest-answer', 'retest-clear'].includes(action)) return retest.run(action, args)
     if (action === 'alias') {
       const aliases = { ...state.subjectAliases }
       const from = String(args.from || '').replace(/\s+/g, '')
@@ -783,7 +785,13 @@ export function createStudy({
         markdown: autoBlock(lines.join('\n')),
       })
     }
-    return submit(() => edit(action, args))
+    return submit(async () => {
+      try {
+        return await edit(action, args)
+      } finally {
+        menuCards.invalidate(args.notePath)
+      }
+    })
   }
   return {
     read,
@@ -791,6 +799,8 @@ export function createStudy({
     menu,
     prefs,
     recover: edits.recover,
+    forgetRetest: retest.forget,
+    invalidateMenu: menuCards.invalidate,
     hydratedRows,
     async knowledgeDiffCandidates(notePath) {
       const hydrated = await hydratedRows(getHistory())

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { searchVault, searchVaultDetailed, splitSearchChunks, splitTerms } from '../lib/vault-search.js'
+import { expandQueryTerms } from '../lib/query-expansion.js'
+import { searchVault, searchVaultDetailed, selectSpecificTerms, splitSearchChunks, splitTerms } from '../lib/vault-search.js'
 import { locate } from '../lib/retrieval.js'
 
 function makeVault() {
@@ -69,6 +70,44 @@ test('splitTerms 对带空格的中英混合查询也分词并过滤停用词', 
   assert.ok(terms.includes('机制'))
   assert.ok(terms.every((term) => !term.includes('什么') && !term.startsWith('的')))
   assert.deepEqual(splitTerms('的 和 是 什么 怎么'), [])
+})
+
+test('splitTerms 保留中文复合词，具体词会压过被包含的短词', () => {
+  const learningRate = splitTerms('学习率太大为什么会导致训练过程来回震荡？')
+  assert.ok(learningRate.includes('学习率'))
+  assert.ok(!learningRate.includes('会导致'))
+  assert.ok(!selectSpecificTerms(learningRate).includes('学习'))
+
+  const oneHot = splitTerms('类别变量为什么常用独热编码？')
+  assert.ok(oneHot.includes('独热编码'))
+  assert.ok(selectSpecificTerms(oneHot).includes('独热编码'))
+})
+
+test('有限本地语义扩展只低权重重排直接命中的篇目', async () => {
+  const terms = splitTerms('训练集和验证集变差怎么缓解')
+  const expanded = expandQueryTerms('训练集和验证集变差怎么缓解', terms)
+  assert.deepEqual(expanded.expandedTerms, ['降低风险'])
+  assert.deepEqual(expandQueryTerms('怎么缓解', splitTerms('怎么缓解')).expandedTerms, [])
+  assert.deepEqual(expandQueryTerms('缓解剂和材料', splitTerms('缓解剂和材料')).expandedTerms, [])
+
+  const vault = mkdtempSync(join(tmpdir(), 'seen-query-expansion-'))
+  const root = join(vault, '视频笔记')
+  mkdirSync(root, { recursive: true })
+  writeFileSync(join(root, '训练集与验证集.md'), '# 训练集与验证集\n训练集表现好而验证集表现差。', 'utf8')
+  writeFileSync(join(root, '正则化.md'), '# 正则化\n训练集表现好而验证集表现差。正则化可以降低过拟合风险。', 'utf8')
+  writeFileSync(join(root, '风险管理.md'), '# 风险管理\n降低风险需要持续观察。', 'utf8')
+
+  const result = await searchVaultDetailed({ vaultPath: vault, noteRoot: '视频笔记', query: '训练集和验证集变差怎么缓解', limit: 10 })
+  assert.deepEqual(result.results.map((item) => item.relPath), ['正则化.md', '训练集与验证集.md'])
+  assert.ok(!result.results.some((item) => item.relPath === '风险管理.md'))
+
+  const evidence = locate(
+    { timed: '[00:10] 训练集表现好而验证集表现差。\n[00:20] 正则化通过约束参数降低过拟合风险。' },
+    { url: 'https://www.youtube.com/watch?v=semantic', source: 'youtube' },
+    '训练集和验证集变差怎么缓解',
+  )
+  assert.equal(evidence.seconds, 10)
+  assert.ok(!evidence.text.includes('降低过拟合风险'))
 })
 
 test('splitSearchChunks 按时间轴整行切分长字幕，不把一行切成两半', () => {
@@ -168,4 +207,46 @@ test('W3.1 冻结离线检索基准：原篇 Recall@5/MRR 与字幕定位不低�
   }
   const locateWithin15 = localized / fixture.localizationCases.length
   assert.ok(locateWithin15 >= fixture.measurements.targets.locateWithin15Min, '字幕定位: ' + locateWithin15)
+})
+
+test('自然问法离线基准：复合词不让无关标题压过原篇', async () => {
+  const fixture = JSON.parse(readFileSync(new URL('./fixtures/w3-retrieval-benchmark.json', import.meta.url), 'utf8'))
+  const natural = JSON.parse(readFileSync(new URL('./fixtures/natural-retrieval.json', import.meta.url), 'utf8'))
+  const vault = mkdtempSync(join(tmpdir(), 'seen-natural-retrieval-'))
+  const root = join(vault, '视频笔记')
+  for (const doc of fixture.documents) {
+    const file = join(root, doc.relPath)
+    mkdirSync(join(file, '..'), { recursive: true })
+    writeFileSync(file, doc.content, 'utf8')
+  }
+
+  let top5 = 0
+  let top1 = 0
+  let reciprocal = 0
+  for (const query of natural.queries) {
+    const result = await searchVaultDetailed({ vaultPath: vault, noteRoot: '视频笔记', query: query.query, limit: 5 })
+    const rank = result.results.findIndex((hit) => hit.relPath === query.expectedRelPath)
+    assert.ok(rank >= 0, query.id + ' 应进入候选')
+    if (rank < 5) top5 += 1
+    if (rank === 0) top1 += 1
+    reciprocal += 1 / (rank + 1)
+    assert.ok(fixture.documents.find((doc) => doc.relPath === query.expectedRelPath)?.content.includes(query.anchor), query.id + ' 原篇应含完整锚点词')
+  }
+  assert.equal(top5, natural.queries.length)
+  assert.equal(top1, natural.queries.length)
+  assert.equal(reciprocal / natural.queries.length, 1)
+})
+
+test('自然问法字幕定位基线至少九成在正负十五秒内', () => {
+  const fixture = JSON.parse(readFileSync(new URL('./fixtures/w3-retrieval-benchmark.json', import.meta.url), 'utf8'))
+  const natural = JSON.parse(readFileSync(new URL('./fixtures/natural-retrieval.json', import.meta.url), 'utf8'))
+  let localized = 0
+  for (const item of natural.localizationCases) {
+    const doc = fixture.documents.find((row) => row.id === item.docId)
+    const archive = { text: doc.timedTranscript.replace(/^\[[^\]]+\]\s*/gm, ''), timed: doc.timedTranscript }
+    const hit = locate(archive, { url: 'https://www.youtube.com/watch?v=natural', source: 'youtube' }, item.query)
+    assert.ok(hit, item.id + ' 应有字幕命中')
+    if (Math.abs(hit.seconds - item.expectedSeconds) <= 15) localized += 1
+  }
+  assert.ok(localized >= Math.ceil(natural.localizationCases.length * 0.9), '字幕定位: ' + localized + '/' + natural.localizationCases.length)
 })

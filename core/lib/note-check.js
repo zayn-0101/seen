@@ -100,13 +100,43 @@ export function splitFrontmatter(markdown) {
   return { frontmatter: match[1], body: text.slice(match[0].length) }
 }
 
+/** 仅信任文件开头的属性，避免把手写区中的 type/title 当作页面归属。 */
+export function autoPageMeta(markdown) {
+  const { frontmatter } = splitFrontmatter(markdown)
+  return {
+    type: frontmatter.match(/^type:[ \t]*(["']?)([\w-]+)\1[ \t]*\r?$/m)?.[2] || '',
+    title: frontmatter.match(/^title:[ \t]*(["']?)(.*?)\1[ \t]*\r?$/m)?.[2] || '',
+  }
+}
+
+/** 手册路径可能与自建文件重名。只接受开头属性中唯一、完整且一致的三项归属。 */
+export function matchesSubjectManual(markdown, subject) {
+  const name = cleanInline(subject)
+  if (!name) return false
+  const expected = new Map([['type', 'subject-manual'], ['subject', name], ['title', name + ' 学习手册']])
+  const { frontmatter } = splitFrontmatter(markdown)
+  for (const line of frontmatter.split(/\r?\n/)) {
+    const match = line.match(/^([ \t]*)(["']?)(type|subject|title)\2[ \t]*:(.*)$/)
+    if (!match) continue
+    const [, indent, , key, raw] = match
+    if (indent || !expected.has(key)) return false
+    const value = raw.trim()
+    const wanted = expected.get(key)
+    const encoded = value.startsWith('"') ? JSON.stringify(wanted)
+      : value.startsWith("'") ? "'" + wanted.replaceAll("'", "''") + "'" : wanted
+    if (value !== encoded) return false
+    expected.delete(key)
+  }
+  return expected.size === 0
+}
+
 /** mm:ss / hh:mm:ss → 秒；非法时间按旧口径返回 0，真正解析走 timestamps.parseClock。 */
 export function clockSeconds(value) {
   return parseClock(value) ?? 0
 }
 
 /** 解析一篇笔记：frontmatter 关键字段 + 各区块正文。 */
-export function parseNoteMarkdown(markdown) {
+export function noteProperties(markdown) {
   const { frontmatter, body } = splitFrontmatter(markdown)
   const meta = {}
   for (const line of frontmatter.split(/\r?\n/)) {
@@ -114,6 +144,11 @@ export function parseNoteMarkdown(markdown) {
     if (!match) continue
     meta[cleanInline(match[1])] = parseValue(match[2])
   }
+  return { frontmatter, body, properties: meta, seenMeta: parseSeenMeta(body) }
+}
+
+export function parseNoteMarkdown(markdown) {
+  const { frontmatter, body, properties: meta, seenMeta } = noteProperties(markdown)
   let tags = []
   if (Array.isArray(meta.tags)) tags = meta.tags.map((item) => String(item))
   else if (typeof meta.tags === 'string' && meta.tags) {
@@ -126,7 +161,6 @@ export function parseNoteMarkdown(markdown) {
   }
 
   // 隐藏元数据坏了不阻塞结构检查；正文仍可继续解析
-  const seenMeta = parseSeenMeta(body)
   if (seenMeta) Object.assign(meta, seenMeta)
 
   const lines = body.split(/\r?\n/)

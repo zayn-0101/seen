@@ -134,14 +134,43 @@ export function feedback(history, learning, { notePath, action }, now = Date.now
   return today(history, learning, now)
 }
 
+const markActions = new Set(['skip', 'pause', 'resume', 'pin', 'unpin'])
+
+// 旧标记允许由原题单独证明归属，答题历史必须同时匹配路径。恢复预演另区分失联和改题。
+export function cardProgressIssue(owner, path, paths, session = false) {
+  if (owner) return (session || path) && owner !== path ? '归属矛盾' : ''
+  if (!path) return '无证据'
+  return paths?.has(path) ? '改题有归属' : '原笔记失联'
+}
+
+// 旧库没有档案中的卡片关联表。模拟清理后的进度，不改写现有记录或从缺失篇数猜测归属。
+export function canPurgeCardProgress(learning = {}, owners, deleting) {
+  for (const [id, info] of Object.entries(learning.cards || {})) {
+    const owner = owners.get(id)
+    if (deleting.has(owner) || deleting.has(info.notePath)) {
+      if (owner && info.notePath && owner !== info.notePath) return false
+      if (!/^[a-f0-9]{64}$/.test(id) || info.attempts !== 0 || info.rating || info.lastAt ||
+          !markActions.has(info.lastAction)) return false
+    } else if (cardProgressIssue(owner, info.notePath)) return false
+  }
+  return (learning.sessions || []).every(({ cardId, notePath }) =>
+    !deleting.has(notePath) && !cardProgressIssue(owners.get(cardId), notePath, null, true))
+}
+
 export function grade(card, learning, { rating, revision }, now = Date.now()) {
-  if (!card || !['again', 'hard', 'easy', 'skip', 'pause', 'resume', 'pin', 'unpin'].includes(rating))
+  if (!card?.cardId || typeof card.notePath !== 'string' || !card.notePath.trim() ||
+      (!markActions.has(rating) && !['again', 'hard', 'easy'].includes(rating)))
     throw new Error('卡片不存在或操作无效')
-  const entry = ((learning.cards ||= {})[card.cardId] ||= { revision: 0, attempts: 0 })
+  const entry = learning.cards?.[card.cardId] || { revision: 0, attempts: 0 }
+  if (entry.notePath && entry.notePath !== card.notePath)
+    throw new Error('卡片归属与原笔记不一致，已保留进度，请到「数据与恢复」核对')
   if (revision !== entry.revision) {
     if (revision === entry.revision - 1 && rating === entry.lastAction) return entry
     throw new Error('该题已经更新，请重新打开')
   }
+  // 标记也会留下持久进度。只在用户实际操作时记录从登记原文读到的归属。
+  entry.notePath = card.notePath
+  ;(learning.cards ||= {})[card.cardId] = entry
   if (rating === 'pause' || rating === 'resume') entry.paused = rating === 'pause'
   else if (rating === 'pin' || rating === 'unpin') entry.pin = rating === 'pin'
   else if (rating === 'skip') entry.skipDay = dateKey(now)
@@ -154,7 +183,6 @@ export function grade(card, learning, { rating, revision }, now = Date.now()) {
       rating,
       due: offset(now, days),
       attempts: entry.attempts + 1,
-      notePath: card.notePath,
     })
     ;(learning.sessions ||= []).push({ cardId: card.cardId, notePath: card.notePath, at: now, rating })
   }
@@ -173,6 +201,8 @@ export function deck(pool, learning = {}, now = Date.now(), { more = false, all 
       revision: 0,
       due: item.review?.due || day,
       ...current,
+      // 进度只能补充排期，不能把卡片指向另一篇笔记。
+      notePath: item.notePath,
     }
   })
   const done = mapped.filter((c) => c.lastAt && dateKey(c.lastAt) === day).length

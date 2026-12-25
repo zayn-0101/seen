@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { archiveRecordTooLargeError, buildBaseline, decode, encode, indexRecords, progressChanges, readRecords, records, restoreEntries } from './learning-archive.js'
 import { ARCHIVE_DIR } from './storage-guard.js'
+import { isVideoNoteDocument, transcriptMatches, validRegistration } from './note-locator.js'
 import { digest, matchesNote, noteKey } from './note-versions.js'
 import { dateKey } from './review-schedule.js'
 import { seenKey } from './state.js'
@@ -126,12 +127,16 @@ export function inspectArchiveMissingNotes({ parts, documents, noteRoot }) {
     } else if (entry.type === 'session') sessions.push(entry.fields)
   }
   const registeredPaths = new Set(noteEntries.map(e => e.fields.notePath))
-  const unregisteredNotes = [...documents.keys()].filter(p => p.startsWith(noteRoot + '/笔记/') && !registeredPaths.has(p))
+  const unregisteredNotes = [...documents].filter(([p, text]) =>
+    !registeredPaths.has(p) && isVideoNoteDocument(p, text, noteRoot)
+  ).map(([p]) => p)
   const missing = []
   let presentValid = true
   for (const entry of noteEntries) {
     const { notePath, subject, createdAt, transcriptPath = '' } = entry.fields
     const text = documents.get(notePath)
+    if (!validRegistration(entry.fields, noteRoot) || (text !== undefined &&
+        !transcriptMatches(entry.fields, documents.get(transcriptPath), noteRoot))) presentValid = false
     if (text === undefined) {
       const cardKeys = new Set(cardsByNoteId.get(entry.id) || [])
       const sessionCount = sessions.filter(s => s.notePath === notePath || cardKeys.has(s.cardId)).length
@@ -159,7 +164,7 @@ export function inspectArchiveMissingNotes({ parts, documents, noteRoot }) {
     presentValid,
     hasUnregisteredNotes: unregisteredNotes.length > 0,
     unregisteredNotesCount: unregisteredNotes.length,
-    canReconcile: presentValid && missing.some(m => m.canClean),
+    canReconcile: presentValid && !unregisteredNotes.length && missing.length > 0 && missing.every(m => m.canClean),
     reason: !presentValid ? 'present-note-conflict' : missing.length ? 'missing-notes' : 'none',
   }
 }
@@ -180,7 +185,7 @@ export function buildReconcileArchiveState({ replay, entries, documents, noteRoo
       deletedNoteIds.add(entry.id)
       deletedNoteKeys.add(entry.key)
       deletedRows.push(entry.fields)
-    } else if (entry.removedAt === null) {
+    } else {
       const key = seenKey(entry.fields)
       if (key) survivingSeenKeys.add(key)
     }

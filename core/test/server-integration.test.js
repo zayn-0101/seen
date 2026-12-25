@@ -777,6 +777,29 @@ test('待确认接口列出候选并处理忽略与错误码', async t => {
   assert.equal(after.count, 0)
 })
 
+test('仅手动切换经 HTTP 同步采样偏好，数据与恢复随实际采样状态放行', async t => {
+  const f = await startFixture({ archiveSeed: archiveSeedState(), ui: { started: true, pollIntervalMs: 600000 } })
+  t.after(() => f.stop())
+  const stream = await openEventStream(f.base + '/api/events')
+  t.after(() => stream.close())
+  await stream.waitFor(e => e.type === 'snapshot')
+  const prepare = () => post(f.base, '/api/storage/prepare', { action: 'enable' }, { Origin: f.base })
+  const missing = async () => (await fetch(f.base + '/api/storage/missing-notes')).json()
+  assert.equal((await missing()).reason, 'busy')
+  assert.equal((await prepare()).status, 409)
+  assert.equal((await post(f.base, '/api/preferences', { mode: 'manual', authors: ['私人作者'] })).status, 200)
+  const status = (await (await fetch(f.base + '/api/status?view=menubar')).json()).status
+  assert.equal(status.polling, true)
+  assert.equal(status.today.capture, false)
+  assert.equal(status.queue, 0)
+  assert.equal((await missing()).reason, 'none')
+  assert.equal((await prepare()).status, 200)
+  assert.deepEqual((await stream.waitFor(e => e.type === 'preferences')).data, { capture: false })
+  assert.equal((await post(f.base, '/api/preferences', { mode: 'smart' })).status, 200)
+  assert.equal((await prepare()).status, 409)
+  assert.match((await missing()).message, /暂停轮询/)
+})
+
 test('个人学习接口使用本地权限和版本检查，读取不触发模型', async t => {
   const f = await startFixture()
   t.after(() => f.stop())
@@ -1621,7 +1644,8 @@ test('W3.3：本轮临时复测支持加入、作答与清空，不修改正式�
   const missingCard = await post(f.base, '/api/retest/add', { notePath: seed.notePath, cardId: 'missing-card' })
   assert.equal(missingCard.status, 409)
   assert.deepEqual(await missingCard.json(), { error: '卡片不存在或操作无效' })
-  const addedResponse = await post(f.base, '/api/retest/add', { notePath: seed.notePath, cardId: card.cardId })
+  const target = { notePath: seed.notePath, cardId: card.cardId, contentRevision: card.contentRevision }
+  const addedResponse = await post(f.base, '/api/retest/add', target)
   const addedText = await addedResponse.text()
   assert.equal(addedResponse.status, 200, addedText.slice(0, 500))
   const added = JSON.parse(addedText)
@@ -1637,13 +1661,13 @@ test('W3.3：本轮临时复测支持加入、作答与清空，不修改正式�
   assert.equal(added.item.rating, null)
   assert.equal(added.item.answeredAt, null)
   assert.equal(typeof added.item.addedAt, 'number')
-  const duplicateResponse = await post(f.base, '/api/retest/add', { notePath: seed.notePath, cardId: card.cardId })
+  const duplicateResponse = await post(f.base, '/api/retest/add', target)
   assert.equal(duplicateResponse.status, 200)
   const duplicate = await duplicateResponse.json()
   assert.equal(duplicate.added, false)
   assert.equal(duplicate.count, 1)
   assert.equal(duplicate.items.length, 1)
-  const answeredResponse = await post(f.base, '/api/retest/answer', { notePath: seed.notePath, cardId: card.cardId, rating: 'hard' })
+  const answeredResponse = await post(f.base, '/api/retest/answer', { ...target, entryId: added.item.entryId, rating: 'hard' })
   const answeredText = await answeredResponse.text()
   assert.equal(answeredResponse.status, 200, answeredText.slice(0, 500))
   const answered = JSON.parse(answeredText)
@@ -1667,6 +1691,42 @@ test('W3.3：本轮临时复测支持加入、作答与清空，不修改正式�
   assert.equal(empty.retest.count, 0)
   assert.deepEqual(empty.retest.items, [])
   assert.deepEqual(empty.cards, before.cards)
+})
+
+test('复测 HTTP 读取校验原卡，拒绝旧页面提交及缺版本请求，不暴露旧答案', async t => {
+  const seed = archiveSeedState()
+  const f = await startFixture({ video: false, archiveSeed: seed })
+  t.after(() => f.stop())
+  const [card, other] = seed.cards
+  const call = (action, body) => post(f.base, '/api/retest/' + action, body)
+  const read = async () => {
+    const r = await fetch(f.base + '/api/retest')
+    assert.equal(r.status, 200)
+    return r.json()
+  }
+  const first = (await (await call('add', card)).json()).item
+  assert.equal((await call('add', { notePath: seed.notePath, cardId: card.cardId })).status, 409)
+  const keep = (await (await call('add', other)).json()).item
+  const file = join(f.vault, seed.notePath)
+  const original = await readFile(file, 'utf8')
+  await writeFile(file, original.replace('十五度', '十五度\n> 新增解释'))
+  const changed = (await read()).items
+  assert.deepEqual(changed, [keep])
+  const missing = await call('answer', { ...first, rating: 'easy' })
+  assert.equal(missing.status, 409)
+  assert.doesNotMatch(await missing.text(), /十五度/)
+  const cards = await (await fetch(f.base + '/api/reviews?scope=card&all=1')).json()
+  const fresh = cards.cards.find(x => x.cardId === card.cardId)
+  assert.notEqual(fresh.contentRevision, card.contentRevision)
+  const added = (await (await call('add', fresh)).json()).item
+  assert.match(added.answer, /新增解释/)
+  const outdated = await call('answer', { ...first, rating: 'hard' })
+  assert.equal(outdated.status, 409)
+  assert.equal((await outdated.json()).code, 'retest-stale')
+  assert.equal((await read()).items[1].rating, null)
+  assert.equal((await call('answer', { ...added, rating: 'hard' })).status, 200)
+  assert.equal((await call('clear', { notePath: first.notePath })).status, 409)
+  assert.equal((await read()).count, 2)
 })
 
 test('W3.3：已登记笔记与生成页的阅读器 wiki 链接可经 notes/open 打开', async t => {

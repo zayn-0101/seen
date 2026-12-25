@@ -11,8 +11,7 @@
 import { withStorageLock } from '../core/lib/storage-guard.js'
 import { DEFAULTS, resolveConfig } from '../core/lib/config.js'
 import { resolveVaultPath, ensureVaultDirs } from '../core/lib/obsidian.js'
-import { buildHistoryFromState, rebuildKnowledgePages } from '../core/lib/rebuild.js'
-import { collectConceptPages, collectTopicPages } from '../core/lib/topic-pages.js'
+import { knowledgePageSnapshot, rebuildKnowledgePages } from '../core/lib/rebuild.js'
 import { loadState } from '../core/lib/state.js'
 import { probeVaultAccess, VAULT_HINT } from '../core/lib/vault-access.js'
 
@@ -36,10 +35,8 @@ async function maintainVault() {
   const state = loadState(config.stateDir + '/state.json', { strict: true })
 
   if (dryRun) {
-    const history = buildHistoryFromState(state)
-    const conceptPages = collectConceptPages(history).length
-    const topicPages = collectTopicPages(history).length
-    console.log('预演：视频 ' + history.length + ' 篇，学科 ' + Object.keys(state.subjects || {}).length + ' 个，概念页 ' + conceptPages + ' 个，主题页 ' + topicPages + ' 个')
+    const { counts } = knowledgePageSnapshot(state)
+    console.log('预演：视频 ' + counts.videos + ' 篇，学科 ' + counts.subjects + ' 个，概念页 ' + counts.concepts + ' 个，主题页 ' + counts.topics + ' 个')
     console.log('去掉 --dry-run 才会写入 ' + config.noteRoot + '/')
     return
   }
@@ -60,7 +57,13 @@ async function maintainVault() {
     layout: config.noteLayout,
     log: (line) => console.log(line),
   })
-  console.log('重建完成：视频 ' + result.videos + ' 篇，学科 ' + result.subjects + ' 个，概念页 ' + result.concepts + ' 个，主题页 ' + result.topics + ' 个')
+  if (result.partial) {
+    console.warn('部分完成，以下 ' + result.pageIssues.length + ' 个页面未更新，请核对原件。')
+    for (const issue of result.pageIssues) console.warn(issue.relPath + '　' + issue.message)
+    if (result.pageIssues.some(issue => issue.level === 'error')) process.exitCode = 1
+  } else {
+    console.log('重建完成：视频 ' + result.videos + ' 篇，学科 ' + result.subjects + ' 个，概念页 ' + result.concepts + ' 个，主题页 ' + result.topics + ' 个')
+  }
 }
 
 try {

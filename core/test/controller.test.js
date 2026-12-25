@@ -1190,6 +1190,48 @@ test('W1.5：setProtection 状态切换广播 status 事件', async t => {
   assert.equal(typeof statuses[statuses.length - 1].data.pollIntervalMs, 'number')
 })
 
+test('仅手动停止定时器，切回自动后不沿用前一次观察', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'seen-verify-'))
+  const stateDir = join(root, 'state')
+  const api = apply(fakeCtx(new Map()), { vaultPath: join(root, 'vault'), stateDir, autoStart: false,
+    exposeController: true, enableMnemon: false, fetchContent: false, fetchTranscript: false,
+    pollIntervalMs: 51000, stablePolls: 2 })
+  t.after(() => api.stop())
+  await api.ready
+  // 只接管轮询的时钟，目录读写及超时仍使用系统计时器。
+  const set = globalThis.setTimeout, clear = globalThis.clearTimeout
+  const timers = new Map()
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    if (ms !== 51000 && ms !== 52000) return set(fn, ms, ...args)
+    const id = {}
+    timers.set(id, fn)
+    return id
+  })
+  t.mock.method(globalThis, 'clearTimeout', id => { if (!timers.delete(id)) clear(id) })
+  const observe = async () => {
+    assert.equal(timers.size, 1)
+    const [[id, run]] = timers
+    timers.delete(id)
+    writeFileSync(join(stateDir, 'foreground.json'), JSON.stringify({ ok: true, app: 'Google Chrome',
+      title: '采样切换测试', url: 'https://youtu.be/ManualTest1', updatedAt: Date.now() }))
+    await run()
+  }
+  api.start()
+  await observe()
+  // 第二次观察已经发出。即使切回智能时返回，也不能和暂停前的观察拼在一起。
+  const stale = observe()
+  await api.study.write('preferences', { mode: 'manual' })
+  api.setPollInterval(52000)
+  assert.equal(timers.size, 0)
+  await api.study.write('preferences', { mode: 'smart' })
+  await stale
+  await observe()
+  assert.equal(api.getEvents().filter(e => e.type === 'foreground').length, 2)
+  assert.equal(api.getEvents().some(e => e.type === 'stable'), false)
+  api.stop()
+  assert.equal(timers.size, 0)
+})
+
 test('W1.5：番剧 bvid 解析返回时轮询已停止，不再入队', { timeout: 8000 }, async t => {
   const root = mkdtempSync(join(tmpdir(), 'seen-w15-bangumi-race-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))

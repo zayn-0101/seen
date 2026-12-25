@@ -42,7 +42,7 @@ import { classifyNoteDecision, metadataNoteGate, NOTE_GATE, METADATA_GATE, PENDI
 import { cleanDisplayTitle, pickOriginalTitle } from './text.js'
 import { findRelatedVideos } from './concept.js'
 import { buildTagVocabulary, mergeNoteTags, mergeTags, mergeTagInVideos, rememberTags } from './tags.js'
-import { buildHistoryFromState, findDuplicateVideos, rebuildKnowledgePages as rebuildPages, writeKnowledgeIndexes } from './rebuild.js'
+import { buildHistoryFromState, findDuplicateVideos, manualPathKey, pageWarning, rebuildKnowledgePages as rebuildPages, writeKnowledgeIndexes } from './rebuild.js'
 import { storageSession } from './storage-session.js'
 import { checkStorage, storageReasons } from './storage-guard.js'
 import { ask } from './retrieval.js'
@@ -224,7 +224,9 @@ export function apply(ctx, rawConfig = {}) {
   const recentEvents = []
   const changedSubjects = new Set()
   let openBatches = 0
+  let activeComparisons = 0
   let pageUpdates = Promise.resolve()
+  let pageIssues = []
 
   // 只在取得实例锁之后准备笔记目录，并让调用方能够等待初始化结束。
   // 首次启动 TCC 授权超时、之后 reprobe 成功的路径也必须补跑恢复，且与 ready 共用同一个任务。
@@ -240,12 +242,20 @@ export function apply(ctx, rawConfig = {}) {
       await study.recover()
     },
     protect(reason) {
-      if (reason && started) stop()
+      // 仅手动时没有采样。启用或清理期间的临时保护不应改变用户原来的启停选择。
+      if (reason && started && !(reason === 'storage-checking' && state.preferences?.mode === 'manual')) stop()
       setProtection(reason)
     },
-    busy: () => started || processQueue.size() || openBatches || stagedRecovery,
+    busy() {
+      if (samplingEnabled()) return '请先暂停轮询或切换到「仅手动收录」，再重新检查。'
+      if (activeComparisons) return '正在生成知识对照，请等对照完成后重新检查。'
+      if (processQueue.size() || openBatches || studyEditQueue.size()) return '正在整理或保存笔记，请等任务完成后重新检查。'
+      if (stagedRecovery) return '还有未完成的恢复，请先核对笔记库。'
+      return ''
+    },
     disabled: () => Boolean(fixedReason || disposed || recoveryPromise || vaultGuard.isBlocked() ||
       (readOnly && readOnlyReason !== 'storage-archive')),
+    onReconcile: paths => paths.forEach(study.forgetRetest),
     rebuildDerivedPages: async () => rebuildKnowledgePages({ allowStorageCheckRebuild: true }),
     logger,
   })
@@ -1999,8 +2009,12 @@ export function apply(ctx, rawConfig = {}) {
     emit('pending-resolved', { key: candidate.key, action: 'ignored' })
     return { ok: true, ignored: true, stateSaved, message: '以后不再自动整理这个视频' }
   }
+  function samplingEnabled() {
+    return config.enabled && started && !readOnly && !disposed && state.preferences?.mode !== 'manual'
+  }
+
   async function observeOnce(generation) {
-    if (!config.enabled || !started || state.preferences?.mode === 'manual') return
+    if (generation !== pollGeneration || !samplingEnabled()) return
     let fg
     try {
       fg = await observeForeground(config)
@@ -2010,7 +2024,7 @@ export function apply(ctx, rawConfig = {}) {
       logger.log('foreground.error msg=' + (error?.message || error))
       return
     }
-    if (generation !== pollGeneration || state.preferences?.mode==='manual') return
+    if (generation !== pollGeneration || !samplingEnabled()) return
     const previous = pending
     pending = null
     const foregroundDegraded = Boolean(fg?.error) || fg?.permission === 'denied'
@@ -2038,7 +2052,7 @@ export function apply(ctx, rawConfig = {}) {
     let bvid = source === 'bilibili' ? (extractBvid(rawUrl) || null) : null
     if (source === 'bilibili' && !bvid && bangumiEpId) {
       bvid = await resolveBangumiBvid(bangumiEpId)
-      if (generation !== pollGeneration || !started || state.preferences?.mode === 'manual') return
+      if (generation !== pollGeneration || !samplingEnabled()) return
     }
     const videoId = source === 'douyin'
       ? (extractDouyinId(rawUrl) || null)
@@ -2102,12 +2116,13 @@ export function apply(ctx, rawConfig = {}) {
       status.captureApps = config.browserNames?.length ? config.browserNames : DEFAULT_BROWSER_NAMES
       return status
     }
+    if (pageIssues.length) status.pageIssues = pageIssues
     let mnemonReady = false
     try { mnemonReady = Boolean(await findMnemon(config)) } catch { mnemonReady = false }
     const lastError = state.lastForeground?.error || ''
     const message = [
       '拾影 状态：',
-      '- 轮询：' + (readOnly ? '只读（' + readOnlyLabel + '）' : started ? '运行中' : '已停止'),
+      '- 轮询：' + (readOnly ? '只读（' + readOnlyLabel + '）' : !status.today.capture ? '仅手动' : started ? '运行中' : '已停止'),
       '- 轮询间隔：' + config.pollIntervalMs + 'ms',
       '- 启用：' + config.enabled,
       '- 笔记库权限：' + (vaultGuard.status().ok ? '正常' : vaultGuard.status().code + '（' + VAULT_HINT + '）'),
@@ -2159,7 +2174,7 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   function schedulePoll() {
-    if (!started || readOnly || !config.enabled) return
+    if (!samplingEnabled()) return
     clearPollTimer()
     const generation = ++pollGeneration
     pollTimer = setTimeout(async () => {
@@ -2185,14 +2200,18 @@ export function apply(ctx, rawConfig = {}) {
     return { ok: true, message: '轮询已启动' }
   }
 
-  function stop() {
-    const cleared = processQueue.clear({ automaticOnly: true })
-    if (cleared > 0) logger.log('process.queue.cleared count=' + cleared)
-    if (!started) return { ok: true, message: '轮询已停止' }
-    started = false
+  function pauseSampling() {
     pollGeneration++
     clearPollTimer()
     pending = null
+    const cleared = processQueue.clear({ automaticOnly: true })
+    if (cleared > 0) logger.log('process.queue.cleared count=' + cleared)
+  }
+
+  function stop() {
+    pauseSampling()
+    if (!started) return { ok: true, message: '轮询已停止' }
+    started = false
     logger.log('polling.stopped')
     emit('status', { polling: false, pollIntervalMs: config.pollIntervalMs, readOnly })
     return { ok: true, message: '轮询已停止' }
@@ -2547,7 +2566,10 @@ export function apply(ctx, rawConfig = {}) {
     const warnings = []
     if (!stateSaved) warnings.push('状态保存失败：重启后可能从笔记恢复')
     try {
-      await writeKnowledgeIndexes({ vaultPath, noteRoot: config.noteRoot, history: buildHistoryFromState(state) })
+      const issues = await writeKnowledgeIndexes({ vaultPath, noteRoot: config.noteRoot, history: buildHistoryFromState(state) })
+      const indexes = new Set(['视频索引.md', '标签索引.md', '概念索引.md'].map(name => config.noteRoot + '/' + name))
+      reportPageIssues(issues, item => !indexes.has(item.relPath))
+      if (issues.length) warnings.push(pageWarning(issues))
     } catch (error) {
       warnings.push('标签索引刷新失败：' + String(error?.message || error))
     }
@@ -2726,11 +2748,28 @@ export function apply(ctx, rawConfig = {}) {
     logger.log('tags.merge from=' + JSON.stringify(source) + ' to=' + JSON.stringify(target) + ' changed=' + changed)
     const warnings = []
     if (skipped > 0) warnings.push('有 ' + skipped + ' 条旧记录没有笔记路径，已跳过')
-    try { await rebuildKnowledgePages() } catch (error) {
+    try {
+      const result = await rebuildKnowledgePages()
+      if (result.partial) warnings.push(pageWarning(result.pageIssues))
+    } catch (error) {
       logger.log('tags.merge.rebuild.error msg=' + (error?.message || error))
       warnings.push('知识库页面重建失败：' + (error?.message || error))
     }
     return { ok: true, changed, warnings, message: '已把「' + source + '」合并到「' + target + '」，更新 ' + changed + ' 篇笔记' + (warnings.length ? '（有警告）' : '') }
+  }
+
+  /** 局部更新未检查到的页面保留上次提醒。只在提醒发生变化时通知前端。 */
+  function reportPageIssues(issues = [], keep) {
+    if (!issues.length && !pageIssues.length) return
+    // 同一文件可能对应两个重名学科，局部重建的新提示替换该路径的旧提示。
+    const refreshed = new Set(issues.filter(item => item.subject).map(item => manualPathKey(item.relPath)))
+    const retained = keep ? pageIssues.filter(item => keep(item) && !(item.subject && refreshed.has(manualPathKey(item.relPath)))) : []
+    const next = [...retained, ...issues]
+    const previous = new Map(pageIssues.map(item => [item.relPath, item.code]))
+    pageIssues = next
+    if (next.length === previous.size && next.every(item => previous.get(item.relPath) === item.code)) return
+    if (issues.length) emit('pages-warning', { message: pageWarning(issues) })
+    else emit('pages-checked', {})
   }
 
   /** 串行写知识库页面，快照在轮到本次写入时生成。 */
@@ -2743,6 +2782,8 @@ export function apply(ctx, rawConfig = {}) {
         vaultPath, noteRoot: config.noteRoot, state, layout: config.noteLayout, manualSubjects,
         log: line => logger.log(line),
       })
+      const selected = manualSubjects && new Set(manualSubjects)
+      reportPageIssues(result.pageIssues, item => selected && item.subject && !selected.has(item.subject))
       return { ok: true, ...result }
     })
     pageUpdates = next.catch(() => {})
@@ -2755,7 +2796,7 @@ export function apply(ctx, rawConfig = {}) {
     changedSubjects.clear()
     try {
       const result = await rebuildKnowledgePages({ manualSubjects })
-      if (result.ok) return ''
+      if (result.ok) return pageWarning(result.pageIssues)
       throw new Error(result.message)
     } catch (error) {
       for (const subject of manualSubjects) changedSubjects.add(subject)
@@ -3008,6 +3049,12 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   async function knowledgeDiff(input = {}, legacyPrevious) {
+    activeComparisons++
+    try { return await generateKnowledgeDiff(input, legacyPrevious) }
+    finally { activeComparisons-- }
+  }
+
+  async function generateKnowledgeDiff(input, legacyPrevious) {
     if (readOnly) return knowledgeDiffFail('read-only', readOnlyMessage || String(getSafeConfig().readOnlyMessage || ''))
     const body = typeof input === 'string' ? { notePath: input, previousNotePath: legacyPrevious } : input
     if (!body || typeof body !== 'object' || Array.isArray(body)) return knowledgeDiffFail('invalid-input', '请选择要对照的两篇笔记')
@@ -3070,8 +3117,11 @@ export function apply(ctx, rawConfig = {}) {
 
     let writeResult
     try {
-      writeResult = await writeVaultText({ vaultPath, relPath: reportPath, content: report, expectedText: null })
+      writeResult = await storage.writeReport(() =>
+        writeVaultText({ vaultPath, relPath: reportPath, content: report, expectedText: null }))
     } catch (error) {
+      if (readOnly || disposed) return knowledgeDiffFail('read-only', readOnlyMessage || '当前不可写，请核对设备和清单')
+      if (vaultGuard.isBlocked()) return knowledgeDiffFail('vault-blocked', knowledgeDiffBlockedMessage(), { blocked: true })
       if (error?.code === 'EEXIST') {
         try {
           const existing = await readVaultText({ vaultPath, relPath: reportPath })
@@ -3091,8 +3141,10 @@ export function apply(ctx, rawConfig = {}) {
 
   const study=createStudy({state,config,ctx,vaultPath,versions,persistState,getHistory,readOnly:()=>readOnly,blocked:()=>vaultGuard.isBlocked(),
     rebuild:rebuildKnowledgePages,
+    onCaptureChange: allowed => allowed ? schedulePoll() : pauseSampling(),
     submit:localEdit=>studyEditQueue.submit({localEdit, action:studyCallContext.getStore()?.action || 'local-edit', args:studyCallContext.getStore()?.args || {}}),
     repair:(row,part)=>part==='summary'?resummarizeNote(row):processQueue.submit({...row,repairPart:part,refresh:true,force:true,previousNotePath:row.notePath})})
+  vaultGuard.onChange(() => study.invalidateMenu())
   const store = (action, task) => (...args) => readOnly ? task(...args) : storage.run(action, args[0] || {}, () => task(...args))
 
   const collectionStore = createCollectionPreviewStore({

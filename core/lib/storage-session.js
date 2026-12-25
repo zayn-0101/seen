@@ -3,15 +3,16 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { basename, join } from 'node:path'
 import { loadState } from './state.js'
-import { noteKey, digest } from './note-versions.js'
-import { registeredNotes } from './storage-guard.js'
+import { noteKey, digest, matchesNote, readCards } from './note-versions.js'
+import { registeredNotes, registeredNotesIncludingRemoved } from './storage-guard.js'
 import { previewStorage } from './storage-preview.js'
+import { canPurgeCardProgress } from './learning.js'
 import { storageIO } from './storage-io.js'
 import { encode, isArchiveRecordTooLarge } from './learning-archive.js'
 import { advance, append, buildReconcileArchiveState, initialize, inspectArchiveMissingNotes, operation, readJournal, requestMatches, transfer } from './learning-journal.js'
 import { deleteVaultFile, readVaultText } from './obsidian.js'
-import { transcriptNoteOwner } from './transcript-note.js'
 import { backupDeletedBundle, purgeNoteFromState } from './study.js'
+import { candidateSummary, isVideoNoteDocument, locateNoteCandidates, transcriptMatches, validRegistration } from './note-locator.js'
 
 const STORAGE_CONTEXT = Symbol.for('seen.storageContext')
 
@@ -21,11 +22,11 @@ function businessState(value) {
   return rest
 }
 
-export function storageSession({ config, state, persistState, protect, busy, disabled, recoverEdits, rebuildDerivedPages, rebuildKnowledgePages, logger }) {
+export function storageSession({ config, state, persistState, protect, busy, disabled, recoverEdits, rebuildDerivedPages, rebuildKnowledgePages, onReconcile, logger }) {
   const io = storageIO(config)
-  let mode = 'legacy', journal, offer
+  let mode = 'legacy', journal, offer, deletionOffer
   let missingSummary = { count: 0, cleanableCount: 0, hasUnregisteredNotes: false }
-  let queue = Promise.resolve()
+  let queue = null
   // 批次意图只在本地，这里给 note-edits 提供当前档案的只读身份快照。
   try {
     Object.defineProperty(state, STORAGE_CONTEXT, {
@@ -45,9 +46,19 @@ export function storageSession({ config, state, persistState, protect, busy, dis
     else if (logger && typeof logger.log === 'function') logger.log(item)
     return item
   }
+  function conflict(code, message) {
+    const error = new Error(message)
+    error.code = code
+    error.statusCode = 409
+    return error
+  }
   function serial(fn) {
-    const result = queue.then(fn)
-    queue = result.catch(() => {})
+    // 空闲时立即调用，保留旧库同步接口，以及整篇复习在第一个 await 前落盘的意图。
+    const result = queue ? queue.then(fn) : fn()
+    if (!result?.then) return result
+    const done = () => { if (queue === tail) queue = null }
+    const tail = result.then(done, done)
+    queue = tail
     return result
   }
   function status() {
@@ -63,12 +74,13 @@ export function storageSession({ config, state, persistState, protect, busy, dis
     if (missing) {
       missingSummary = {
         count: missing.missing?.length || 0,
-        cleanableCount: (missing.missing || []).filter(m => m.canClean).length,
+        cleanableCount: 0, // 启动不扫描管理目录外，未主动核对前不承诺可清理。
         hasUnregisteredNotes: Boolean(missing.hasUnregisteredNotes),
       }
     }
     protect('storage-archive')
   }
+
   function adopt(current, writable) {
     const source = current.state
     const localSubjects = state.pendingBatch ? state.subjects : null
@@ -151,185 +163,256 @@ export function storageSession({ config, state, persistState, protect, busy, dis
     return true
   }
 
-  async function inspectMissingNotes() {
-    if (busy()) {
-      return { mode, canReconcile: false, reason: 'busy', message: '有正在进行的任务，请等待完成后核对', missing: [] }
-    }
-    const data = await io.scan()
-    if (mode === 'legacy' && !data.archive && !state.libraryId) {
-      const rows = registeredNotes(state)
-      const sessions = state.learning?.sessions || []
-      const missing = []
-      for (const row of rows) {
-        if (data.documents.has(row.notePath)) continue
-        const cardIds = new Set(Object.entries(state.learning?.cards || {}).filter(([, info]) => info?.notePath === row.notePath).map(([id]) => id))
-        const sessionCount = sessions.filter(s => s.notePath === row.notePath || cardIds.has(s.cardId)).length
-        missing.push({
-          notePath: row.notePath,
-          title: row.title || (row.notePath.split('/').pop() || row.notePath).replace(/\.md$/i, ''),
-          subject: row.subject || '',
-          createdAt: row.createdAt || 0,
-          removed: Boolean(state.removed?.[row.notePath]),
-          transcriptPath: row.transcriptPath || '',
-          transcriptExists: Boolean(row.transcriptPath && data.documents.has(row.transcriptPath)),
-          sessionCount,
-          canClean: sessionCount === 0,
-        })
+  function legacyMissing(data, rows) {
+    const registered = new Set(rows.map(row => row.notePath))
+    const unregistered = [...data.documents].filter(([p, text]) =>
+      !registered.has(p) && isVideoNoteDocument(p, text, config.noteRoot))
+    const missing = []
+    let presentValid = registered.size === rows.length
+    for (const row of rows) {
+      const { notePath, transcriptPath = '' } = row
+      if (!validRegistration(row, config.noteRoot)) {
+        presentValid = false
+        continue
       }
-      const registeredPaths = new Set(rows.map(r => r.notePath))
-      const unregisteredNotes = [...data.documents.keys()].filter(p => p.startsWith(config.noteRoot + '/笔记/') && !registeredPaths.has(p))
-      missingSummary = { count: missing.length, cleanableCount: missing.filter(m => m.canClean).length, hasUnregisteredNotes: unregisteredNotes.length > 0 }
-      return {
-        mode: 'legacy',
-        canReconcile: missing.some(m => m.canClean),
-        reason: missing.length ? 'missing-notes' : 'none',
-        hasUnregisteredNotes: unregisteredNotes.length > 0,
-        unregisteredNotesCount: unregisteredNotes.length,
-        missing,
+      if (data.documents.has(notePath)) {
+        if (!matchesNote(data.documents.get(notePath), row, { strict: true })) presentValid = false
+        continue
       }
+      const cards = new Set(Object.entries(state.learning?.cards || {})
+        .filter(([, info]) => info?.notePath === notePath).map(([key]) => key))
+      const sessionCount = (state.learning?.sessions || []).filter(s => s.notePath === notePath || cards.has(s.cardId)).length
+      missing.push({ notePath, title: row.title || basename(notePath, '.md'), subject: row.subject || '',
+        createdAt: row.createdAt || 0, removed: Boolean(state.removed?.[notePath]), transcriptPath,
+        transcriptExists: data.documents.has(transcriptPath), sessionCount })
     }
-    const inspected = inspectArchiveMissingNotes(data)
-    if (!inspected.ok) {
-      return { mode, canReconcile: false, reason: inspected.reason, message: inspected.message, hasUnregisteredNotes: false, missing: [] }
-    }
-    const owner = await io.binding()
-    const isWriter = Boolean(inspected.replay.manifest.writerId && owner?.writerId === inspected.replay.manifest.writerId)
-    const hasPending = Boolean(await io.pending())
+    return { missing, presentValid, unregisteredNotesCount: unregistered.length }
+  }
+
+  function summarize(report) {
     missingSummary = {
-      count: inspected.missing.length,
-      cleanableCount: inspected.missing.filter(m => m.canClean).length,
-      hasUnregisteredNotes: inspected.hasUnregisteredNotes,
+      count: report.missing.length,
+      cleanableCount: report.canReconcile ? report.missing.filter(item => item.canClean).length : 0,
+      hasUnregisteredNotes: Boolean(report.hasUnregisteredNotes),
     }
-    return {
-      mode,
-      canReconcile: Boolean(inspected.canReconcile && isWriter && !hasPending),
-      reason: !isWriter ? 'not-writer' : hasPending ? 'pending-transaction' : inspected.reason,
-      hasUnregisteredNotes: inspected.hasUnregisteredNotes,
-      unregisteredNotesCount: inspected.unregisteredNotesCount,
-      missing: inspected.missing,
+    return report
+  }
+
+  // 每次从登记、在场原文和同库候选重新计算。原始文档和档案条目不能返回给网页。
+  async function checkDeletion() {
+    const unavailable = (reason, message) => ({ report: { mode, canReconcile: false, reason, message, missing: [] } })
+    const waiting = busy()
+    if (waiting) return unavailable('busy', waiting)
+    const data = await io.scan()
+    const legacy = mode === 'legacy' && !data.archive && !state.libraryId
+    const inspected = legacy ? null : inspectArchiveMissingNotes(data)
+    if (inspected && !inspected.ok) return unavailable('archive-invalid', '学习档案未通过校验，请先核对完整副本')
+    const rows = legacy ? registeredNotesIncludingRemoved(state)
+      : inspected.entries.filter(e => e.type === 'note').map(e => e.fields)
+    const byPath = new Map(rows.map(row => [row.notePath, row]))
+    const { missing, presentValid, unregisteredNotesCount } = inspected || legacyMissing(data, rows)
+    let reason = !presentValid || byPath.size !== rows.length ? 'present-note-conflict' : ''
+    if (await io.pending() || await io.edit() || state.pendingEdit || state.pendingBatch ||
+        Object.keys(state.pendingVideos || {}).length || Object.keys(state.pendingReviews || {}).length) reason = 'pending-transaction'
+    const owner = await io.binding()
+    if (legacy) {
+      if (owner) reason = 'not-writer'
+    } else {
+      const { manifest, libraryId } = inspected.replay
+      if (!manifest.writerId || owner?.writerId !== manifest.writerId || owner.libraryId !== libraryId ||
+          state.libraryId !== libraryId || owner.generation !== manifest.generation ||
+          owner.lastSeq !== manifest.lastSeq || owner.head !== manifest.head ||
+          owner.proof !== digest(data.parts.get(io.path))) reason = 'not-writer'
+    }
+    const targets = missing.map(item => byPath.get(item.notePath))
+    const located = missing.length && await locateNoteCandidates({ vaultPath: config.vaultPath,
+      noteRoot: config.noteRoot, rows: targets, registered: rows, documents: data.documents })
+    for (const item of missing) {
+      const row = byPath.get(item.notePath)
+      const found = candidateSummary(located, item.notePath)
+      item.candidates = found.candidates
+      item.scanComplete = found.complete
+      item.reason = found.reason
+      if (!transcriptMatches(row, data.documents.get(row.transcriptPath), config.noteRoot) ||
+          (row.transcriptPath && rows.some(other => other !== row && other.transcriptPath === row.transcriptPath)))
+        item.reason = 'transcript-conflict'
+      if (item.sessionCount) item.reason = 'note-has-sessions'
+      if (item.reason !== 'missing') reason ||= item.reason
+    }
+    const extras = new Set(missing.flatMap(item => item.candidates).filter(p => !data.documents.has(p)))
+    const unregistered = unregisteredNotesCount + extras.size
+    if (unregistered) reason ||= 'unregistered'
+    if (legacy && missing.length && !reason &&
+        (Object.keys(state.learning?.cards || {}).length || state.learning?.sessions?.length)) {
+      const owners = new Map()
+      for (const row of rows) {
+        const text = data.documents.get(row.notePath)
+        if (text === undefined) continue
+        for (const { cardId } of readCards(text, row)) owners.set(cardId, row.notePath)
+      }
+      if (!canPurgeCardProgress(state.learning, owners, new Set(missing.map(item => item.notePath)))) {
+        reason = 'card-progress-conflict'
+        for (const item of missing) item.reason = reason
+      }
+    }
+    const busyMessage = busy()
+    if (busyMessage) reason = 'busy'
+    if (disabled()) reason ||= 'read-only'
+    for (const item of missing) item.canClean = !reason
+    const report = { mode, canReconcile: !reason && missing.length > 0, reason: reason || (missing.length ? 'missing-notes' : 'none'),
+      hasUnregisteredNotes: unregistered > 0, unregisteredNotesCount: unregistered, missing }
+    if (busyMessage) report.message = busyMessage
+    if (!report.canReconcile) return { report }
+    // 同一份检测凭据只覆盖这次检查过的登记、版本、学习记录和字幕。
+    const local = loadState(join(config.stateDir, 'state.json'), { strict: true })
+    const records = value => [value.libraryId, value.subjects, value.removed, value.seen, value.learning]
+    if (legacy && !isDeepStrictEqual(JSON.parse(JSON.stringify(records(local))), JSON.parse(JSON.stringify(records(state)))))
+      return unavailable('state-changed', '本机登记或学习记录已变化，请重启拾影后重新核对')
+    const versions = rows.map(row => [row.notePath, row.transcriptPath].map(p =>
+      data.documents.has(p) ? digest(data.documents.get(p)) : null))
+    const fingerprint = digest(JSON.stringify([rows, records(local), records(state), owner, versions, inspected?.replay.manifest]))
+    return { report, fingerprint, data, byPath, inspected }
+  }
+
+  async function safeDeletionCheck() {
+    try { return await checkDeletion() }
+    catch (error) {
+      if (error?.vaultBlocked) throw error
+      return { report: { mode, canReconcile: false, missing: [], reason: 'scan-incomplete',
+        message: '暂时无法完整核对笔记库，请检查文件权限、同步状态和符号链接后重新检查' } }
     }
   }
 
-  function reconcileDeleted(notePaths) {
+  async function inspectMissingNotes() {
+    deletionOffer = null
+    const { report, fingerprint } = await safeDeletionCheck()
+    if (report.canReconcile) {
+      report.token = randomUUID()
+      deletionOffer = { token: report.token, fingerprint, expires: Date.now() + 300000 }
+    }
+    return summarize(report)
+  }
+
+  function rejected(reason) {
+    const messages = {
+      'note-moved': ['note-moved', '发现未登记的原文候选，笔记可能已改名或移动，请重新核对'],
+      'multiple-candidates': ['note-ambiguous', '发现多份未登记的原文候选，请重新核对'],
+      'scan-incomplete': ['note-scan-incomplete', '无法完整核对笔记库，请检查权限和同步状态后重新检查'],
+      'transcript-conflict': ['note-transcript-conflict', '字幕归属异常，已停止清理，请重新核对'],
+      'present-note-conflict': ['note-identity-conflict', '在场笔记与登记的视频身份不一致，请重新核对'],
+      'note-has-sessions': ['note-has-sessions', '笔记已有复习答题历史，学习档案不允许清除登记'],
+      'card-progress-conflict': ['card-progress-conflict', '无法确认复习进度的归属，已保留登记和字幕。请恢复含原题的笔记后重新检查'],
+      unregistered: ['note-unregistered', '存在未登记的笔记，请先核对文件后再操作'],
+      'not-writer': ['storage-not-writer', '当前设备没有学习档案写入权，请重新核对'],
+      'pending-transaction': ['storage-pending', '存在未完成的写入，请先重启恢复'],
+      'archive-invalid': ['storage-archive-invalid', '学习档案未通过校验，已停止清理'],
+      'read-only': ['storage-read-only', '当前实例不可写，请检查权限和实例锁'],
+    }
+    return conflict(...(messages[reason] || ['storage-confirmation-expired', '清理确认已过期，文件或登记可能已变动，请重新检查']))
+  }
+
+  function reconcileDeleted(notePaths, token) {
     return serial(async () => {
-      if (busy()) throw new Error('请先暂停自动收录并等待正在处理的任务完成')
-      if (disabled()) throw new Error('当前实例不可写，请检查权限和实例锁')
-      const list = [...new Set((Array.isArray(notePaths) ? notePaths : []).map(p => String(p || '').trim()).filter(Boolean))]
-      if (!list.length) throw new Error('请先选择要确认清理的笔记')
-      const data = await io.scan()
-      if (mode === 'legacy' && !data.archive && !state.libraryId) {
-        const allRows = registeredNotes(state)
-        const targets = list.map(p => {
-          const row = allRows.find(r => r.notePath === p)
-          if (!row) throw new Error('未找到登记笔记：' + p)
-          if (data.documents.has(p)) throw new Error('笔记文件仍在磁盘上，未执行清理：' + p)
-          const cardIds = new Set(Object.entries(state.learning?.cards || {}).filter(([, info]) => info?.notePath === p).map(([id]) => id))
-          const sessionCount = (state.learning?.sessions || []).filter(s => s.notePath === p || cardIds.has(s.cardId)).length
-          if (sessionCount > 0) throw new Error('笔记已有复习答题历史，不允许清除登记：' + p)
-          return { row, cardIds }
-        })
-        const backups = []
-        for (const { row, cardIds } of targets) {
-          let tPath = '', tText = null
-          if (row.transcriptPath) {
-            const tRead = await readVaultText({ vaultPath: config.vaultPath, relPath: row.transcriptPath, strictUtf8: true })
-            if (tRead.ok && transcriptNoteOwner(tRead.text) === row.notePath) {
-              tPath = row.transcriptPath
-              tText = tRead.text
-            }
-          }
-          const dir = await backupDeletedBundle(config.stateDir, { row, noteText: null, transcriptPath: tPath, transcriptText: tText, reason: 'external-delete-reconcile' })
-          backups.push(basename(dir))
-          if (tPath) await deleteVaultFile({ vaultPath: config.vaultPath, relPath: tPath, expectedText: tText })
-          purgeNoteFromState(state, row, { cardIds, markIgnored: true })
-        }
-        persistState()
-        const rebuild = rebuildDerivedPages || rebuildKnowledgePages
-        if (typeof rebuild === 'function') await rebuild()
-        missingSummary = { count: 0, cleanableCount: 0, hasUnregisteredNotes: false }
-        return { ok: true, cleaned: list, backups, mode: 'legacy', ...status() }
+      const offer = deletionOffer
+      deletionOffer = null
+      const list = Array.isArray(notePaths) ? [...new Set(notePaths)] : []
+      const expired = () => rejected('expired')
+      const check = async () => {
+        checkIdle()
+        const result = await safeDeletionCheck()
+        const report = summarize(result.report)
+        if (report.reason === 'busy') throw conflict('storage-busy', report.message)
+        if (!report.canReconcile && (!offer || !token)) throw rejected(report.reason)
+        if (!offer || !report.canReconcile || token !== offer.token || Date.now() > offer.expires ||
+            offer.fingerprint !== result.fingerprint || !list.length ||
+            list.some(path => !report.missing.some(item => item.notePath === path)) ||
+            (result.inspected && list.length !== report.missing.length)) throw expired()
+        return result
       }
-      if (await io.pending()) throw new Error('存在未完成的档案事务，请先重启恢复')
-      const inspected = inspectArchiveMissingNotes(data)
-      if (!inspected.ok || !inspected.presentValid) throw new Error('学习档案或在场笔记存在其他冲突，已停止自动清理')
-      if (inspected.hasUnregisteredNotes) throw new Error('笔记目录存在未登记的新文件（可能是外部重命名而非删除），请先核对文件后再操作')
-      const owner = await io.binding()
-      const { manifest } = inspected.replay
-      if (!manifest.writerId || owner?.writerId !== manifest.writerId) throw new Error('当前设备不是档案写入者，不能执行清理')
-      const missingByPath = new Map(inspected.missing.map(m => [m.notePath, m]))
-      for (const p of list) {
-        const item = missingByPath.get(p)
-        if (!item) throw new Error('该笔记不在缺失列表中：' + p)
-        if (!item.canClean) throw new Error('该笔记已有复习答题历史，学习档案 v2 不允许清除：' + p)
-      }
-      if (inspected.missing.length !== list.length) {
-        throw new Error('请一次性确认清理全部可清理的缺失笔记，或先把其余笔记放回 Obsidian 后重试')
-      }
-      const deletedTranscriptPaths = []
-      const backups = []
-      for (const p of list) {
-        const item = missingByPath.get(p)
-        let tPath = '', tText = null
-        if (item.transcriptPath && data.documents.has(item.transcriptPath)) {
-          const text = data.documents.get(item.transcriptPath)
-          if (transcriptNoteOwner(text) === p) {
-            tPath = item.transcriptPath
-            tText = text
-          }
-        }
-        const entry = inspected.entries.find(e => e.type === 'note' && e.fields.notePath === p)
-        const dir = await backupDeletedBundle(config.stateDir, {
-          row: entry?.fields || { notePath: p },
-          noteText: null,
-          transcriptPath: tPath,
-          transcriptText: tText,
-          reason: 'external-delete-reconcile',
-        })
-        backups.push(basename(dir))
-        if (tPath) {
-          await deleteVaultFile({ vaultPath: config.vaultPath, relPath: tPath, expectedText: tText })
-          deletedTranscriptPaths.push(tPath)
-        }
-      }
-      const afterTranscripts = await io.scan()
-      const reconciled = buildReconcileArchiveState({
-        replay: inspected.replay,
-        entries: inspected.entries,
-        documents: afterTranscripts.documents,
-        noteRoot: config.noteRoot,
-        selectedPaths: list,
-        deletedTranscriptPaths,
+      const initial = await check()
+      const bundles = list.map(path => {
+        const row = initial.byPath.get(path)
+        const text = initial.data.documents.get(row.transcriptPath)
+        return { row, noteText: null, transcriptPath: text === undefined ? '' : row.transcriptPath,
+          transcriptText: text, reason: 'external-delete-reconcile' }
       })
-      protect('storage-checking')
+      const backups = []
       try {
-        adopt({ ...reconciled.baseJournal, state: reconciled.state, libraryId: reconciled.libraryId }, true)
-        const rebuild = rebuildDerivedPages || rebuildKnowledgePages
+        for (const bundle of bundles) {
+          const dir = await backupDeletedBundle(config.stateDir, bundle)
+          backups.push(basename(dir))
+        }
+      } catch {
+        throw conflict('note-backup-failed', '未能完成全部本机备份，已停止清理。请检查磁盘空间和写入权限')
+      }
+      if (config.fault) await config.fault('reconcile-backed-up')
+      const { data, inspected } = await check()
+      const transcripts = bundles.filter(bundle => bundle.transcriptPath)
+      // 先在内存中验证整批清理后的档案归属，再开始删除第一份字幕。
+      let reconciled
+      if (inspected) {
+        const documents = new Map(data.documents)
+        for (const bundle of transcripts) documents.delete(bundle.transcriptPath)
+        reconciled = buildReconcileArchiveState({ replay: inspected.replay, entries: inspected.entries,
+          documents, noteRoot: config.noteRoot, selectedPaths: list, deletedTranscriptPaths: transcripts.map(b => b.transcriptPath) })
+      }
+      // 同库扫描可能较慢。紧邻删除再逐一确认原路径和字幕，不让一项变化导致整批只删了一半。
+      const read = relPath => readVaultText({ vaultPath: config.vaultPath, relPath, noLinks: true, strictUtf8: true })
+      for (const { row, transcriptText } of bundles) {
+        if ((await read(row.notePath)).code !== 'not-found') throw expired()
+        if (row.transcriptPath) {
+          const file = await read(row.transcriptPath)
+          if (transcriptText === undefined ? file.code !== 'not-found' : !file.ok || file.text !== transcriptText) throw expired()
+        }
+      }
+      if (inspected) await io.verify(inspected.replay)
+      checkIdle()
+      if (disabled() || Date.now() > offer.expires) throw expired()
+      const rebuild = rebuildDerivedPages || rebuildKnowledgePages
+      try {
+        for (const bundle of transcripts)
+          await deleteVaultFile({ vaultPath: config.vaultPath, relPath: bundle.transcriptPath, expectedText: bundle.transcriptText })
+        if (inspected) {
+          protect('storage-checking')
+          adopt({ ...reconciled.baseJournal, state: reconciled.state, libraryId: reconciled.libraryId }, true)
+        } else {
+          for (const { row } of bundles) purgeNoteFromState(state, row)
+          persistState()
+        }
         if (typeof rebuild === 'function') {
           const res = await rebuild()
           if (res !== undefined && res?.ok !== true) throw new Error(res?.message || '清理后重建索引失败')
         }
-        const data2 = await io.scan()
-        if (!isDeepStrictEqual(data2.parts, inspected.replay.parts)) throw new Error('清理期间学习档案发生变化，已暂停提交')
-        const op = operation('reconcile-deleted', { notePaths: list })
-        const next = append(reconciled.baseJournal, state, data2.documents, 'reconcile-deleted', op)
-        if (!next) throw new Error('未能生成有效的档案清理记录')
-        const committed = await io.commit(data2, next)
-        adopt(committed, true)
-        persistState()
-        io.finish()
-        missingSummary = { count: 0, cleanableCount: 0, hasUnregisteredNotes: false }
-        protect('')
-        return { ok: true, cleaned: list, backups, transcriptDeletedCount: deletedTranscriptPaths.length, ...status() }
+        if (inspected) {
+          const data2 = await io.scan()
+          if (!isDeepStrictEqual(data2.parts, inspected.replay.parts)) throw new Error('清理期间学习档案发生变化，已暂停提交')
+          const op = operation('reconcile-deleted', { notePaths: list })
+          const next = append(reconciled.baseJournal, state, data2.documents, 'reconcile-deleted', op)
+          if (!next) throw new Error('未能生成有效的档案清理记录')
+          const committed = await io.commit(data2, next)
+          adopt(committed, true)
+          persistState()
+          io.finish()
+          protect('')
+        }
+        onReconcile?.(list)
+        missingSummary = { count: initial.report.missing.length - list.length, cleanableCount: 0, hasUnregisteredNotes: false }
+        return { ok: true, cleaned: list, backups, transcriptDeletedCount: transcripts.length, ...status() }
       } catch (error) {
         recordError('storage.reconcileDeleted', error)
-        block(inspected)
-        throw error
+        if (inspected) block(inspected)
+        throw conflict('storage-reconcile-interrupted', '清理中断，部分文件可能已改变。请先重启核对，并保留本机 backups/deleted/ 下的备份 ' + backups.join('、'))
       }
     })
   }
 
+  function checkIdle() {
+    const message = busy()
+    if (message) throw conflict('storage-busy', message)
+  }
+
   function checkAction(action) {
-    if (busy()) throw new Error('请暂停自动收录，并等待正在处理的任务完成')
+    checkIdle()
     if (disabled() || ({ enable: 'legacy', takeover: 'reader', handoff: 'writer' })[action] !== mode)
       throw new Error('当前设备不能执行此操作，请先核对档案和写入权限')
   }
@@ -406,13 +489,33 @@ export function storageSession({ config, state, persistState, protect, busy, dis
     persistState()
     io.finish()
   }
-  function run(action, args, task, draftField) {
-    if (mode === 'legacy') return task()
-    if (mode !== 'writer') return taskReadOnly()
+  async function verifyWriter() {
+    try {
+      if (mode === 'legacy') await io.verifyLegacy()
+      else await io.verify(journal)
+    } catch (error) {
+      recordError('storage.verify', error)
+      block()
+      throw error
+    }
+  }
+
+  // 独立报告只在写文件时和交接互斥，不产生学习事务，也不在模型请求期间持锁。
+  function writeReport(task) {
     return serial(async () => {
+      if (disabled() || (mode !== 'legacy' && mode !== 'writer')) return taskReadOnly()
+      await verifyWriter()
+      if (disabled()) return taskReadOnly()
+      return task()
+    })
+  }
+
+  function run(action, args, task, draftField) {
+    if (mode === 'legacy' && !queue) return serial(task)
+    return serial(async () => {
+      if (mode === 'legacy') return task()
       if (mode !== 'writer' || disabled()) return taskReadOnly()
-      try { await io.verify(journal) }
-      catch (error) { recordError('storage.verify', error); block(); throw error }
+      await verifyWriter()
       const op = operation(action, args)
       const existing = journal.operations.get(op.id)
       if (existing) {
@@ -457,5 +560,5 @@ export function storageSession({ config, state, persistState, protect, busy, dis
   function taskReadOnly() {
     return Promise.reject(new Error('当前不可写，请核对设备和清单'))
   }
-  return { open: archive => serial(() => open(archive)), run, logs: () => logs.slice(), api: { status, prepare, confirm, missingNotes: inspectMissingNotes, reconcileDeleted, logs: () => logs.slice() } }
+  return { open: archive => serial(() => open(archive)), run, writeReport, logs: () => logs.slice(), api: { status, prepare, confirm, missingNotes: () => serial(inspectMissingNotes), reconcileDeleted, logs: () => logs.slice() } }
 }

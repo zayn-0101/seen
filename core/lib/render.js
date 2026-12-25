@@ -29,13 +29,13 @@ import {
 } from './note-content.js'
 import { pickSupplement, templateTraits } from './classify-type.js'
 import { NOTE_FORMAT } from './note-check.js'
+import { AUTO_START, AUTO_END, AutoBlockError, inspectAutoBlock } from './note-sections.js'
 import { manualNoteLinkTarget, normalizeNoteLayout } from './paths.js'
 import { readSeenMeta, serializeSeenMeta } from './note-meta.js'
 import { normalizeTagName } from './tags.js'
 import { spaceCjkMarkdown } from './text.js'
 
-export const AUTO_START = '<!-- AUTO:START -->'
-export const AUTO_END = '<!-- AUTO:END -->'
+export { AUTO_START, AUTO_END }
 
 const DEFAULT_TITLE = '未命名视频'
 const DEFAULT_SUBJECT = '未分类'
@@ -1159,6 +1159,8 @@ export function renderVideoNoteV5(input = {}) {
   if (review) meta.review = review
   if (bvid) meta.bvid = bvid
   if (videoId) meta.videoId = videoId
+  const page = Number(source.page)
+  if (Number.isSafeInteger(page) && page >= 1) meta.page = page
   if (contentSource === 'archive' && transcriptOrigin && transcriptOrigin !== 'archive') meta.transcriptOrigin = transcriptOrigin
   lines.push(renderSeenMeta(meta), '')
 
@@ -1391,26 +1393,25 @@ export function autoBlock(body) {
   return `${AUTO_START}\n${String(body ?? '').trim()}\n${AUTO_END}`
 }
 
-function stripAutoMarkers(block) {
-  let text = String(block ?? '').trim()
-  const start = text.indexOf(AUTO_START)
-  const end = text.lastIndexOf(AUTO_END)
-  if (start !== -1 && end > start) {
-    text = text.slice(start + AUTO_START.length, end).trim()
-  }
-  return text
-}
-
-/** 只替换 AUTO 区内部内容，保留标记之外的用户内容；没有标记时追加。 */
+/** 仅替换已存在的合法区块。整个文件的创建由 vault 层独占执行。 */
 export function upsertAutoBlock(text, block) {
   const source = String(text ?? '')
-  const body = stripAutoMarkers(block)
-  const replacement = `${AUTO_START}\n${body}\n${AUTO_END}`
-  const start = source.indexOf(AUTO_START)
-  const end = start === -1 ? -1 : source.indexOf(AUTO_END, start + AUTO_START.length)
-  if (start !== -1 && end !== -1) {
-    return source.slice(0, start) + replacement + source.slice(end + AUTO_END.length)
+  const current = inspectAutoBlock(source)
+  if (!current.ok) throw new AutoBlockError(current.code)
+  const replacement = String(block ?? '').trim()
+  const parsed = inspectAutoBlock(replacement)
+  if ((!parsed.ok && parsed.code !== 'auto-missing') ||
+      (parsed.ok && !(replacement.startsWith(AUTO_START) && replacement.endsWith(AUTO_END)))) {
+    throw new AutoBlockError('auto-candidate')
   }
-  const prefix = source.trim() ? source.replace(/\s+$/, '') + '\n\n' : ''
-  return prefix + replacement + '\n'
+  const eol = current.body.startsWith('\r\n') ? '\r\n' : '\n'
+  const body = (parsed.ok ? parsed.body.trim() : replacement).replace(/\r?\n/g, eol)
+  const before = source.slice(0, current.start)
+  const after = source.slice(current.end)
+  const next = before + eol + body + eol + after
+  const check = inspectAutoBlock(next)
+  if (!check.ok || next.slice(0, check.start) !== before || next.slice(check.end) !== after) {
+    throw new AutoBlockError('auto-candidate')
+  }
+  return next
 }

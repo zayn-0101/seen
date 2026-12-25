@@ -1,0 +1,34 @@
+{
+  "queries": [
+    { "id": "attention", "query": "Transformer 怎么让模型关注最重要的输入词？", "expectedRelPath": "学习/注意力机制.md", "anchor": "注意力机制" },
+    { "id": "gradient", "query": "学习率太大为什么会导致训练过程来回震荡？", "expectedRelPath": "学习/梯度下降.md", "anchor": "学习率" },
+    { "id": "cnn", "query": "卷积网络里的池化层是用来干什么的？", "expectedRelPath": "学习/卷积神经网络.md", "anchor": "池化层" },
+    { "id": "rnn", "query": "循环神经网络处理长序列时的核心困难是什么？", "expectedRelPath": "学习/循环神经网络.md", "anchor": "长期依赖" },
+    { "id": "backprop", "query": "反向传播使用链式法则怎样得到参数梯度？", "expectedRelPath": "学习/反向传播.md", "anchor": "反向传播" },
+    { "id": "overfit", "query": "训练集效果很好但验证集变差，通常怎么缓解？", "expectedRelPath": "学习/过拟合与正则化.md", "anchor": "过拟合" },
+    { "id": "bayes", "query": "贝叶斯方法在垃圾邮件识别和医疗判断上有什么用？", "expectedRelPath": "学习/贝叶斯定理.md", "anchor": "贝叶斯定理" },
+    { "id": "svm", "query": "核函数如何把低维特征变成高维表示？", "expectedRelPath": "学习/支持向量机.md", "anchor": "核函数" },
+    { "id": "clean", "query": "清理数据时，缺失值一般用什么办法处理？", "expectedRelPath": "学习/数据清洗.md", "anchor": "缺失值" },
+    { "id": "feature", "query": "类别变量为什么常用独热编码？", "expectedRelPath": "学习/特征工程.md", "anchor": "独热编码" },
+    { "id": "zettel", "query": "用双链把一张张原子笔记串起来的方法叫什么？", "expectedRelPath": "学习/卡片盒笔记法.md", "anchor": "卡片盒笔记法" },
+    { "id": "spaced", "query": "间隔重复为什么答错要缩短下一次复习时间？", "expectedRelPath": "学习/间隔重复.md", "anchor": "间隔重复" },
+    { "id": "feynman", "query": "费曼学习法怎么发现自己卡壳？", "expectedRelPath": "学习/费曼学习法.md", "anchor": "费曼学习法" },
+    { "id": "pomodoro", "query": "番茄钟通常专注多久、休息多久？", "expectedRelPath": "学习/番茄工作法.md", "anchor": "番茄工作法" },
+    { "id": "inventory", "query": "安全库存太多和太少分别有什么代价？", "expectedRelPath": "学习/库存管理.md", "anchor": "安全库存" },
+    { "id": "photosynthesis", "query": "光合作用的光反应产生哪些物质？", "expectedRelPath": "学习/光合作用.md", "anchor": "光合作用" },
+    { "id": "newton", "query": "没有外力时物体为何继续匀速运动？", "expectedRelPath": "学习/牛顿第一定律.md", "anchor": "牛顿第一定律" },
+    { "id": "fastapi", "query": "FastAPI 的异步函数怎样避免阻塞事件循环？", "expectedRelPath": "学习/FastAPI异步路由.md", "anchor": "异步路由" }
+  ],
+  "localizationCases": [
+    { "id": "attention", "query": "Transformer 怎么让模型关注最重要的输入词？", "docId": "attention", "expectedSeconds": 6330 },
+    { "id": "gradient", "query": "学习率太大为什么会导致训练过程来回震荡？", "docId": "gradient", "expectedSeconds": 65 },
+    { "id": "cnn", "query": "卷积网络里的池化层是用来干什么的？", "docId": "cnn", "expectedSeconds": 52 },
+    { "id": "rnn", "query": "循环神经网络处理长序列时的核心困难是什么？", "docId": "rnn", "expectedSeconds": 56 },
+    { "id": "backprop", "query": "反向传播使用链式法则怎样得到参数梯度？", "docId": "backprop", "expectedSeconds": 48 },
+    { "id": "overfit", "query": "训练集效果很好但验证集变差，通常怎么缓解？", "docId": "overfit", "expectedSeconds": 33 },
+    { "id": "bayes", "query": "贝叶斯方法在垃圾邮件识别和医疗判断上有什么用？", "docId": "bayes", "expectedSeconds": 44 },
+    { "id": "svm", "query": "核函数如何把低维特征变成高维表示？", "docId": "svm", "expectedSeconds": 12 },
+    { "id": "clean", "query": "清理数据时，缺失值一般用什么办法处理？", "docId": "clean", "expectedSeconds": 16 },
+    { "id": "feature", "query": "类别变量为什么常用独热编码？", "docId": "feature", "expectedSeconds": 35 }
+  ]
+}

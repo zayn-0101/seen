@@ -24,6 +24,17 @@ export function registeredNotes(state) {
     (group.videos || []).map(row => ({ ...row, subject })))
 }
 
+// 主动删除和缺失核对需要同时看活跃与已移出登记。日常历史视图仍只返回 active rows。
+export function registeredNotesIncludingRemoved(state) {
+  const rows = registeredNotes(state)
+  const paths = new Set(rows.map(row => row.notePath).filter(Boolean))
+  for (const [notePath, row] of Object.entries(state.removed || {})) {
+    if (!row || paths.has(notePath)) continue
+    rows.push({ ...row, notePath, removed: true })
+  }
+  return rows
+}
+
 export async function inventory({ vaultPath, noteRoot }) {
   const root = normalizeNoteRoot(noteRoot)
   const files = []
@@ -34,7 +45,7 @@ export async function inventory({ vaultPath, noteRoot }) {
     const relPath = dirs.pop()
     let entries
     try {
-      entries = await runVaultTask(() => safeReaddir({ vaultPath, relPath }))
+      entries = await runVaultTask(() => safeReaddir({ vaultPath, relPath, noLinks: true }))
     } catch (error) {
       if (relPath === root && error.code === 'ENOENT') break
       throw error

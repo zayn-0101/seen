@@ -4,7 +4,8 @@ import { mkdir, readFile, statfs, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { atomicWrite, loadState } from './state.js'
-import { inventory, registeredNotes } from './storage-guard.js'
+import { ARCHIVE_DIR, inventory, registeredNotes } from './storage-guard.js'
+import { safeLstat } from './vault-path.js'
 import { readFiles } from './storage-preview.js'
 import { readVaultText, writeVaultText, runVaultTask } from './obsidian.js'
 import { digest, noteKey, versionStore } from './note-versions.js'
@@ -95,6 +96,18 @@ export function storageIO(config) {
     return dir
   }
 
+  async function verifyLegacy() {
+    // 旧库等待对照期间可能同步进另一台设备的档案。目录刚出现、清单尚未到齐时也应停写。
+    requireMatch(!await binding())
+    try {
+      await runVaultTask(() => safeLstat({ vaultPath, relPath: noteRoot + '/' + ARCHIVE_DIR }))
+    } catch (error) {
+      if (error.code === 'ENOENT') return
+      throw error
+    }
+    throw new Error('检测到新的学习档案，请重新核对写入权限')
+  }
+
   async function verify(journal) {
     requireMatch(await text(path) === journal.parts.get(path))
     const device = await binding()
@@ -170,5 +183,5 @@ export function storageIO(config) {
     if (fault) await fault('after-pending')
     return resume(tx, data, candidate)
   }
-  return { scan, snapshot, backup, verify, binding, pending, resume, commit, finish, path, edit, beginEdit, endEdit }
+  return { scan, snapshot, backup, verify, verifyLegacy, binding, pending, resume, commit, finish, path, edit, beginEdit, endEdit }
 }

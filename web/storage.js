@@ -69,37 +69,48 @@ export function setupStorage({ $, api, el, closeSettingsDialog }) {
 
   function missingNotesPanel(missingReport) {
     const items = Array.isArray(missingReport?.missing) ? missingReport.missing : []
-    if (!items.length) return null
+    const hints = {
+      busy: missingReport.message || '请等当前任务完成后重新检查。',
+      'note-moved': '原文可能改过名字或位置。请核对下方路径，把原文放回登记位置后重新检查。',
+      'multiple-candidates': '有多份文件可能是原文，请先核对这些路径。拾影会保留登记和字幕。',
+      'scan-incomplete': '暂时无法完整核对。请检查访问权限、同步状态和符号链接后重新检查。',
+      'transcript-conflict': '无法确认字幕归属。请检查字幕是否被改动或替换。',
+      'present-note-conflict': '笔记与登记的视频身份不一致，请核对原文和视频链接。',
+      'note-has-sessions': '已有答题历史的笔记需要保留。请先从回收站或备份恢复原文。',
+      'card-progress-conflict': '有些复习进度无法确认归属，登记和字幕都已保留。请从回收站或备份把含原题的笔记放回登记位置，再重新检查。',
+      unregistered: '发现未登记的笔记，请先确认是否改过文件名或移动过原文。',
+      'not-writer': '请在有学习档案写入权的设备上核对。',
+      'pending-transaction': '上次写入尚未完成，请重启拾影恢复后再检查。',
+      'read-only': '当前无法写入，请检查权限和其他正在运行的拾影实例。',
+    }
+    const hint = hints[missingReport?.reason] || missingReport?.message
+    if (!items.length) return hint ? el('p', 'storage-note', hint) : null
     const panel = el('div', 'storage-confirm storage-missing')
-    panel.append(el('strong', '', '检测到 ' + items.length + ' 篇已登记笔记在 Obsidian 中不存在'))
-    panel.append(el('p', 'storage-note', '如果你是在 Obsidian 或访达中主动删除了这些笔记，可在下方一键同步清理拾影登记并恢复写入；如果属于误删或重命名，请先从 Obsidian 回收站还原原文件后再点「重新检查」。'))
+    panel.append(el('strong', '', '有 ' + items.length + ' 篇登记笔记暂时找不到'))
+    panel.append(el('p', 'storage-note', hint || '请先确认同步已经完成，原文也没有移到库外。只有你确实删除了原文，才需要清理登记。'))
     const ul = el('ul', 'storage-missing-list')
     for (const item of items) {
       const li = el('li', '')
-      const status = item.canClean ? '可清理' : '含 ' + item.sessionCount + ' 条答题历史，档案 v2 不允许清除'
-      const sub = item.subject ? ' · ' + item.subject : ''
+      const status = item.sessionCount ? '已有 ' + item.sessionCount + ' 条答题记录'
+        : item.scanComplete === false ? '核对未完成'
+        : item.reason === 'transcript-conflict' ? '字幕归属待核对'
+        : item.reason === 'card-progress-conflict' ? '进度待核对'
+        : item.candidates?.length > 1 ? '找到多份可能的原文'
+        : item.candidates?.length ? '可能已改名或移动'
+        : item.canClean ? '待你确认' : '已保留'
       const trans = item.transcriptExists ? '（含对应字幕）' : ''
-      li.append(el('span', 'storage-missing-title', (item.title || item.notePath) + sub + trans), el('span', 'storage-missing-badge' + (item.canClean ? '' : ' warn'), status))
+      li.append(el('span', 'storage-missing-title', (item.title || item.notePath) + trans),
+        el('span', 'storage-missing-badge' + (item.canClean ? '' : ' warn'), status),
+        el('small', 'storage-note', '登记位置　' + item.notePath))
+      for (const candidate of item.candidates || []) li.append(el('small', 'storage-note', '可能位置　' + candidate))
       ul.append(li)
     }
     panel.append(ul)
-    if (missingReport.hasUnregisteredNotes) {
-      panel.append(el('p', 'storage-note', '注意：笔记目录同时存在未登记文件（可能是你在 Obsidian 中重命名了文件而非删除）。请先核对文件名，暂不支持自动清理。'))
-      return panel
-    }
-    const allCleanable = items.every((item) => item.canClean)
-    if (!allCleanable) {
-      panel.append(el('p', 'storage-note', '其中包含已有复习答题历史的笔记。学习档案 v2 为保护历史记录不允许自动清除，请先从 Obsidian 回收站或备份中还原对应文件后再检查。'))
-      return panel
-    }
-    if (!missingReport.canReconcile) {
-      panel.append(el('p', 'storage-note', '当前设备无法直接执行清理（原因：' + (missingReport.reason || '只读或存在其他冲突') + '）。'))
-      return panel
-    }
+    if (!missingReport.canReconcile || !missingReport.token || items.some(item => !item.canClean)) return panel
     const agree = el('label', 'storage-agree')
     const check = el('input')
     check.type = 'checkbox'
-    agree.append(check, el('span', '', '我确认这 ' + items.length + ' 篇笔记已在 Obsidian 中删除，同意清理拾影登记和对应字幕（清理前会先备份残留字幕）'))
+    agree.append(check, el('span', '', '我确认这 ' + items.length + ' 篇笔记已在 Obsidian 中删除，同意清理对应登记、复习标记和字幕。拾影会先备份登记和剩余字幕。'))
     const submit = el('button', 'button primary', '确认已删除，同步清理记录')
     submit.type = 'button'
     submit.disabled = true
@@ -112,20 +123,25 @@ export function setupStorage({ $, api, el, closeSettingsDialog }) {
       try {
         const res = await post('reconcile-deleted', {
           notePaths: items.map((item) => item.notePath),
+          token: missingReport.token,
           confirmed: true,
         })
         panel.replaceChildren(
           el('strong', '', '已清理 ' + (res.cleaned?.length || items.length) + ' 篇已删笔记的登记，笔记库已恢复可写'),
-          el('p', 'storage-note', '后续自动收录不会再重复抓取这些视频。')
+          el('p', 'storage-note', '清理前的登记和对应字幕已备份到本机 backups/deleted/。')
         )
         const refresh = el('button', 'button primary', '刷新页面')
         refresh.type = 'button'
         refresh.onclick = () => location.reload()
         panel.append(refresh)
       } catch (error) {
-        message.textContent = error.message || '清理失败'
-        submit.disabled = false
-        check.disabled = false
+        message.textContent = error.message || '清理未完成，请重新检查。'
+        agree.remove()
+        submit.remove()
+        const retry = el('button', 'button quiet', '重新检查')
+        retry.type = 'button'
+        retry.onclick = checkStorage
+        panel.append(retry)
       } finally {
         $('checkStorage').disabled = false
       }
@@ -201,7 +217,7 @@ export function setupStorage({ $, api, el, closeSettingsDialog }) {
       setTimeout(() => URL.revokeObjectURL(url), 10000)
     }
     result.append(download)
-    if (rehearsal.ok) {
+    if (rehearsal.ok && missingReport?.reason !== 'busy') {
       const action = { legacy: 'enable', writer: 'handoff', reader: 'takeover' }[device?.mode]
       if (action) result.append(actionPanel(action))
     }
@@ -215,7 +231,7 @@ export function setupStorage({ $, api, el, closeSettingsDialog }) {
     try {
       const [report, missingReport] = await Promise.all([
         api('/api/storage/preview'),
-        api('/api/storage/missing-notes').catch(() => null),
+        api('/api/storage/missing-notes').catch(() => ({ reason: 'scan-incomplete' })),
       ])
       if (storageRequest === request) renderStorageReport(report, missingReport)
     } catch {

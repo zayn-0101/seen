@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { ARCHIVE_DIR, inventory, registeredNotes } from './storage-guard.js'
 import { readVaultText } from './obsidian.js'
+import { isVideoNoteDocument } from './note-locator.js'
 import { defaultState, loadState, listStateBackups, parseState } from './state.js'
 import { initialize, manifestPath, readJournal } from './learning-journal.js'
 import { decode, restoreBaseline } from './learning-archive.js'
@@ -11,7 +12,7 @@ import { manualStart, matchesNote, noteKey, readCards, versionStore } from './no
 import { NOTE_FORMAT_V5, parseNoteMarkdown } from './note-check.js'
 import { transcriptNoteOwner } from './transcript-note.js'
 import { transcriptNameMatches } from './transcript-audit.js'
-import { deck, eligible, recap, today } from './learning.js'
+import { cardProgressIssue, deck, eligible, recap, today } from './learning.js'
 
 const messages = {
   inaccessible: '部分目录或文件无法读取，请检查笔记库权限与同步状态。',
@@ -24,7 +25,7 @@ const messages = {
   manual: '手写区标记异常，请检查原文。',
   format: '存在当前版本无法识别的笔记格式。',
   transcript: '字幕有缺失、重复或未匹配的情况，请核对原字幕。',
-  orphan: '部分进度或整理记录无法关联原笔记或卡片，已保留原记录。',
+  orphan: '部分进度或整理记录无法关联原笔记或卡片，已保留原记录。请核对含原题的笔记和对应的本机登记备份。',
   pending: '本机有未完成的写入，请先完成原有操作。',
   archive: '学习档案不完整、版本不受支持，或原文已变动。请核对完整副本。',
   difference: '复原结果与本机登记或学习记录不一致。',
@@ -39,7 +40,7 @@ const KNOWLEDGE_DIFF_REL = /^资料\/对照\/knowledge-diff-[0-9a-f]{16}\.md$/
 export async function readFiles(scan, vaultPath) {
   const documents = new Map(), parts = new Map()
   for (const relPath of scan.files) {
-    const file = await readVaultText({ vaultPath, relPath, strictUtf8: true })
+    const file = await readVaultText({ vaultPath, relPath, strictUtf8: true, noLinks: true })
     if (!file.ok) throw new Error('无法无损读取')
     const archive = relPath.startsWith(scan.root + '/' + ARCHIVE_DIR + '/')
     const target = archive ? parts : documents
@@ -52,13 +53,13 @@ function classify(documents, root, counts) {
   const notes = new Set(), subtitles = new Set()
   for (const [path, text] of documents) {
     const relative = path.slice(root.length + 1)
-    if (relative.startsWith('资料/字幕/') || relative.startsWith('字幕/')) subtitles.add(path)
+    if (isVideoNoteDocument(path, text, root)) notes.add(path)
+    else if (relative.startsWith('资料/字幕/') || relative.startsWith('字幕/')) subtitles.add(path)
     else if (relative.startsWith('资料/回顾/')) counts.recaps++
     else if (relative.startsWith('资料/手册/')) counts.manuals++
     else if (relative.startsWith('资料/主题/')) counts.topics++
     else if (relative.startsWith('资料/概念/')) counts.concepts++
     else if (KNOWLEDGE_DIFF_REL.test(relative) && parseNoteMarkdown(text).type === 'knowledge-diff') counts.knowledgeDiffs++
-    else if (relative.startsWith('笔记/') || ['video', 'video-note'].includes(parseNoteMarkdown(text).type)) notes.add(path)
     else counts.other++
   }
   counts.files = documents.size
@@ -121,18 +122,14 @@ function inspect(state, documents, { notes, subtitles }, counts, issue, restored
     if (path && !paths.has(path)) orphanIssue('删题保留历史')
   if (learning.current && !paths.has(learning.current))
     orphanIssue(Object.hasOwn(state.removed || {}, learning.current) ? '删题保留历史' : '原笔记失联')
-  for (const [key, value] of Object.entries(learning.cards || {}))
-    if (!cards.has(key)) {
-      if (value?.notePath && paths.has(value.notePath)) orphanIssue('改题有归属')
-      else if (value?.notePath) orphanIssue('原笔记失联')
-      else orphanIssue('无证据')
-    } else if (value.notePath && value.notePath !== cards.get(key)) orphanIssue('归属矛盾')
-  for (const { cardId, notePath } of learning.sessions || [])
-    if (!cards.has(cardId)) {
-      if (notePath && paths.has(notePath)) orphanIssue('改题有归属')
-      else if (notePath) orphanIssue('原笔记失联')
-      else orphanIssue('无证据')
-    } else if (cards.get(cardId) !== notePath) orphanIssue('归属矛盾')
+  for (const [id, info] of Object.entries(learning.cards || {})) {
+    const problem = cardProgressIssue(cards.get(id), info.notePath, paths)
+    if (problem) orphanIssue(problem)
+  }
+  for (const { cardId, notePath } of learning.sessions || []) {
+    const problem = cardProgressIssue(cards.get(cardId), notePath, paths, true)
+    if (problem) orphanIssue(problem)
+  }
   if (orphanIssueItem) orphanIssueItem.breakdown = { ...orphan }
   counts.linkedTranscripts = transcripts.size
   return rows

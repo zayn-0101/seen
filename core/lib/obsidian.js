@@ -21,8 +21,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { detectObsidianVault, sanitizeFilename } from './config.js'
 import { videoIdentity } from './source.js'
 import { extractPage } from './bilibili.js'
-import { TRANSCRIPT_DIR, conceptPageRelPath, manualNoteRelPath, normalizeNoteLayout, topicPageRelPath, transcriptNoteRelPath, videoNoteRelPath, weeklyReviewRelPath } from './paths.js'
-import { splitFrontmatter } from './note-check.js'
+import { TRANSCRIPT_DIR, conceptPageRelPath, manualNoteRelPath, topicPageRelPath, transcriptNoteRelPath, videoNoteRelPath, weeklyReviewRelPath } from './paths.js'
+import { autoPageMeta, matchesSubjectManual } from './note-check.js'
+import { AutoBlockError, autoPageIssue, inspectAutoBlock } from './note-sections.js'
 import { parseSeenMeta, readSeenMeta, serializeSeenMeta } from './note-meta.js'
 import { transcriptNoteOwner } from './transcript-note.js'
 import { VAULT_IO_TIMEOUT_MS, createVaultQueue } from './vault-access.js'
@@ -30,6 +31,7 @@ import {
   ensureVaultRoot,
   ensureVaultDir,
   safeReadFile,
+  safeReadSnapshot,
   safeWriteFile,
   safeReaddir,
   safeStat,
@@ -40,7 +42,6 @@ import {
   resolveExternalPath,
 } from './vault-path.js'
 import {
-  AUTO_START, AUTO_END,
   autoBlock,
   mergeManualSection,
   overviewAutoBody,
@@ -186,7 +187,7 @@ export function safeFilename(name, max = 80) {
 }
 
 /** 原子写：同目录临时文件写入后 rename 覆盖，所有路径都经过 vault 安全层。 */
-async function atomicWrite({ vaultPath, relPath, content, exclusive = false } = {}) {
+async function atomicWrite({ vaultPath, relPath, content, exclusive = false, expectedPage, noLinks = false } = {}) {
   const parts = toPosix(relPath).split('/').filter(Boolean)
   if (parts.length === 0) throw new Error('缺少文件路径')
   const dirRel = parts.slice(0, -1).join('/')
@@ -194,6 +195,14 @@ async function atomicWrite({ vaultPath, relPath, content, exclusive = false } = 
   const tmpRel = relPath + '.tmp.' + process.pid + '.' + Date.now() + '.' + Math.random().toString(36).slice(2, 8)
   try {
     await safeWriteFile({ vaultPath, relPath: tmpRel, content })
+    // 尽量缩短与外部编辑竞争的窗口。普通 rename 无法提供跨进程的比较并交换。
+    if (expectedPage !== undefined) {
+      const latest = await safeReadFile({ vaultPath, relPath, strictUtf8: true, noLinks }).catch(error => {
+        if (error.code === 'ENOENT') throw new AutoBlockError('auto-conflict')
+        throw error
+      })
+      if (latest !== expectedPage) throw new AutoBlockError('auto-conflict')
+    }
     await safeRename({ vaultPath, fromRelPath: tmpRel, toRelPath: relPath, exclusive })
   } catch (error) {
     try {
@@ -374,25 +383,70 @@ export function writeVideoNote({ vaultPath, noteRoot, subject, title, bvid, page
   })
 }
 
-function manualNotePath({ vaultPath, noteRoot, subject, layout }) {
+export function subjectManualRelPath({ noteRoot, subject, layout }) {
   const root = normalizeNoteRoot(noteRoot)
   const subjectName = safeFilename(subject || DEFAULT_SUBJECT, 80)
-  const relPath = toPosix(manualNoteRelPath({ noteRoot: root, subject: subjectName, layout }))
-  return { absPath: absoluteFromRel(vaultPath, relPath), relPath }
+  return toPosix(manualNoteRelPath({ noteRoot: root, subject: subjectName, layout }))
 }
 
-/** 更新/创建学科学习手册：只替换 AUTO 区，保留用户内容；不存在时创建完整骨架。 */
-export function updateSubjectManual({ vaultPath, noteRoot, subject, videos, layout } = {}) {
-  const target = manualNotePath({ vaultPath, noteRoot, subject, layout })
+/** 生成页的读取、校验和提交始终在同一个 vault 任务中。只隔离可定位到该页的保护性跳过。 */
+function writeAutoPage({ vaultPath, relPath, type, create, block, activeTitles, manual }) {
   return runVault(async () => {
-    if (!(await vaultPathExists(vaultPath, target.relPath))) {
-      await atomicWrite({ vaultPath, relPath: target.relPath, content: renderSubjectManual({ subject, videos, noteRoot, layout, updatedAt: Date.now() }) })
-    } else {
-      const current = await safeReadFile({ vaultPath, relPath: target.relPath })
-      const next = upsertAutoBlock(current, autoBlock(subjectManualAutoBody({ subject, videos })))
-      await atomicWrite({ vaultPath, relPath: target.relPath, content: next })
+    const target = { relPath, absPath: absoluteFromRel(vaultPath, relPath) }
+    try {
+      const noLinks = Boolean(manual)
+      const current = await safeReadFile({ vaultPath, relPath, strictUtf8: true, noLinks }).catch(error => {
+        if (error.code === 'ENOENT') return null
+        throw error
+      })
+      if (current === null && !create) return
+      if (manual?.pathConflict) throw new AutoBlockError('auto-manual-path')
+      if (current === null) {
+        const content = create()
+        if (!inspectAutoBlock(content).ok) throw new AutoBlockError('auto-candidate')
+        try {
+          await atomicWrite({ vaultPath, relPath, content, exclusive: true })
+        } catch (writeError) {
+          if (writeError.code === 'EEXIST') throw new AutoBlockError('auto-conflict')
+          throw writeError
+        }
+        return { ...target, ok: true, created: true }
+      }
+      const { type: noteType, title } = autoPageMeta(current)
+      if (activeTitles) {
+        // 退出收录只接管归属明确的生成页。已改名但仍在收录的页面留在原处。
+        if (noteType !== type) return
+        if (title && activeTitles.has(pageKey(title))) return
+      } else if (noteType && noteType !== type) {
+        throw new AutoBlockError('auto-type')
+      }
+      if (manual && !matchesSubjectManual(current, manual.subject)) {
+        const boundary = inspectAutoBlock(current)
+        throw new AutoBlockError(boundary.ok ? 'auto-manual-owner' : boundary.code)
+      }
+      const next = upsertAutoBlock(current, block())
+      if (next !== current) await atomicWrite({ vaultPath, relPath, content: next, expectedPage: current, noLinks })
+      return { ...target, ok: true, created: false }
+    } catch (error) {
+      const pathConflict = manual && ['vault-path-symlink', 'vault-path-broken-symlink', 'EISDIR', 'ENOTDIR'].includes(error.code)
+      const code = pathConflict ? 'auto-manual-path'
+        : error.code === 'ERR_ENCODING_INVALID_ENCODED_DATA' ? 'auto-encoding'
+        : error instanceof AutoBlockError ? error.code : null
+      if (!code) throw error
+      return { ok: false, skipped: true, relPath, pageIssue: autoPageIssue(relPath, code) }
     }
-    return { relPath: target.relPath, absPath: target.absPath }
+  })
+}
+
+/** 空学科和旧布局只更新已有手册，缺失时连所在目录也不创建。 */
+export function updateSubjectManual({ vaultPath, noteRoot, subject, videos, layout, existingOnly = false, pathConflict = false } = {}) {
+  const relPath = subjectManualRelPath({ noteRoot, subject, layout })
+  return writeAutoPage({
+    vaultPath, relPath, type: 'subject-manual', manual: { subject, pathConflict },
+    create: !existingOnly && videos?.length
+      ? () => renderSubjectManual({ subject, videos, noteRoot, layout, updatedAt: Date.now() })
+      : undefined,
+    block: () => autoBlock(subjectManualAutoBody({ subject, videos })),
   })
 }
 
@@ -518,13 +572,17 @@ export async function readTranscriptNote({ vaultPath, noteRoot, noteName, owner 
   })
 }
 
-/** 读取一篇 vault 内的 Markdown（relPath 相对 vault 根）。 */
-export function readVaultText({ vaultPath, relPath, strictUtf8 = false } = {}) {
+/** 读取一篇 Markdown。传 ifVersion 时检查文件版本，空字符串表示强制读取并返回版本。 */
+export function readVaultText({ vaultPath, relPath, strictUtf8 = false, noLinks = false, ifVersion } = {}) {
   const rel = toPosix(String(relPath ?? '')).replace(/^\/+/, '')
   if (!rel) return Promise.resolve({ ok: false, error: '缺少文件路径' })
   return runVaultTask(async () => {
     try {
-      return { ok: true, relPath: rel, text: await safeReadFile({ vaultPath, relPath: rel, strictUtf8 }) }
+      const options = { vaultPath, relPath: rel, strictUtf8, noLinks }
+      const file = ifVersion == null
+        ? { text: await safeReadFile(options) }
+        : await safeReadSnapshot({ ...options, ifVersion })
+      return { ok: true, relPath: rel, ...file }
     } catch (error) {
       const code = String(error?.code || '')
       // vault 根不存在不是「这篇笔记不存在」：要保留恢复意图，等笔记库重新可访问再试。
@@ -554,10 +612,10 @@ export function deleteVaultFile({ vaultPath, relPath, expectedText } = {}) {
   return runVaultTask(async () => {
     try {
       if (expectedText != null) {
-        const current = await safeReadFile({ vaultPath, relPath: rel, strictUtf8: true })
+        const current = await safeReadFile({ vaultPath, relPath: rel, noLinks: true, strictUtf8: true })
         if (current !== expectedText) throw new Error('正文已改变，请刷新后重试')
       }
-      await safeUnlink({ vaultPath, relPath: rel })
+      await safeUnlink({ vaultPath, relPath: rel, noLinks: true })
       return { ok: true, relPath: rel, deleted: true }
     } catch (error) {
       if (error?.code === 'ENOENT' && expectedText == null) return { ok: true, relPath: rel, deleted: false, missing: true }
@@ -658,16 +716,10 @@ export function updateNoteType({ vaultPath, notePath, contentType, locked = true
 export function updateOverview({ vaultPath, noteRoot, subjects, videos, layout } = {}) {
   const root = normalizeNoteRoot(noteRoot)
   const relPath = toPosix(join(root, OVERVIEW_FILENAME))
-  const target = { absPath: absoluteFromRel(vaultPath, relPath), relPath }
-  return runVault(async () => {
-    if (!(await vaultPathExists(vaultPath, relPath))) {
-      await atomicWrite({ vaultPath, relPath, content: renderOverview({ subjects, videos, noteRoot: root, layout, updatedAt: Date.now() }) })
-    } else {
-      const current = await safeReadFile({ vaultPath, relPath })
-      const next = upsertAutoBlock(current, autoBlock(overviewAutoBody({ subjects, videos, noteRoot: root, layout })))
-      await atomicWrite({ vaultPath, relPath, content: next })
-    }
-    return target
+  return writeAutoPage({
+    vaultPath, relPath, type: 'course-overview',
+    create: () => renderOverview({ subjects, videos, noteRoot: root, layout, updatedAt: Date.now() }),
+    block: () => autoBlock(overviewAutoBody({ subjects, videos, noteRoot: root, layout })),
   })
 }
 
@@ -777,14 +829,9 @@ function writeAutoNote({ vaultPath, noteRoot, filename, title, type, markdown } 
   const root = normalizeNoteRoot(noteRoot)
   const relPath = toPosix(join(root, filename))
   const body = autoBlock(String(markdown || ''))
-  return runVault(async () => {
-    if (await vaultPathExists(vaultPath, relPath)) {
-      const current = await safeReadFile({ vaultPath, relPath })
-      const next = upsertAutoBlock(current, body)
-      if (next !== current) await atomicWrite({ vaultPath, relPath, content: next })
-      return { ok: true, relPath, absPath: absoluteFromRel(vaultPath, relPath), created: false }
-    }
-    const content = [
+  return writeAutoPage({
+    vaultPath, relPath, type, block: () => body,
+    create: () => [
       '---',
       'title: "' + title + '"',
       'type: ' + type,
@@ -797,9 +844,7 @@ function writeAutoNote({ vaultPath, noteRoot, filename, title, type, markdown } 
       '## 我的补充',
       '',
       '',
-    ].join('\n')
-    await atomicWrite({ vaultPath, relPath, content })
-    return { ok: true, relPath, absPath: absoluteFromRel(vaultPath, relPath), created: true }
+    ].join('\n'),
   })
 }
 
@@ -834,18 +879,20 @@ export function writeTopicPage({ vaultPath, noteRoot, name, markdown } = {}) {
   return writeAutoNote({ vaultPath, noteRoot: root, filename: relPath.slice(root.length + 1), title: label, type: 'topic', markdown })
 }
 
+const pageKey = name => name.normalize('NFC').toLowerCase()
+
 /** 旧页仍能通过双链打开，只有确认归属的 AUTO 区会被更新。 */
 export async function markInactiveKnowledgePages({ vaultPath, noteRoot, concepts, topics }) {
   const pageKinds = [
     { type: 'concept', pathFor: conceptPageRelPath, pages: concepts },
     { type: 'topic', pathFor: topicPageRelPath, pages: topics },
   ]
-  const fileKey = name => name.normalize('NFC').toLowerCase()
+  const issues = []
   const notice = autoBlock('此页对应的内容目前不在知识库的自动收录范围。')
   for (const { type, pathFor, pages } of pageKinds) {
     const dir = toPosix(dirname(pathFor({ noteRoot, name: '占位' })))
-    const current = new Set(pages.map(page => fileKey(basename(pathFor({ noteRoot, name: safeFilename(page.name, 80) })))))
-    const currentTitles = new Set(pages.map(page => fileKey(page.name)))
+    const current = new Set(pages.map(page => pageKey(basename(pathFor({ noteRoot, name: safeFilename(page.name, 80) })))))
+    const activeTitles = new Set(pages.map(page => pageKey(page.name)))
     const entries = await runVault(async () => {
       try {
         return await safeReaddir({ vaultPath, relPath: dir })
@@ -855,24 +902,11 @@ export async function markInactiveKnowledgePages({ vaultPath, noteRoot, concepts
       }
     })
     for (const entry of entries) {
-      if (!entry.isFile() || !/\.md$/i.test(entry.name) || current.has(fileKey(entry.name))) continue
+      if (!entry.isFile() || !/\.md$/i.test(entry.name) || current.has(pageKey(entry.name))) continue
       const relPath = toPosix(join(dir, entry.name))
-      await runVault(async () => {
-        let text
-        try { text = await safeReadFile({ vaultPath, relPath }) } catch (error) {
-          if (error.code === 'ENOENT') return
-          throw error
-        }
-        const { frontmatter, body } = splitFrontmatter(text)
-        const noteType = frontmatter.match(/^type:\s*(["']?)([\w-]+)\1[ \t]*$/m)?.[2]
-        const noteTitle = frontmatter.match(/^title:\s*(["']?)(.*?)\1[ \t]*$/m)?.[2] || ''
-        const start = body.indexOf(AUTO_START)
-        if (noteType !== type || start < 0 || body.indexOf(AUTO_END, start + AUTO_START.length) < 0) return
-        // 用户可能重命名了页面文件；只要 frontmatter 标题仍属于当前收录范围，就不要把它标成退出收录。
-        if (noteTitle && currentTitles.has(fileKey(noteTitle))) return
-        const next = text.slice(0, text.length - body.length) + upsertAutoBlock(body, notice)
-        if (next !== text) await atomicWrite({ vaultPath, relPath, content: next })
-      })
+      const result = await writeAutoPage({ vaultPath, relPath, type, activeTitles, block: () => notice })
+      if (result?.pageIssue) issues.push(result.pageIssue)
     }
   }
+  return issues
 }

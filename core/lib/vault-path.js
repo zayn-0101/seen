@@ -59,11 +59,20 @@ async function realRoot(vaultPath) {
 
 /**
  * 解析 vault 内路径，返回可安全操作的绝对路径。
- * @param {{ vaultPath: string, relPath: string, forWrite?: boolean }} options
+ * @param {{ vaultPath: string, relPath: string, forWrite?: boolean, noLinks?: boolean }} options
  */
-export async function resolveVaultPath({ vaultPath, relPath, forWrite = false } = {}) {
+export async function resolveVaultPath({ vaultPath, relPath, forWrite = false, noLinks = false } = {}) {
   const parts = splitRel(relPath)
   const root = await realRoot(vaultPath)
+  if (noLinks) {
+    let current = root
+    for (const part of parts) {
+      current = join(current, part)
+      const info = await lstatOrNull(current)
+      if (!info) break
+      if (info.isSymbolicLink()) throw new VaultPathError('vault-path-symlink', '核对路径包含符号链接')
+    }
+  }
   const lexical = resolve(root, ...parts)
   if (!isInside(root, lexical)) throw new VaultPathError('vault-path-escape', '笔记路径必须位于 vault 内')
 
@@ -164,12 +173,32 @@ export async function ensureVaultRoot(vaultPath) {
   return realpath(root)
 }
 
-/** 安全读取 vault 内的文本文件。 */
-export async function safeReadFile({ vaultPath, relPath, strictUtf8 = false } = {}) {
-  const file = await resolveVaultPath({ vaultPath, relPath, forWrite: false })
+async function readText(file, strictUtf8) {
   // 档案需要逐字节核对。保留 BOM，拒绝有损解码，原文已有的 U+FFFD 合法。
   if (strictUtf8) return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await readFile(file))
   return readFile(file, 'utf8')
+}
+
+/** 安全读取 vault 内的文本文件。 */
+export async function safeReadFile({ vaultPath, relPath, strictUtf8 = false, noLinks = false } = {}) {
+  const file = await resolveVaultPath({ vaultPath, relPath, noLinks, forWrite: false })
+  return readText(file, strictUtf8)
+}
+
+async function fileVersion(file) {
+  const info = await stat(file, { bigint: true })
+  if (!info.isFile()) throw new VaultPathError('vault-path-invalid', '目标不是普通文件')
+  return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':')
+}
+
+/** 同一次路径核对内比对版本。文件改变时不能把旧正文标成新版。 */
+export async function safeReadSnapshot({ vaultPath, relPath, noLinks, strictUtf8, ifVersion }) {
+  const file = await resolveVaultPath({ vaultPath, relPath, noLinks, forWrite: false })
+  const version = await fileVersion(file)
+  if (version === ifVersion) return { version, unchanged: true }
+  const text = await readText(file, strictUtf8)
+  if (version !== await fileVersion(file)) throw new VaultPathError('vault-path-changed', '读取时文件已变化')
+  return { text, version }
 }
 
 /** 安全写入 vault 内的文本文件（父目录逐级校验后创建）。 */
@@ -183,8 +212,8 @@ export async function safeWriteFile({ vaultPath, relPath, content } = {}) {
 }
 
 /** 安全读写目录（目录本身可在 vault 内是符号链接）。 */
-export async function safeReaddir({ vaultPath, relPath } = {}) {
-  const dir = await resolveVaultPath({ vaultPath, relPath, forWrite: false })
+export async function safeReaddir({ vaultPath, relPath, noLinks = false } = {}) {
+  const dir = await resolveVaultPath({ vaultPath, relPath, noLinks, forWrite: false })
   return readdir(dir, { withFileTypes: true })
 }
 
@@ -205,8 +234,8 @@ export async function safeLstat({ vaultPath, relPath } = {}) {
 }
 
 /** 安全删除 vault 内文件；拒绝删除符号链接，避免歧义。 */
-export async function safeUnlink({ vaultPath, relPath } = {}) {
-  const file = await resolveVaultPath({ vaultPath, relPath, forWrite: true })
+export async function safeUnlink({ vaultPath, relPath, noLinks = false } = {}) {
+  const file = await resolveVaultPath({ vaultPath, relPath, noLinks, forWrite: true })
   return unlink(file)
 }
 

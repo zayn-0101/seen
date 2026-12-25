@@ -24,6 +24,7 @@ export function normalizeRetestState(data) {
   return {
     count: Number.isFinite(count) ? count : items.length,
     total: Number.isFinite(total) ? total : items.length,
+    ...(data?.unavailable > 0 ? { unavailable: data.unavailable } : {}),
     items,
   }
 }
@@ -301,7 +302,7 @@ export function mount({
       await route()
     }
     const deleteNote = async () => {
-      if (!confirm('彻底删除这篇笔记？\n会先备份到本机 backups/deleted/，再删除 Obsidian 中的原笔记与归属字幕，并从拾影移除记录（同时设为不再自动收录）。')) return
+      if (!confirm('彻底删除这篇笔记？\n拾影会先核对并备份原文和对应字幕，再删除文件和登记。若没有同一视频的其他笔记，将停止自动收录这个视频。')) return
       try {
         await post('notes/delete', { notePath, hash: data.hash })
         dialog.close()
@@ -646,6 +647,7 @@ export function mount({
   }
 
   async function cards(box, more = false) {
+    const pageId = serial
     const result = await get('reviews', { scope: 'card', more: more ? '1' : '0' })
     const list = result.cards || []
     let retest = normalizeRetestState(result.retest)
@@ -663,18 +665,69 @@ export function mount({
       if (typeof box.focus === 'function') box.focus({ preventScroll: true })
     }
     const cardKey = (c) => String(c.notePath || '') + '::' + String(c.cardId || '')
-    const inRetest = (c) => retest.items.some(item => item.notePath === c.notePath && item.cardId === c.cardId)
+    const target = ({ notePath, cardId, contentRevision }) => ({ notePath, cardId, contentRevision })
+    const inRetest = c => retest.items.some(item => cardKey(item) === cardKey(c) && item.contentRevision === c.contentRevision)
     const ratingLabel = (rating) => rating === 'again' ? '忘了' : rating === 'hard' ? '有点模糊' : rating === 'easy' ? '记住了' : ''
-    const replaceRetest = (data) => {
-      retest = normalizeRetestState(data)
-      if (retestIndex >= retest.items.length) retestIndex = Math.max(0, retest.items.length - 1)
-    }
+    let retestBusy = false
+    let retestRequest = 0
+    let graded = false
+    let syncAddButton
+    const currentView = id => id === displayId && pageId === serial
     async function clearRetest() {
+      const request = ++retestRequest
       const data = await post('retest/clear', {})
-      replaceRetest(data)
-      retestMode = false
-      retestShowAnswer = false
+      if (request !== retestRequest || pageId !== serial) return
+      retest = normalizeRetestState(data)
+      if (retestMode) {
+        retestMode = false
+        retestShowAnswer = false
+        display()
+      } else renderRetestSummary()
       showToast('已清空本轮临时复测')
+    }
+
+    // 以本次加入的编号找回目标，列表缩短时绝不把揭晓或评分转给另一道题。
+    async function checkRetest(index, { reveal = false, rating, summary = false } = {}) {
+      if (retestBusy) return
+      const id = displayId
+      const request = ++retestRequest
+      const previous = retest.items
+      const wanted = previous[index]
+      let data, failure
+      retestBusy = true
+      try {
+        if (rating) {
+          try {
+            data = await post('retest/answer', { ...target(wanted), entryId: wanted.entryId, rating })
+          } catch (error) {
+            if (error.status !== 409) throw error
+            failure = error
+          }
+        }
+        if (!data) data = await get('retest')
+        if (!currentView(id) || request !== retestRequest) return
+        retest = normalizeRetestState(data)
+        if (summary) { renderRetestSummary(); return }
+        const positions = new Map(retest.items.map((entry, i) => [entry.entryId, i]))
+        const found = positions.get(wanted?.entryId)
+        const next = previous.slice(index + 1).find(entry => positions.has(entry.entryId))
+        retestIndex = found ?? positions.get(next?.entryId) ?? Math.max(0, Math.min(index, retest.items.length - 1))
+        retestMode = retest.items.length > 0
+        retestShowAnswer = found !== undefined && !failure && (reveal || Boolean(rating))
+        display()
+        if (failure && found !== undefined) showToast(failure.message)
+        else if (found === undefined) {
+          showToast(retest.unavailable ? '部分原文暂时读不到，已跳过。' : '原题已变化或退出本轮。')
+        } else if (rating && !failure) showToast('本轮复测已记录：' + ratingLabel(rating))
+      } finally {
+        retestBusy = false
+      }
+    }
+
+    function appendRetry(host) {
+      if (!retest.unavailable) return
+      host.append(row(label('有 ' + retest.unavailable + ' 道题暂时读不到原文，已保留。'),
+        button('重新检查', () => checkRetest(retestIndex, { summary: !retestMode }))))
     }
 
     async function loadEvidence(c, myId, redraw) {
@@ -747,7 +800,26 @@ export function mount({
       }
     }
 
-    function renderRetestView(myId) {
+    const retestSummaryHost = el('section', 'retest-summary')
+    function renderRetestSummary() {
+      syncAddButton?.()
+      retestSummaryHost.replaceChildren()
+      appendRetry(retestSummaryHost)
+      if (!retest.items.length && !retest.unavailable) {
+        retestSummaryHost.append(label('本轮临时复测还没有题目。答「忘了」或「有点模糊」后，可以把题加入本轮；不影响正式排期。'))
+        return
+      }
+      retestSummaryHost.append(
+        el('h2', '', '本轮临时复测'),
+        label('本轮可复测 ' + retest.items.length + ' 道题，不改正式排期或复习档案。'),
+        row(
+          ...(retest.items.length ? [button('开始本轮复测', () => checkRetest(0), 'solid')] : []),
+          button('清空本轮', clearRetest, 'quiet danger')
+        )
+      )
+    }
+
+    function renderRetestView() {
       box.replaceChildren(title('本轮临时复测'))
       box.append(label('只记录本轮，不影响正式排期，也不会重复写正式复习记录；整页刷新会清空本轮。'))
       if (!retest.items.length) {
@@ -759,25 +831,11 @@ export function mount({
       const item = retest.items[retestIndex]
       const desk = el('section', 'feature flash retest-card')
       desk.append(label('本轮临时复测　' + (retestIndex + 1) + ' / ' + retest.items.length), el('h2', '', item.question))
-      const reveal = button('查看答案', () => { retestShowAnswer = true; display() }, 'solid')
+      const reveal = button('查看答案', () => checkRetest(retestIndex, { reveal: true }), 'solid')
       if (!retestShowAnswer) desk.append(reveal)
       else {
         desk.append(el('p', 'answer', item.answer))
-        let submitting = false
-        const choose = async (rating) => {
-          if (submitting) return
-          submitting = true
-          try {
-            const data = await post('retest/answer', { notePath: item.notePath, cardId: item.cardId, rating })
-            if (myId !== displayId) return
-            replaceRetest(data)
-            retestShowAnswer = true
-            display()
-            showToast('本轮复测已记录：' + ratingLabel(rating))
-          } finally {
-            submitting = false
-          }
-        }
+        const choose = rating => checkRetest(retestIndex, { rating })
         const ratings = ['again', 'hard', 'easy'].map((rating, i) =>
           button(['1　忘了', '2　有点模糊', '3　记住了'][i], () => choose(rating), i === 2 ? 'solid' : 'quiet')
         )
@@ -795,45 +853,31 @@ export function mount({
       const queue = el('div', 'retest-queue')
       retest.items.forEach((entry, index) => {
         const jump = button((index + 1) + '. ' + entry.question + (entry.rating ? ' · ' + ratingLabel(entry.rating) : ''),
-          () => { retestIndex = index; retestShowAnswer = false; display() }, index === retestIndex ? 'solid' : 'quiet')
+          () => checkRetest(index), index === retestIndex ? 'solid' : 'quiet')
         jump.setAttribute('aria-current', String(index === retestIndex))
         queue.append(jump)
       })
-      const prev = button('上一题', () => { if (retestIndex > 0) { retestIndex--; retestShowAnswer = false; display() } }, 'quiet')
+      const prev = button('上一题', () => checkRetest(retestIndex - 1), 'quiet')
       prev.disabled = retestIndex === 0
-      const next = button('下一题', () => { if (retestIndex < retest.items.length - 1) { retestIndex++; retestShowAnswer = false; display() } }, 'quiet')
+      const next = button('下一题', () => checkRetest(retestIndex + 1), 'quiet')
       next.disabled = retestIndex >= retest.items.length - 1
       box.append(
         desk,
         row(prev, next, button('回到轻复习', () => { retestMode = false; display() }, 'solid')),
         fold('本轮队列（' + retest.items.length + '）', queue),
-        row(button('清空本轮', async () => { await clearRetest(); display() }, 'quiet danger'))
+        row(button('清空本轮', clearRetest, 'quiet danger'))
       )
+      appendRetry(box)
       focusStable()
     }
 
     const display = () => {
       shortcut = null
       const myId = ++displayId
-      if (retestMode) { renderRetestView(myId); return }
+      syncAddButton = null
+      if (retestMode) { renderRetestView(); return }
+      if (graded) { pos++; graded = false }
       box.replaceChildren(title('轻复习'))
-      let retestSummaryHost = el('section', 'retest-summary')
-      function renderRetestSummary() {
-        if (!retestSummaryHost) return
-        retestSummaryHost.replaceChildren()
-        if (!retest.items.length) {
-          retestSummaryHost.append(label('本轮临时复测还没有题目。答「忘了」或「有点模糊」后，可以把题加入本轮；不影响正式排期。'))
-          return
-        }
-        retestSummaryHost.append(
-          el('h2', '', '本轮临时复测'),
-          label('本轮已加入 ' + retest.items.length + ' 张题；只记录本轮，不改正式排期或复习档案。'),
-          row(
-            button('开始本轮复测', () => { retestMode = true; retestIndex = 0; retestShowAnswer = false; display() }, 'solid'),
-            button('清空本轮', async () => { await clearRetest(); display() }, 'quiet danger')
-          )
-        )
-      }
       const c = list[pos]
       if (!c) {
         box.append(el('p', 'lead', result.total ? '今天就到这里。' : '还没有可以翻看的问答。'))
@@ -881,17 +925,34 @@ export function mount({
             return
           }
           shortcut = null
+          graded = true
           const doneLabel = label('已记下：' + ratingLabel(rating))
-          const nextButton = button('下一题', () => { pos++; display() }, 'solid')
+          const nextButton = button('下一题', display, 'solid')
           const addToRetest = button(inRetest(c) ? '已在本轮复测' : '加入本轮复测', async () => {
-            const data = await post('retest/add', { notePath: c.notePath, cardId: c.cardId })
-            replaceRetest(data)
-            addToRetest.textContent = data.added ? '已加入本轮复测' : '已在本轮复测'
-            addToRetest.disabled = true
-            renderRetestSummary()
-            showToast(data.added ? '已加入本轮临时复测' : '这张卡已在本轮临时复测中')
+            const request = ++retestRequest
+            try {
+              const data = await post('retest/add', target(c))
+              if (pageId !== serial || request !== retestRequest) return
+              retest = normalizeRetestState(data)
+              if (myId !== displayId) { renderRetestSummary(); return }
+              addToRetest.textContent = data.added ? '已加入本轮复测' : '已在本轮复测'
+              addToRetest.disabled = true
+              renderRetestSummary()
+              showToast(data.added ? '已加入本轮临时复测' : '这张卡已在本轮临时复测中')
+            } catch (error) {
+              if (!currentView(myId) || request !== retestRequest) return
+              if (error.status === 409) {
+                await checkRetest(0, { summary: true })
+                if (currentView(myId) && error.data?.code !== 'retest-unavailable') display()
+              }
+              throw error
+            }
           }, 'quiet')
-          addToRetest.disabled = inRetest(c)
+          syncAddButton = () => {
+            addToRetest.disabled = inRetest(c)
+            if (!addToRetest.disabled) addToRetest.textContent = '加入本轮复测'
+          }
+          syncAddButton()
           if (feedback) {
             feedback.replaceChildren(doneLabel, nextButton, addToRetest)
             feedback.classList.add('rating-done')
@@ -939,7 +1000,6 @@ export function mount({
           reveal.click()
         }
       }
-      retestSummaryHost.replaceChildren()
       renderRetestSummary()
       box.append(
         desk,
